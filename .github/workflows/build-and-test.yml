@@ -77,7 +77,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   msrv:
-    name: MSRV (1.93.1)
+    name: MSRV (1.97.1)
     runs-on: ubuntu-latest
 
     steps:
@@ -85,7 +85,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain (MSRV)
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@1.97.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -214,7 +214,7 @@ jobs:
       - name: Run required sandbox integration tests
         env:
           ROB_REQUIRE_BWRAP: "1"
-        run: cargo test --locked -p robigus --test sandbox
+        run: cargo test --locked -p robigus --test sandbox --test cargo_analyzer
 
   # Umbrella job for branch protection: point required status checks at this
   # single job instead of enumerating every job name.

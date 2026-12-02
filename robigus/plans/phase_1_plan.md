@@ -26,7 +26,7 @@ Ubuntu archive mapping (M4) and packaging plans (M5) are explicitly out of scope
 ## 2. Ground rules
 
 - **Spec sections are binding.** Each work package below cites the `AGENTS.md` sections it implements.
-- **Edition 2024, MSRV 1.93.1 (the default Rust toolchain on Ubuntu 26.04 LTS), GPL-3.0-or-later.** The crate currently has `#![forbid(unsafe_code)]`; the planned native backend is the only permitted scoped exception, if needed.
+- **Edition 2024, MSRV 1.97.1, GPL-3.0-or-later.** The crate currently has `#![forbid(unsafe_code)]`; the planned native backend is the only permitted scoped exception, if needed.
 - **Errors, never panics.** All library errors are typed (`thiserror`); the CLI renders them with `miette`. No `unwrap`/`expect` outside tests.
 - **Determinism.** Analyzers MUST produce identical output for identical inputs: `BTreeMap`/`BTreeSet` ordering everywhere, sorted fixture output, redacted snapshots.
 - **Fail closed.** If the sandbox cannot be established, nothing runs (exit 4). There is no `none` mode.
@@ -476,26 +476,35 @@ Notes:
 
 **Spec refs:** §8.1, §4.1, §5.3, §7.6.
 
-Files: `robigus/src/analyzers/cargo.rs`.
-
-Existing foundations: Cargo marker detection, `FeatureExpr` parsing, source/cache helpers, and graph types. There is no Cargo dependency analyzer or `ProjectAnalyzer::analyze` implementation yet.
+Files: `robigus/src/analyzers/mod.rs`, `robigus/src/analyzers/cargo/{mod,build_script,cfg,lockfile,manifest,metadata}.rs`, `robigus/tests/cargo_analyzer.rs`, `robigus/tests/snapshots/*.snap`.
 
 Tasks:
 
-- [ ] Run `cargo metadata --format-version 1` **unfiltered** inside the sandbox (writable `CARGO_HOME` tmpfs, proxy env); record `tool_invocation` (argv, scrubbed env, cargo/rustc versions).
-- [ ] Map `cargo_metadata::Metadata` → nodes (workspace members as roots) and edges (`dep_kinds` → `kinds` set; `[target.'cfg(...)']` → `cfg` atoms; `optional = true` → feature predicates).
-- [ ] Use the existing `FeatureExpr` parser for `dep:foo` / `foo?/bar` in Cargo analysis; populate per-node `active_features` from the resolve graph.
-- [ ] `toml_edit` fallback for `--offline`: declared-but-unresolved edges (`to = None`), `Manifest` evidence, `network_mode = "offline"` in metadata, reduced confidence.
-- [ ] `build.rs` static scan (regex-based in M2; tree-sitter later): `cc`/`cxx`/`bindgen`/`pkg-config`/`cmake`/`meson` usage, `cargo:` directives, `links` key → `BuildScript`/`SourceScan` evidence at L2; discovered system requirements become unresolved edges.
-- [ ] Registry fetches via the registry client as fixed in WP-2.6 (checksum mandatory); git deps via `gix` at the locked rev; path deps with the containment rule — an escaping path dependency marks the node `Error`.
-- [ ] Registry identity (WP-2.6 rules): map Cargo's `source` strings with WP-2.6's shared index-URL function — crates.io's legacy `registry+https://github.com/rust-lang/crates.io-index` becomes `https://index.crates.io/`, and `sparse+…` is normalized. Set each registry node's `precise` to its checksum from `Cargo.lock` (the `checksum` field), so a crate that is both the root and a dependency is one node. A registry dependency with no lockfile checksum, or from another git-protocol index, stays declared-but-unresolved with a recorded reason.
-- [ ] Dependencies in authenticated registries: WP-2.6 tokens never enter the sandbox, so `cargo metadata` cannot read such registries. Record these dependencies as declared-but-unresolved with a reason naming the registry, and design in-sandbox authentication (for example, the host-side proxy adding the `Authorization` header for that registry's hosts) as a separate follow-up.
-- [ ] Confidence mapping per the §5.3 ladder: Manifest+Lockfile agreement L4; Manifest alone L3; SourceScan L2; ToolOutput L3–L4.
-- [ ] Determinism: sorted everything.
+- [x] Run `cargo metadata --format-version 1` **unfiltered** inside the sandbox (`SourceMount::Scratch` tmpfs-upper overlay so lockfile-less crates succeed without touching the host tree, writable `CARGO_HOME` tmpfs, proxy env); record `tool_invocation` (argv, scrubbed env, cargo/rustc versions).
+- [x] Map `cargo_metadata::Metadata` → nodes (workspace members as roots) and edges (`dep_kinds` → `kinds` set; `[target.'cfg(...)']` and named target triples → `cfg` atoms; `optional = true` → feature predicates).
+- [x] Use the existing `FeatureExpr` parser for `dep:foo` / `foo?/bar` in Cargo analysis; populate per-node `active_features` from the resolve graph.
+- [x] `toml_edit` fallback for `--offline` (`toml_edit::Document` preserving byte/line spans): declared-but-unresolved edges (`to = None`), `Manifest` evidence, `network_mode = "offline"`, reduced L3 confidence (`65`).
+- [x] `build.rs` static scan (regex-based in M2, stripping Rust comments while preserving line numbers; tree-sitter later): `cc`/`cxx`/`bindgen`/`pkg-config`/`cmake`/`meson` usage, `cargo:`/`cargo::` directives, `links` key → `BuildScript`/`SourceScan` evidence at L2 (`50`/`45`); discovered system requirements become unresolved edges.
+- [x] Registry fetches via `acquire_dependency` using the WP-2.6 registry client (checksum mandatory); git deps via `gix` at the locked rev (locating sub-packages inside multi-crate git checkouts); path deps with the lexical + symlink containment rule — an escaping path dependency records a `Failed` plan row so expansion marks the node `Error`.
+- [x] Registry identity (WP-2.6 rules): map Cargo's `source` strings with WP-2.6's shared index-URL function — crates.io's legacy `registry+https://github.com/rust-lang/crates.io-index` becomes `https://index.crates.io/`, and `sparse+…` is normalized. Set each registry node's `precise` to its checksum from `Cargo.lock` (v1 `[metadata]` and v4 `checksum` fields), so a crate that is both the root and a dependency is one node. A registry dependency with no lockfile checksum, or from another git-protocol index, stays declared-but-unresolved with a recorded reason.
+- [x] Dependencies in authenticated registries: WP-2.6 tokens never enter the sandbox, so `cargo metadata` cannot read such registries. Record these dependencies as declared-but-unresolved with a reason naming the registry; in-sandbox authentication remains a separate follow-up.
+- [x] Confidence mapping per the §5.3 ladder: Manifest+Lockfile+ToolOutput agreement L4 (`90`–`95`); Manifest or ToolOutput alone L3 (`65`–`75`); BuildScript/SourceScan L2 (`45`–`50`).
+- [x] Determinism: sorted and deduplicated nodes, targets, edges, evidence, plan rows, expansion tasks, and diagnostics; verified permutation-invariant.
 
-Tests: fixtures (features, target-specific deps, workspace, git/path deps, vendored crate); insta snapshots with redactions.
+Tests: fixtures (features, target-specific deps, workspace, git/path deps, vendored crate); insta snapshots with redactions (`<TMP>`, `<CARGO_VER>`, `<RUSTC_VER>`).
 
 Acceptance: analyzer output is deterministic; evidence respects tier caps; §8.1 rules hold.
+
+**Status: met locally.** Tests: 15 `analyzers::cargo` unit tests, 1 `SourceMount::Scratch` test in `robigus/tests/sandbox.rs`, and 10 integration + `insta` snapshot tests in `robigus/tests/cargo_analyzer.rs` (including real bubblewrap `/usr/bin/cargo metadata` runs, `wiremock` sparse-registry resolution and `401` challenge handling through the sandbox proxy, `acquire_dependency` over sparse registries and local `gix` multi-crate repos, and a `ROB_NETWORK_TESTS=1` live crates.io test). Also aligned `Configuration::for_arch`'s `target_arch` spellings with rustc (`arm`, `x86`, `powerpc64`) and added the `target` triple key.
+
+**Code-review fixes (applied):**
+- **Contained, non-blocking regular-file reader (`manifest.rs`, `metadata.rs`, `mod.rs`):** `resolve_contained_path` resolves symlinks component-by-component *before* applying `..` (blocking `escape_link/..` lexical cancellation), and `read_contained_utf8` / `is_contained_regular_file` open manifests, `Cargo.lock`, `.cargo` configs, and `build.rs` via `openat(O_NOFOLLOW | O_NONBLOCK | O_NOCTTY)`, refusing leaf symlinks and non-regular files (FIFOs, devices, sockets), enforcing `max_file_bytes` during `Read::take`, and formatting `toml_edit::TomlError` without quoting raw file text.
+- **Host dependency acquisition policy (`DependencyFetchPolicy`, `mod.rs`, `lockfile.rs`):** project-controlled git and registry dependency URLs reject credentials (redacting userinfo before formatting errors), extra query parameters, IP literals, non-default ports, and non-`https` schemes (`file://`, `ssh://`, `http://`), and `acquire_dependency` checks the host [`Allowlist`] and public-unicast DNS resolution before connecting. Local loopback/`file://` fixtures require the hidden `DependencyFetchPolicy::allow_local_for_tests()`.
+- **Authenticated-registry classification (`mod.rs`, `lockfile.rs`):** configured credential sources no longer misclassify public registries or mask timeouts, signals, path escapes, or unrelated `cargo metadata` errors; only nonzero exits whose `stderr` evidences an auth challenge (`401`/`403`/`no token found`/`auth-required`/unconfigured registry) for a referenced credentialed registry take the `Skipped` path.
+- **Resolved-edge disambiguation (`metadata.rs`):** `find_matching_resolve_dep` separates renamed vs unrenamed extern crate names, matches constrained version requirements before `*`, checks SemVer and source compatibility, and reports ambiguous ties as diagnostics rather than picking by iteration order.
+- **Lockfile & path digest verification (`metadata.rs`, `lockfile.rs`, `mod.rs`):** git dependencies require a matching commit in `Cargo.lock` (unpinned or disagreeing commits stay declared-but-unresolved), and `acquire_dependency` verifies `SourceKind::Path` tree digests against `SourceId.precise`.
+
+Regression tests cover each fix. Not yet run in CI.
 
 ### WP-2.3 — Expansion engine (L, ~5d)
 
@@ -657,7 +666,7 @@ Tests: fixture with a known divergence between methods.
 
 | Item | Where | Notes |
 |---|---|---|
-| MSRV CI job (1.93.1) | WP-1.1 | Passed remotely on the PR |
+| MSRV CI job (1.97.1) | WP-1.1 | Updated from 1.93.1 to allow `gix` 0.91 / `faster-hex` 2.1 (resolving `heapless` RUSTSEC-2026-0574..0582) |
 | `cargo deny` (licenses + advisories) | WP-1.1 | Passed remotely on the PR and locally |
 | Nightly fuzz CI job | WP-1.3 | Scheduled/manual workflow with predicate and dpkg targets; fails if no targets are found and uploads crash artifacts on failure. Passed remotely after the M1 merge |
 | Sandbox-capable CI job | WP-1.7, WP-2.1 | Required unprivileged `ROB_REQUIRE_BWRAP=1` job in the CI gate on `ubuntu-26.04` (bubblewrap ≥ 0.11, distribution `cargo`/`rustc`, `python3`). Passed remotely for M1. The live proxy test needs `ROB_NETWORK_TESTS=1`, which the job does not set yet |
@@ -752,7 +761,7 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 - [ ] Sandbox: fail-closed verified (exit 4 with diagnostics); bwrap and native backends pass the sandbox suite on a required capable runner; the allowlist proxy blocks non-allowlisted hosts. (Host-IPC isolation is fixed for bwrap and passes locally.)
 - [ ] Offline mode produces declared-but-unresolved graphs with `network_mode = "offline"`.
 - [ ] LLM sub-agents: opt-in only, anchor-verified, capped at L3, injection-resistant (tested).
-- [ ] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.93.1; nightly fuzz running. (Observed for M1; must stay green through M2/M3.)
+- [ ] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.97.1; nightly fuzz running. (Observed for M1; must stay green through M2/M3.)
 - [x] `robigus/Cargo.toml` carries full §18 metadata; `robigus/SECURITY.md` exists with its own reporting path (spec §17).
 - [ ] Differential and fuzz tests cover dpkg comparison; accepted-input and `Eq`/`Hash` fixes are implemented, but scheduled fuzz runs remain to be verified.
 - [x] rustdoc complete for the current public API (enforced by `missing_docs`); README quickstart. Both must be extended as M2/M3 add APIs and `analyze`.

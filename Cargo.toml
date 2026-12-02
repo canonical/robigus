@@ -1,8 +1,7 @@
 [workspace]
 # Resolver 3 adds MSRV-aware dependency resolution, keeping the lockfile
-# compatible with the workspace's rust-version 1.93.1 (the default Rust
-# toolchain on Ubuntu 26.04 LTS). The workspace has no edition key, so this
-# must be stated explicitly.
+# compatible with the workspace's rust-version 1.97.1. The workspace has no
+# edition key, so this must be stated explicitly.
 resolver = "3"
 members = [
     "rapt",
@@ -10,14 +9,12 @@ members = [
 ]
 
 [workspace.package]
-rust-version = "1.93.1"
+rust-version = "1.97.1"
 
 [workspace.dependencies]
 # Shared dependencies (pre-existing)
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
-# Timestamps (RFC 3339, UTC). Replaces the unmaintained chrono
-# (RUSTSEC-2026-0543). gix still pulls in jiff 0.2 separately.
 jiff = { version = "1", features = ["serde"] }
 regex = "1"
 reqwest = { version = "0.13", features = ["default"] }
@@ -51,7 +48,7 @@ zstd = "0.14"
 walkdir = "2"
 ignore = "0.4"
 # Git access and manifest/config parsing
-gix = "0.90"
+gix = "0.91"
 cargo_metadata = "0.23"
 glob = "0.3"
 toml_edit = "0.25"
