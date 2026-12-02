@@ -167,7 +167,7 @@ async fn main() -> rapt::Result<()> {
 
 ## Development
 
-Requirements: Rust 1.93.1 or newer (the MSRV, and the default toolchain on Ubuntu 26.04 LTS). The [devcontainer](.devcontainer/devcontainer.json) provides an Ubuntu 26.04 environment with the distribution Rust toolchain.
+Requirements: Rust 1.97.1 or newer (the MSRV). The [devcontainer](.devcontainer/devcontainer.json) provides an Ubuntu 26.04 environment with Rust 1.97.
 
 ```bash
 cargo build --workspace
