@@ -383,6 +383,9 @@ impl Config {
                     .clone()
                     .unwrap_or(defaults.git.submodule_schemes),
             },
+            // Host-side root fetches follow redirects to arbitrary hosts
+            // (CDNs); dependency acquisition installs its policy separately.
+            url_check: None,
         }
     }
 

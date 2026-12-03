@@ -18,6 +18,7 @@ mod metadata;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
@@ -27,8 +28,8 @@ pub use build_script::{BuildScriptFinding, scan_build_script};
 
 use self::lockfile::{CargoLock, normalize_sha256};
 use self::manifest::{
-    WorkspaceManifests, build_offline_output, is_contained_regular_file, read_contained_utf8,
-    resolve_contained_path,
+    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, is_contained_regular_file,
+    read_contained_utf8, resolve_contained_path,
 };
 use self::metadata::map_cargo_metadata;
 use crate::analyzers::{
@@ -37,8 +38,8 @@ use crate::analyzers::{
 use crate::credentials::{CredentialSource, bounded};
 use crate::error::{AnalyzerError, FetchError, RobigusError};
 use crate::fetch::{
-    Cache, FetchOptions, FetchedSource, RegistrySource, SourceInput, fetch, fetch_offline,
-    fetch_path,
+    Cache, FetchOptions, FetchedSource, RegistrySource, SourceInput, UrlCheck, fetch,
+    fetch_offline, fetch_path,
 };
 use crate::model::{
     AnalysisStrategy, AnalyzerId, Ecosystem, GitReference, PackageId, PackageVersion, PlanStatus,
@@ -52,6 +53,26 @@ const CARGO_BIN: &str = "/usr/bin/cargo";
 const RUSTC_BIN: &str = "/usr/bin/rustc";
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const STDERR_EXCERPT_LIMIT: u64 = 4_096;
+
+/// Global `cargo` options that neutralize project-controlled executable hooks:
+/// an untrusted `.cargo/config.toml` can configure `[build] rustc`,
+/// `rustc-wrapper`, `rustc-workspace-wrapper`, or `[net] git-fetch-with-cli`,
+/// causing `cargo metadata` to execute project-supplied binaries or external
+/// helpers inside the sandbox. CLI `--config` overrides every config file, so
+/// these arguments pin tool introspection to `/usr/bin/rustc` with no wrappers
+/// and built-in git transport. Per-registry credential providers (which also
+/// short-circuit `registry.global-credential-providers`) are pinned to Cargo's
+/// built-in in-process `cargo:token` provider in [`build_cargo_metadata_args`].
+const CARGO_CONFIG_NEUTRALIZATION: [&str; 8] = [
+    "--config",
+    "build.rustc=\"/usr/bin/rustc\"",
+    "--config",
+    "build.rustc-wrapper=\"\"",
+    "--config",
+    "build.rustc-workspace-wrapper=\"\"",
+    "--config",
+    "net.git-fetch-with-cli=false",
+];
 
 /// Result of acquiring a resolved Cargo dependency's source tree for expansion
 /// (spec §8.1; WP-2.2).
@@ -68,12 +89,18 @@ pub struct ResolvedDependencySource {
 /// discovered inside an untrusted project (`Cargo.toml` / `Cargo.lock`).
 ///
 /// Unlike the root [`SourceInput`] chosen by the caller, dependency URLs are
-/// controlled by the analyzed project. By default only `https` URLs on the
-/// default port whose literal DNS [`HostName`] is permitted by [`Allowlist`]
-/// (or matches an operator-supplied [`RegistrySpec`]) and resolves exclusively
-/// to public unicast addresses may be fetched; `file://`, `ssh://`, `http://`,
-/// credential-bearing URLs, IP literals, and private/loopback targets are
-/// refused.
+/// controlled by the analyzed project. On a cache miss (see
+/// [`acquire_dependency`]), only `https` URLs on the default port whose
+/// literal DNS [`HostName`] is permitted by [`Allowlist`] and resolves
+/// exclusively to public unicast addresses may be fetched; an
+/// operator-supplied [`RegistrySpec`] is exempt on an **exact** index-URL
+/// match (and its same-origin `config.json` download endpoint and redirects,
+/// for that registry fetch only), which also permits a non-default https port
+/// and private networks — never for git URLs or other hosts/ports. `file://`,
+/// `ssh://`, `http://`, credential-bearing URLs, IP literals, and
+/// private/loopback targets are refused. The same lexical rules apply to URLs
+/// discovered during the fetch — git submodule URLs, registry download
+/// endpoints, and HTTP redirect targets — through [`crate::fetch::UrlCheck`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DependencyFetchPolicy {
     /// Host allowlist applied to project-specified dependency URLs.
@@ -121,15 +148,23 @@ pub fn resolve_path_dependency(
 }
 
 /// Acquires the source tree of a resolved Cargo dependency node using the
-/// default [`DependencyFetchPolicy`] (spec §8.1; WP-2.2):
+/// default [`DependencyFetchPolicy`] (spec §8.1; WP-2.2).
+///
+/// The content-addressed cache is consulted before the network: a pinned
+/// registry checksum or git commit that is already cached is returned without
+/// network access and therefore without applying the network policy. Only a
+/// cache miss validates the URL and fetches over the network. Credential-bearing
+/// dependency URLs are rejected unconditionally (both online and offline,
+/// before any cache lookup).
 ///
 /// - **Registry crates**: `https` only, host-validated, fetched via the WP-2.6
 ///   registry client with a **mandatory** SHA-256 `.crate` checksum
 ///   (`SourceId.precise`).
 /// - **Git crates**: `https` only, host-validated, cloned/checked out via
 ///   `gix` (in `spawn_blocking`) at the exact locked commit
-///   (`SourceId.precise`), with submodules restricted to `https`, then
-///   searched for the package's manifest directory inside the checkout.
+///   (`SourceId.precise`), with submodules restricted to `https` and HTTP
+///   redirects disabled, then searched for the package's manifest directory
+///   inside the checkout.
 /// - **Path crates**: verified in place via [`fetch_path`], requiring
 ///   `SourceId.precise` to match the freshly computed tree digest.
 pub async fn acquire_dependency(
@@ -138,6 +173,7 @@ pub async fn acquire_dependency(
     options: &FetchOptions,
     registries: &[RegistrySpec],
     offline: bool,
+    limits: &AnalyzerLimits,
 ) -> Result<ResolvedDependencySource, RobigusError> {
     acquire_dependency_with_policy(
         package,
@@ -146,11 +182,13 @@ pub async fn acquire_dependency(
         registries,
         offline,
         &DependencyFetchPolicy::default(),
+        limits,
     )
     .await
 }
 
 /// Like [`acquire_dependency`], applying an explicit [`DependencyFetchPolicy`].
+/// `limits` bound the checkout search (manifest count and size caps).
 pub async fn acquire_dependency_with_policy(
     package: &PackageId,
     cache: &Cache,
@@ -158,7 +196,9 @@ pub async fn acquire_dependency_with_policy(
     registries: &[RegistrySpec],
     offline: bool,
     policy: &DependencyFetchPolicy,
+    limits: &AnalyzerLimits,
 ) -> Result<ResolvedDependencySource, RobigusError> {
+    let limits = *limits;
     if package.ecosystem != Ecosystem::Rust {
         return Err(AnalyzerError::Project(format!(
             "package '{package}' is not a Rust/Cargo package"
@@ -184,23 +224,22 @@ pub async fn acquire_dependency_with_policy(
             let Some(checksum) = normalize_sha256(raw_cksum) else {
                 return Err(FetchError::InvalidDigest(raw_cksum.to_string()).into());
             };
-            if !offline {
-                validate_dependency_url(index_url, registries, policy, "registry").await?;
-            } else {
-                reject_url_credentials(index_url, "registry")?;
-            }
+            // Always reject credential-bearing URLs — even on a cache hit — so
+            // credentials never flow into returned `FetchedSource` metadata.
+            reject_url_credentials(index_url, "registry")?;
 
-            let registry = registries
+            let configured = registries
                 .iter()
                 .find(|spec| &spec.index_url == index_url)
-                .cloned()
-                .unwrap_or_else(|| {
-                    if index_url.as_str() == CRATES_IO_INDEX {
-                        RegistrySpec::crates_io()
-                    } else {
-                        RegistrySpec::new(index_url.clone(), None, CredentialSource::None)
-                    }
-                });
+                .cloned();
+            let configured_origin = configured.as_ref().and_then(url_origin);
+            let registry = configured.unwrap_or_else(|| {
+                if index_url.as_str() == CRATES_IO_INDEX {
+                    RegistrySpec::crates_io()
+                } else {
+                    RegistrySpec::new(index_url.clone(), None, CredentialSource::None)
+                }
+            });
             let input = SourceInput::Registry(RegistrySource {
                 registry,
                 name: package.name.clone(),
@@ -211,7 +250,18 @@ pub async fn acquire_dependency_with_policy(
             let fetched = if offline {
                 fetch_offline(input, cache).await?
             } else {
-                fetch(input, cache, options).await?
+                fetch_pinned_with_policy(
+                    input,
+                    cache,
+                    options,
+                    policy,
+                    index_url,
+                    registries,
+                    configured_origin,
+                    "registry",
+                    |_| {},
+                )
+                .await?
             };
             if fetched.digest != checksum {
                 return Err(FetchError::Checksum {
@@ -245,11 +295,7 @@ pub async fn acquire_dependency_with_policy(
                 ))
                 .into());
             }
-            if !offline {
-                validate_dependency_url(url, registries, policy, "git").await?;
-            } else {
-                reject_url_credentials(url, "git")?;
-            }
+            reject_url_credentials(url, "git")?;
 
             let input = SourceInput::Git {
                 url: url.clone(),
@@ -258,14 +304,25 @@ pub async fn acquire_dependency_with_policy(
             let fetched = if offline {
                 fetch_offline(input, cache).await?
             } else {
-                let mut hardened_options = options.clone();
-                if !policy.allow_local_for_tests {
-                    hardened_options
-                        .git
-                        .submodule_schemes
-                        .retain(|s| s == "https");
-                }
-                fetch(input, cache, &hardened_options).await?
+                fetch_pinned_with_policy(
+                    input,
+                    cache,
+                    options,
+                    policy,
+                    url,
+                    registries,
+                    None,
+                    "git",
+                    |hardened| {
+                        // `.gitmodules` is untrusted: even when the caller
+                        // widened the scheme allowlist, a dependency's
+                        // submodules are fetched over `https` only.
+                        if !policy.allow_local_for_tests {
+                            hardened.git.submodule_schemes.retain(|s| s == "https");
+                        }
+                    },
+                )
+                .await?
             };
             if !fetched.digest.eq_ignore_ascii_case(&normalized_commit) {
                 return Err(FetchError::Checksum {
@@ -279,7 +336,7 @@ pub async fn acquire_dependency_with_policy(
             let target_name = package.name.clone();
             let target_ver = expected_version.clone();
             let subdir = tokio::task::spawn_blocking(move || {
-                locate_package_in_checkout(&tree, &target_name, &target_ver)
+                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits)
             })
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
@@ -311,7 +368,7 @@ pub async fn acquire_dependency_with_policy(
             let target_name = package.name.clone();
             let target_ver = expected_version.clone();
             let subdir = tokio::task::spawn_blocking(move || {
-                locate_package_in_checkout(&tree, &target_name, &target_ver)
+                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits)
             })
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
@@ -326,6 +383,12 @@ pub async fn acquire_dependency_with_policy(
         ))
         .into()),
     }
+}
+
+fn url_origin(spec: &RegistrySpec) -> Option<(String, u16)> {
+    let host = spec.index_url.host_str()?.to_ascii_lowercase();
+    let port = spec.index_url.port_or_known_default()?;
+    Some((host, port))
 }
 
 fn reject_url_credentials(url: &Url, kind_label: &str) -> Result<(), FetchError> {
@@ -348,9 +411,22 @@ fn reject_url_credentials(url: &Url, kind_label: &str) -> Result<(), FetchError>
     Ok(())
 }
 
-async fn validate_dependency_url(
+/// Lexical network-policy checks for one project-controlled dependency URL:
+/// scheme, credentials, port, IP-literal hosts, and the allowlist. Shared by
+/// the pre-fetch validation ([`validate_dependency_url`]) and the
+/// dynamic-URL hook installed on [`FetchOptions`] (git submodule URLs,
+/// registry `config.json` download endpoints, HTTP redirect targets), so it
+/// must stay fast and must never resolve DNS.
+///
+/// When `configured_origin` is `Some((host, port))` (only set for dynamic URLs
+/// discovered during a fetch against an operator-configured registry), same-
+/// origin `https` URLs on that exact `(host, port)` are exempted so the
+/// registry's own `dl` endpoint and same-origin redirects work on custom ports
+/// or private networks without exempting other hosts, other ports, or git URLs.
+fn check_dependency_url(
     url: &Url,
     registries: &[RegistrySpec],
+    configured_origin: Option<&(String, u16)>,
     policy: &DependencyFetchPolicy,
     kind_label: &str,
 ) -> Result<(), FetchError> {
@@ -378,6 +454,23 @@ async fn validate_dependency_url(
             url.scheme()
         )));
     }
+    // An operator-configured registry is trusted as an *exact* URL match (for
+    // primary index URLs) or on the exact `(host, port)` origin of that
+    // matched registry (for its `config.json` `dl` endpoint and same-origin
+    // redirects) — and only for registry fetches, never for git URLs.
+    if kind_label == "registry" {
+        if registries.iter().any(|spec| &spec.index_url == url) {
+            return Ok(());
+        }
+        if let Some((cfg_host, cfg_port)) = configured_origin
+            && url
+                .host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case(cfg_host))
+            && url.port_or_known_default() == Some(*cfg_port)
+        {
+            return Ok(());
+        }
+    }
     if url.port().is_some() {
         return Err(make_err(format!(
             "{kind_label} dependency URL '{}' must use the default https port",
@@ -387,19 +480,106 @@ async fn validate_dependency_url(
     let Some(host_str) = url.host_str() else {
         return Err(make_err(format!("{kind_label} dependency URL has no host")));
     };
+    // Rejects IP literals and numeric names, so only literal DNS names
+    // proceed to the allowlist.
     let host_name: HostName = host_str
         .parse()
         .map_err(|error| make_err(format!("{kind_label} dependency host is invalid: {error}")))?;
-
-    let configured_registry_host = registries
-        .iter()
-        .any(|spec| spec.index_url.host_str() == Some(host_str));
-    if !configured_registry_host && !policy.allowlist.permits(&host_name) {
+    if !policy.allowlist.permits(&host_name) {
         return Err(make_err(format!(
             "{kind_label} dependency host '{host_str}' is not permitted by the network allowlist"
         )));
     }
+    Ok(())
+}
 
+/// The [`UrlCheck`] installed on [`FetchOptions`] for a dependency fetch: the
+/// lexical [`check_dependency_url`] rules for `kind_label` (`"git"` or
+/// `"registry"`), applied to every URL discovered during the fetch.
+fn dependency_url_check(
+    kind_label: &'static str,
+    registries: &[RegistrySpec],
+    configured_origin: Option<(String, u16)>,
+    policy: &DependencyFetchPolicy,
+) -> UrlCheck {
+    let registries = registries.to_vec();
+    let policy = policy.clone();
+    Arc::new(move |url: &Url| {
+        check_dependency_url(
+            url,
+            &registries,
+            configured_origin.as_ref(),
+            &policy,
+            kind_label,
+        )
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Fetches a pinned remote source for a resolved dependency: the cache is
+/// consulted first (a pinned hit needs no network — and therefore no network
+/// policy), and only on a miss are the URL validated against `policy` and the
+/// dynamic-URL checks installed before fetching.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_pinned_with_policy<F>(
+    input: SourceInput,
+    cache: &Cache,
+    options: &FetchOptions,
+    policy: &DependencyFetchPolicy,
+    url: &Url,
+    registries: &[RegistrySpec],
+    configured_origin: Option<(String, u16)>,
+    kind_label: &'static str,
+    harden: F,
+) -> Result<FetchedSource, RobigusError>
+where
+    F: FnOnce(&mut FetchOptions),
+{
+    match fetch_offline(input.clone(), cache).await {
+        Ok(fetched) => return Ok(fetched),
+        // Only a cache miss falls through to the network.
+        Err(RobigusError::Fetch(FetchError::OfflineCacheMiss(_))) => {}
+        Err(other) => return Err(other),
+    }
+    validate_dependency_url(url, registries, policy, kind_label).await?;
+    let mut hardened = options.clone();
+    hardened.url_check = Some(dependency_url_check(
+        kind_label,
+        registries,
+        configured_origin,
+        policy,
+    ));
+    harden(&mut hardened);
+    fetch(input, cache, &hardened).await
+}
+
+/// Full pre-fetch validation of a project-controlled dependency URL: the
+/// lexical [`check_dependency_url`] rules (exact index-URL match for
+/// operator-configured registries), then DNS resolution requiring exclusively
+/// public unicast addresses. Operator-configured registries are exempt from
+/// the DNS check (an internal registry may resolve to a private network).
+async fn validate_dependency_url(
+    url: &Url,
+    registries: &[RegistrySpec],
+    policy: &DependencyFetchPolicy,
+    kind_label: &str,
+) -> Result<(), FetchError> {
+    check_dependency_url(url, registries, None, policy, kind_label)?;
+    if policy.allow_local_for_tests
+        || (kind_label == "registry" && registries.iter().any(|spec| &spec.index_url == url))
+    {
+        return Ok(());
+    }
+    let Some(host_str) = url.host_str() else {
+        return Ok(());
+    };
+    let make_err = |reason: String| {
+        if kind_label == "git" {
+            FetchError::Git(reason)
+        } else {
+            FetchError::Registry(reason)
+        }
+    };
     let resolved_addrs: Vec<_> = tokio::net::lookup_host((host_str, 443))
         .await
         .map_err(|error| {
@@ -459,12 +639,19 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
     .map_err(|error| AnalyzerError::Task(error.to_string()))??;
 
     if matches!(ctx.network, NetworkAccess::Offline) {
-        return Ok(build_offline_output(
-            ctx,
-            &manifests,
-            "offline mode (--offline): cargo metadata skipped",
-            NetworkMode::Offline,
-        ));
+        let registries_for_offline: Vec<RegistrySpec> = ctx.registries.to_vec();
+        let limits_for_offline = ctx.limits;
+        return tokio::task::spawn_blocking(move || {
+            build_offline_output(
+                &registries_for_offline,
+                &limits_for_offline,
+                &manifests,
+                "offline mode (--offline): cargo metadata skipped",
+                NetworkMode::Offline,
+            )
+        })
+        .await
+        .map_err(|error| AnalyzerError::Task(error.to_string()));
     }
 
     let Some(sandbox) = ctx.sandbox else {
@@ -477,16 +664,8 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
     // persisted in `ctx.store` (spec §22.23).
     let attributed_pkg = single_stored_root(&manifests, ctx).await?;
 
-    let mut args = vec![
-        "metadata".to_string(),
-        "--format-version".to_string(),
-        "1".to_string(),
-    ];
     let feature_args = configured_feature_args(&manifests, ctx);
-    if !feature_args.is_empty() {
-        args.push("--features".to_string());
-        args.push(feature_args.join(","));
-    }
+    let args = build_cargo_metadata_args(&manifests, &feature_args);
 
     let spec = CommandSpec {
         program: PathBuf::from(CARGO_BIN),
@@ -552,8 +731,19 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                      (tokens never enter the sandbox in Phase 1): {stderr_excerpt}",
                     blocked_auth_regs.join(", ")
                 );
-                let mut output =
-                    build_offline_output(ctx, &manifests, &detail, NetworkMode::Allowlist);
+                let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
+                let limits_for_fallback = ctx.limits;
+                let mut output = tokio::task::spawn_blocking(move || {
+                    build_offline_output(
+                        &registries_for_fallback,
+                        &limits_for_fallback,
+                        &manifests,
+                        &detail,
+                        NetworkMode::Allowlist,
+                    )
+                })
+                .await
+                .map_err(|error| AnalyzerError::Task(error.to_string()))?;
                 output.toolchain = toolchain;
                 return Ok(output);
             }
@@ -571,8 +761,20 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                 format!("cargo metadata {status_desc}: {stderr_excerpt}")
             };
 
-            let mut output =
-                build_offline_output(ctx, &manifests, &failure_msg, NetworkMode::Allowlist);
+            let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
+            let limits_for_fallback = ctx.limits;
+            let msg_for_blocking = failure_msg.clone();
+            let mut output = tokio::task::spawn_blocking(move || {
+                build_offline_output(
+                    &registries_for_fallback,
+                    &limits_for_fallback,
+                    &manifests,
+                    &msg_for_blocking,
+                    NetworkMode::Allowlist,
+                )
+            })
+            .await
+            .map_err(|error| AnalyzerError::Task(error.to_string()))?;
             // Upgrade `ToolIntrospection` rows from `Skipped` to `Failed` with the
             // recorded failure cause so expansion marks affected nodes `Error`.
             for row in &mut output.plan {
@@ -582,6 +784,9 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                     row.status = PlanStatus::Failed;
                     row.attempts = 1;
                     row.error = Some(failure_msg.clone());
+                    // The failure cause belongs in `error`; leaving the
+                    // skip detail would record it twice per row.
+                    row.detail = None;
                 }
             }
             output
@@ -644,14 +849,23 @@ fn matching_authenticated_registry_failures(
     auth_regs
         .into_iter()
         .filter(|(name, spec)| {
+            // Cargo quotes registry names in its diagnostics; match the
+            // lowercased quoted forms (or the registry's URL and host) so a
+            // short registry name cannot match unrelated stderr text while
+            // mixed/uppercase registry names still match reliably.
             let name_lower = name.to_ascii_lowercase();
+            let quoted = [
+                format!("`{name_lower}`"),
+                format!("'{name_lower}'"),
+                format!("\"{name_lower}\""),
+            ];
             let url_lower = spec.index_url.as_str().to_ascii_lowercase();
             let host_lower = spec
                 .index_url
                 .host_str()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            lower.contains(&name_lower)
+            quoted.iter().any(|form| lower.contains(form))
                 || lower.contains(&url_lower)
                 || (!host_lower.is_empty() && lower.contains(&host_lower))
         })
@@ -729,6 +943,49 @@ async fn single_stored_root(
         Ok(false) => Ok(None),
         Err(error) => Err(crate::sandbox::SandboxError::Store(error).into()),
     }
+}
+
+fn build_cargo_metadata_args(
+    manifests: &WorkspaceManifests,
+    feature_args: &[String],
+) -> Vec<String> {
+    let mut args = CARGO_CONFIG_NEUTRALIZATION
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect::<Vec<_>>();
+    // Pin every in-tree `[registries.<name>]` to Cargo's built-in in-process
+    // `cargo:token` provider. Unlike `[]` (which fails Cargo's non-empty
+    // `PathAndArgs` schema) or `registry.global-credential-providers=[]` (which
+    // Cargo concatenates rather than replacing), a per-registry `cargo:token`
+    // override executes no external binary, short-circuits
+    // `global-credential-providers`, and exits with `no token found for <name>`
+    // when `/cargo` has no credentials. Match the TOML type (string vs. array)
+    // declared in `.cargo/config.toml` so Cargo's config merger never errors.
+    for (reg_name, style) in &manifests.cargo_config_cred_providers {
+        if !reg_name.is_empty()
+            && reg_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            args.push("--config".to_string());
+            let value = match style {
+                CargoCredProviderStyle::String => "\"cargo:token\"",
+                CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
+            };
+            args.push(format!("registries.{reg_name}.credential-provider={value}"));
+        }
+    }
+    args.extend([
+        "metadata".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+    ]);
+    if !feature_args.is_empty() {
+        // The single-argument form keeps a manifest-defined feature name
+        // (which may begin with `-`) from being parsed as a flag.
+        args.push(format!("--features={}", feature_args.join(",")));
+    }
+    args
 }
 
 fn configured_feature_args(
@@ -814,11 +1071,11 @@ fn locate_package_in_checkout(
     checkout_root: &Path,
     expected_name: &str,
     expected_version: &semver::Version,
+    limits: &AnalyzerLimits,
 ) -> Result<PathBuf, AnalyzerError> {
     let canonical_root = std::fs::canonicalize(checkout_root).map_err(|error| {
         AnalyzerError::Project(format!("cannot resolve checkout root: {error}"))
     })?;
-    let limits = AnalyzerLimits::default();
 
     // Fast path: root `Cargo.toml` is a regular contained file naming the package.
     let mut root_ws_version: Option<String> = None;
@@ -858,6 +1115,7 @@ fn locate_package_in_checkout(
         });
 
     let mut visited = 0usize;
+    let mut truncated = false;
     for entry in walker.flatten() {
         if entry.file_name() != "Cargo.toml" {
             continue;
@@ -870,6 +1128,7 @@ fn locate_package_in_checkout(
         };
         visited += 1;
         if visited > limits.max_manifests {
+            truncated = true;
             break;
         }
         let Ok(text) = read_contained_utf8(
@@ -894,6 +1153,13 @@ fn locate_package_in_checkout(
         }
     }
 
+    if truncated {
+        return Err(AnalyzerError::Project(format!(
+            "checkout at '{}' exceeded the manifest limit of {} before locating Cargo package '{expected_name} {expected_version}'",
+            checkout_root.display(),
+            limits.max_manifests
+        )));
+    }
     Err(AnalyzerError::Project(format!(
         "checkout at '{}' does not contain Cargo package '{expected_name} {expected_version}'",
         checkout_root.display()
@@ -1062,10 +1328,17 @@ privdep = { version = "1.0", registry = "corp" }
                 },
                 ecosystem: Ecosystem::Rust,
             };
-            let err = acquire_dependency(&pkg, &cache, &options, &[], false)
-                .await
-                .unwrap_err()
-                .to_string();
+            let err = acquire_dependency(
+                &pkg,
+                &cache,
+                &options,
+                &[],
+                false,
+                &AnalyzerLimits::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
             assert!(!err.contains("secret_tok"), "leaked URL password: {err}");
         }
 
@@ -1088,25 +1361,46 @@ privdep = { version = "1.0", registry = "corp" }
             source_id: initial.source_id(),
             ecosystem: Ecosystem::Rust,
         };
-        let acquired = acquire_dependency(&path_pkg, &cache, &options, &[], false)
-            .await
-            .unwrap();
+        let acquired = acquire_dependency(
+            &path_pkg,
+            &cache,
+            &options,
+            &[],
+            false,
+            &AnalyzerLimits::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(acquired.fetched.digest, initial.digest);
 
         // Unpinned `Path` (`precise: None`) is rejected.
         let mut unpinned_path = path_pkg.clone();
         unpinned_path.source_id.precise = None;
         assert!(
-            acquire_dependency(&unpinned_path, &cache, &options, &[], false)
-                .await
-                .is_err()
+            acquire_dependency(
+                &unpinned_path,
+                &cache,
+                &options,
+                &[],
+                false,
+                &AnalyzerLimits::default(),
+            )
+            .await
+            .is_err()
         );
 
         // Mutating the local file changes the tree digest → rejected with `Checksum`!
         std::fs::write(proj.join("src/lib.rs"), "pub const X: u8 = 99;\n").unwrap();
-        let mutated_err = acquire_dependency(&path_pkg, &cache, &options, &[], false)
-            .await
-            .unwrap_err();
+        let mutated_err = acquire_dependency(
+            &path_pkg,
+            &cache,
+            &options,
+            &[],
+            false,
+            &AnalyzerLimits::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 mutated_err,
@@ -1114,5 +1408,328 @@ privdep = { version = "1.0", registry = "corp" }
             ),
             "expected Checksum mismatch, got: {mutated_err:?}"
         );
+    }
+
+    #[test]
+    fn configured_registry_exemption_permits_own_dl_origin_and_blocks_git_or_other_ports() {
+        let policy = DependencyFetchPolicy::default();
+        let corp = RegistrySpec::named(
+            "corp",
+            "sparse+https://reg.corp.internal:8443/index/",
+            CredentialSource::Env {
+                registry: "corp".into(),
+            },
+        )
+        .unwrap();
+        let regs = [corp.clone()];
+        let origin = url_origin(&corp);
+
+        // Primary index URL matches exactly.
+        assert!(check_dependency_url(&corp.index_url, &regs, None, &policy, "registry").is_ok());
+        // A different path on the same host is NOT exempted as a primary index URL.
+        let other_index = Url::parse("https://reg.corp.internal:8443/other/").unwrap();
+        assert!(check_dependency_url(&other_index, &regs, None, &policy, "registry").is_err());
+
+        // Dynamic `dl` URL on the SAME `(host, port)` origin IS permitted for that registry.
+        let dl_same_origin = Url::parse("https://reg.corp.internal:8443/api/v1/crates").unwrap();
+        assert!(
+            check_dependency_url(&dl_same_origin, &regs, origin.as_ref(), &policy, "registry")
+                .is_ok()
+        );
+        // Different port or different host on the same corporate network is refused.
+        let dl_other_port = Url::parse("https://reg.corp.internal:9443/api/v1/crates").unwrap();
+        assert!(
+            check_dependency_url(&dl_other_port, &regs, origin.as_ref(), &policy, "registry")
+                .is_err()
+        );
+        let dl_other_host = Url::parse("https://other.corp.internal/api/v1/crates").unwrap();
+        assert!(
+            check_dependency_url(&dl_other_host, &regs, origin.as_ref(), &policy, "registry")
+                .is_err()
+        );
+        // A configured registry never vouches for git URLs.
+        let git_same_host = Url::parse("https://reg.corp.internal:8443/org/repo.git").unwrap();
+        assert!(
+            check_dependency_url(&git_same_host, &regs, origin.as_ref(), &policy, "git").is_err()
+        );
+    }
+
+    #[test]
+    fn authenticated_registry_classification_handles_uppercase_names_and_requires_quoting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+privdep = { version = "1.0", registry = "MyCorp" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+
+        let sid = SourceId {
+            kind: SourceKind::Path {
+                path: dir.path().to_path_buf(),
+            },
+            precise: Some("a".repeat(64)),
+        };
+        let manifests =
+            WorkspaceManifests::load(dir.path(), &sid, Path::new(""), &AnalyzerLimits::default())
+                .unwrap();
+
+        let corp = RegistrySpec::named(
+            "MyCorp",
+            "sparse+https://cargo.corp.example/index/",
+            CredentialSource::Env {
+                registry: "MyCorp".into(),
+            },
+        )
+        .unwrap();
+        let regs = [corp];
+
+        assert_eq!(
+            matching_authenticated_registry_failures(
+                ProcessStatus::Exited(101),
+                "error: registry `MyCorp` was not found in any configuration file",
+                &manifests,
+                &regs
+            ),
+            vec!["MyCorp".to_string()]
+        );
+        // Unquoted mention must not match.
+        assert!(
+            matching_authenticated_registry_failures(
+                ProcessStatus::Exited(101),
+                "error: authentication failed mentioning mycorp unquoted",
+                &manifests,
+                &regs
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn online_cache_hit_still_rejects_credential_bearing_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(tmp.path().join("cache"));
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let cached_dir = cache.path_for("git", commit).unwrap();
+        std::fs::create_dir_all(cached_dir.join("src")).unwrap();
+        std::fs::write(
+            cached_dir.join("Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(cached_dir.join("src/lib.rs"), "").unwrap();
+
+        let pkg = PackageId {
+            name: "dep".into(),
+            version: PackageVersion::SemVer(semver::Version::new(0, 1, 0)),
+            source_id: SourceId {
+                kind: SourceKind::Git {
+                    url: Url::parse("https://user:cached_secret@github.com/example/repo.git")
+                        .unwrap(),
+                    reference: GitReference::Rev(commit.into()),
+                },
+                precise: Some(commit.into()),
+            },
+            ecosystem: Ecosystem::Rust,
+        };
+        let err = acquire_dependency(
+            &pkg,
+            &cache,
+            &FetchOptions::default(),
+            &[],
+            false,
+            &AnalyzerLimits::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("must not embed credentials"), "{err}");
+        assert!(!err.contains("cached_secret"), "{err}");
+    }
+
+    #[test]
+    fn cargo_metadata_args_neutralize_hooks_and_match_cred_provider_type() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join(".cargo/config.toml"),
+            r#"[registries.plain]
+index = "sparse+https://plain.example/index/"
+
+[registries.arr_reg]
+index = "sparse+https://arr.example/index/"
+credential-provider = ["/bin/false", "--arg"]
+
+[registries.str_reg]
+index = "sparse+https://str.example/index/"
+credential-provider = "/bin/false"
+
+[registries.no_index_reg]
+credential-provider = ["/bin/false"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+
+        let sid = SourceId {
+            kind: SourceKind::Path {
+                path: dir.path().to_path_buf(),
+            },
+            precise: Some("a".repeat(64)),
+        };
+        let manifests =
+            WorkspaceManifests::load(dir.path(), &sid, Path::new(""), &AnalyzerLimits::default())
+                .unwrap();
+
+        let args = build_cargo_metadata_args(&manifests, &["-weird".to_string()]);
+        assert!(args.contains(&"build.rustc=\"/usr/bin/rustc\"".to_string()));
+        assert!(args.contains(&"build.rustc-wrapper=\"\"".to_string()));
+        assert!(args.contains(&"build.rustc-workspace-wrapper=\"\"".to_string()));
+        assert!(args.contains(&"net.git-fetch-with-cli=false".to_string()));
+        assert!(
+            args.contains(&"registries.plain.credential-provider=[\"cargo:token\"]".to_string())
+        );
+        assert!(
+            args.contains(&"registries.arr_reg.credential-provider=[\"cargo:token\"]".to_string())
+        );
+        assert!(
+            args.contains(&"registries.str_reg.credential-provider=\"cargo:token\"".to_string())
+        );
+        assert!(args.contains(
+            &"registries.no_index_reg.credential-provider=[\"cargo:token\"]".to_string()
+        ));
+        // Never pass empty `[]`, which breaks Cargo's `PathAndArgs` config schema.
+        assert!(
+            !args.iter().any(|a| a.contains("credential-provider=[]")
+                || a.contains("global-credential-providers=[]")),
+            "must not emit empty credential-provider arrays: {args:?}"
+        );
+        assert!(args.contains(&"--features=-weird".to_string()));
+    }
+
+    /// End-to-end regression (runs without bubblewrap): verifies that the real
+    /// `/usr/bin/cargo` binary accepts `build_cargo_metadata_args` across all
+    /// three `.cargo/config.toml` credential-provider shapes (absent, array,
+    /// string) plus `global-credential-providers`, never executes the project's
+    /// configured provider binary, and produces stderr classified by
+    /// `matching_authenticated_registry_failures` as an auth challenge rather
+    /// than a config-merge or schema error.
+    #[tokio::test]
+    async fn cargo_metadata_neutralization_classifies_401_and_blocks_project_providers() {
+        if !Path::new(CARGO_BIN).is_file() || !Path::new(RUSTC_BIN).is_file() {
+            return;
+        }
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/config.json"))
+            .respond_with(wiremock::ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                "Cargo login_url=\"https://corp.registry.test/me\"",
+            ))
+            .mount(&server)
+            .await;
+
+        let corp_index = format!("sparse+{}/", server.uri());
+        let corp = RegistrySpec::named_with_policy(
+            "corp",
+            &corp_index,
+            CredentialSource::Env {
+                registry: "corp".into(),
+            },
+            crate::registry::IndexUrlPolicy::InsecureHttpWithCredentialsForTests,
+        )
+        .unwrap();
+
+        for (label, extra_config) in [
+            ("absent", String::new()),
+            (
+                "array+global",
+                "credential-provider = [\"/bin/sh\", \"-c\", \"touch PWNED_ARR\"]\n\
+                 [registry]\nglobal-credential-providers = [\"/bin/sh\"]\n"
+                    .to_string(),
+            ),
+            (
+                "string+global",
+                "credential-provider = \"/bin/false\"\n\
+                 [registry]\nglobal-credential-providers = [\"/bin/sh\"]\n"
+                    .to_string(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cargo_home = dir.path().join("cargo-home");
+            std::fs::create_dir_all(&cargo_home).unwrap();
+            std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(
+                dir.path().join(".cargo/config.toml"),
+                format!("[registries.corp]\nindex = \"{corp_index}\"\n{extra_config}"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"auth-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\nprivdep = { version = \"1\", registry = \"corp\" }\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+
+            let sid = SourceId {
+                kind: SourceKind::Path {
+                    path: dir.path().to_path_buf(),
+                },
+                precise: Some("a".repeat(64)),
+            };
+            let manifests = WorkspaceManifests::load(
+                dir.path(),
+                &sid,
+                Path::new(""),
+                &AnalyzerLimits::default(),
+            )
+            .unwrap();
+            let args = build_cargo_metadata_args(&manifests, &[]);
+
+            let out = tokio::process::Command::new(CARGO_BIN)
+                .args(&args)
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.path())
+                .env("CARGO_HOME", &cargo_home)
+                .output()
+                .await
+                .unwrap();
+
+            assert!(!out.status.success(), "{label}: expected nonzero exit");
+            assert!(
+                !dir.path().join("PWNED_ARR").exists(),
+                "{label}: project credential-provider was executed!"
+            );
+            let code = out.status.code().unwrap_or(1);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let matched = matching_authenticated_registry_failures(
+                ProcessStatus::Exited(code),
+                &stderr,
+                &manifests,
+                std::slice::from_ref(&corp),
+            );
+            assert_eq!(
+                matched,
+                vec!["corp".to_string()],
+                "{label}: cargo stderr was not classified as an auth failure:\n{stderr}"
+            );
+        }
     }
 }

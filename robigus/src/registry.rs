@@ -467,6 +467,9 @@ pub struct RegistryClient {
     credentials: CredentialCache,
     /// Hosts that may receive the token: the index host, then the `dl` host.
     token_hosts: std::sync::Mutex<Vec<(String, String, u16)>>,
+    /// Network-policy check for registry-discovered URLs (the `dl`
+    /// endpoint and redirect targets); unset for root fetches.
+    url_check: Option<crate::fetch::UrlCheck>,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -486,8 +489,23 @@ impl RegistryClient {
     /// a registry with any credential source must use `https`, so a token
     /// is never sent over plain HTTP.
     pub fn new(registry: RegistrySpec, limits: DownloadLimits) -> Result<Self, FetchError> {
+        Self::new_with_url_policy(registry, limits, None)
+    }
+
+    /// Like [`RegistryClient::new`], applying a lexical network-policy check
+    /// ([`crate::fetch::UrlCheck`]) to every URL the registry itself decides
+    /// to use: the `config.json` download endpoint and HTTP redirect targets.
+    /// Host-side dependency acquisition installs the
+    /// [`crate::DependencyFetchPolicy`] checks here, so a registry cannot
+    /// direct fetching (which may carry its token) at a host the operator never
+    /// allowed.
+    pub fn new_with_url_policy(
+        registry: RegistrySpec,
+        limits: DownloadLimits,
+        url_check: Option<crate::fetch::UrlCheck>,
+    ) -> Result<Self, FetchError> {
         validate_spec(&registry)?;
-        let http = crate::fetch::http_client(&limits)
+        let http = crate::fetch::http_client(&limits, &url_check)
             .map_err(|error| FetchError::Registry(format!("http client failed: {error}")))?;
         let index = &registry.index_url;
         let token_hosts = vec![scope_of(index)];
@@ -498,6 +516,7 @@ impl RegistryClient {
             config: tokio::sync::OnceCell::new(),
             credentials: CredentialCache::default(),
             token_hosts: std::sync::Mutex::new(token_hosts),
+            url_check,
         })
     }
 
@@ -571,6 +590,23 @@ impl RegistryClient {
         }
         let config = self.config().await?;
         let url = download_url(&config.dl, &record)?;
+        if url.scheme() != "https" && self.registry.index_url.scheme() == "https" {
+            return Err(FetchError::Registry(format!(
+                "download URL from {} must use https",
+                self.registry.label()
+            )));
+        }
+        // Re-check the substituted download URL against `url_check` so marker
+        // substitution cannot introduce a parser differential relative to the
+        // `config.json` template check.
+        if let Some(check) = &self.url_check
+            && let Err(reason) = check(&url)
+        {
+            return Err(FetchError::Registry(format!(
+                "download URL from {} was refused by the network policy: {reason}",
+                self.registry.label()
+            )));
+        }
         let bytes = self
             .get(url, "crate download", false)
             .await?
@@ -623,6 +659,19 @@ impl RegistryClient {
                     return Err(FetchError::Registry(format!(
                         "config.json `dl` from {} must use https",
                         self.registry.label()
+                    )));
+                }
+                // The `dl` URL is registry-controlled: when a network policy is
+                // installed it must pass *before* the host may receive the
+                // token, so a hostile registry cannot aim an authenticated
+                // download at an internal or unallowlisted endpoint.
+                if let Some(check) = &self.url_check
+                    && let Err(reason) = check(&dl)
+                {
+                    return Err(FetchError::Registry(format!(
+                        "config.json `dl` from {} was refused by the network policy: {}",
+                        self.registry.label(),
+                        reason
                     )));
                 }
                 {

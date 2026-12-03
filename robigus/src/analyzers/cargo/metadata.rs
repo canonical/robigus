@@ -11,9 +11,12 @@ use cargo_metadata::{
 use semver::VersionReq;
 
 use super::cfg::{PackageFeatures, combine_predicates, platform_to_predicate};
-use super::lockfile::{CargoLock, CargoSourceKind, classify_cargo_source};
+use super::lockfile::{
+    CargoLock, CargoSourceKind, classify_cargo_source, scrub_url_credentials_in_text,
+};
 use super::manifest::{
-    WorkspaceManifests, append_build_script_and_links, node_rel_path, resolve_contained_path,
+    WorkspaceManifests, append_build_script_and_links, node_rel_path, resolve_contained_file_path,
+    resolve_contained_path,
 };
 use crate::analyzers::{
     AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, ExpansionTask, NetworkMode,
@@ -284,7 +287,13 @@ pub(super) fn map_cargo_metadata(
                 .then(|| feature_model.activation_predicate(alias));
             let predicate = combine_predicates(platform_pred, optional_pred);
 
-            let version_req = dependency_version_req(decl, parsed_manifest, alias, dep_kind);
+            let version_req = dependency_version_req(
+                decl,
+                parsed_manifest,
+                alias,
+                dep_kind,
+                platform_spec.as_deref(),
+            );
             let requirement = Requirement {
                 kind: RequirementKind::Crate,
                 name: decl.name.clone(),
@@ -404,43 +413,88 @@ pub(super) fn map_cargo_metadata(
                     let predicate = match &kind_info.target {
                         Some(platform) => match platform_to_predicate(platform) {
                             Ok(pred) => pred,
-                            Err(_) => continue,
+                            Err(problem) => {
+                                output.diagnostics.push(AnalyzerDiagnostic {
+                                    path: manifest_rel_for_diag.clone(),
+                                    message: problem,
+                                });
+                                continue;
+                            }
                         },
                         None => Predicate::TRUE,
                     };
-                    if let Some(PackageResolution::Resolved {
-                        id: to_id,
-                        lock_location,
-                        in_tree_dir: target_in_tree,
-                        ..
-                    }) = resolutions.get(&target_pkg.id)
-                    {
-                        output.diagnostics.push(AnalyzerDiagnostic {
-                            path: manifest_rel_for_diag.clone(),
-                            message: format!(
-                                "resolved dependency '{} {}' from '{}' did not match any manifest declaration",
-                                target_pkg.name, target_pkg.version, pkg.name
-                            ),
-                        });
-                        let (confidence, evidence) = build_resolved_evidence(
-                            None,
-                            lock_location.clone(),
-                            target_in_tree.is_some() && target_pkg.source.is_none(),
-                            Some("unmatched cargo metadata resolve edge"),
-                        );
-                        output.edges.push(Edge {
-                            from: from_id.clone(),
-                            to: Some(to_id.clone()),
-                            requirement: Requirement {
-                                kind: RequirementKind::Crate,
-                                name: target_pkg.name.to_string(),
-                                version_req: None,
-                            },
-                            kinds: BTreeSet::from([dep_kind]),
-                            predicate,
-                            confidence,
-                            evidence,
-                        });
+                    match resolutions.get(&target_pkg.id) {
+                        Some(PackageResolution::Resolved {
+                            id: to_id,
+                            lock_location,
+                            in_tree_dir: target_in_tree,
+                            ..
+                        }) => {
+                            output.diagnostics.push(AnalyzerDiagnostic {
+                                path: manifest_rel_for_diag.clone(),
+                                message: format!(
+                                    "resolved dependency '{} {}' from '{}' did not match any manifest declaration",
+                                    target_pkg.name, target_pkg.version, pkg.name
+                                ),
+                            });
+                            let (confidence, evidence) = build_resolved_evidence(
+                                None,
+                                lock_location.clone(),
+                                target_in_tree.is_some() && target_pkg.source.is_none(),
+                                Some("unmatched cargo metadata resolve edge"),
+                            );
+                            output.edges.push(Edge {
+                                from: from_id.clone(),
+                                to: Some(to_id.clone()),
+                                requirement: Requirement {
+                                    kind: RequirementKind::Crate,
+                                    name: target_pkg.name.to_string(),
+                                    version_req: None,
+                                },
+                                kinds: BTreeSet::from([dep_kind]),
+                                predicate,
+                                confidence,
+                                evidence,
+                            });
+                        }
+                        Some(PackageResolution::Unresolved { reason }) => {
+                            output.diagnostics.push(AnalyzerDiagnostic {
+                                path: manifest_rel_for_diag.clone(),
+                                message: format!(
+                                    "unmatched resolve dependency '{} {}' from '{}' remained unresolved: {reason}",
+                                    target_pkg.name, target_pkg.version, pkg.name
+                                ),
+                            });
+                            let detail = join_notes(
+                                Some(reason.as_str()),
+                                Some("unmatched cargo metadata resolve edge"),
+                            );
+                            let evidence = build_unresolved_online_evidence(None, detail);
+                            output.edges.push(Edge {
+                                from: from_id.clone(),
+                                to: None,
+                                requirement: Requirement {
+                                    kind: RequirementKind::Crate,
+                                    name: target_pkg.name.to_string(),
+                                    version_req: None,
+                                },
+                                kinds: BTreeSet::from([dep_kind]),
+                                predicate,
+                                confidence: UNRESOLVED_ONLINE_CONFIDENCE,
+                                evidence,
+                            });
+                        }
+                        Some(PackageResolution::PathEscaped { reason }) => {
+                            output.diagnostics.push(AnalyzerDiagnostic {
+                                path: manifest_rel_for_diag.clone(),
+                                message: reason.clone(),
+                            });
+                            extra_node_errors
+                                .entry(from_id.clone())
+                                .or_default()
+                                .push(reason.clone());
+                        }
+                        None => {}
                     }
                 }
             }
@@ -778,18 +832,30 @@ fn dependency_version_req(
     parsed_manifest: Option<&super::manifest::ParsedCargoPackage>,
     alias: &str,
     dep_kind: DependencyKind,
+    platform_spec: Option<&str>,
 ) -> Option<VersionConstraint> {
     if decl.req != VersionReq::STAR {
         return Some(VersionConstraint::SemVer(decl.req.clone()));
     }
     // `cargo metadata` reports `*` both when the user wrote `version = "*"` and
     // when a path/git dependency omitted `version` entirely. Consult the parsed
-    // in-tree manifest when available so omitted versions stay `None`.
+    // in-tree manifest when available so omitted versions stay `None`, matching
+    // `platform_spec` first when the same dependency appears in multiple tables.
     if let Some(pm) = parsed_manifest
         && let Some(found) = pm
             .declarations
             .iter()
-            .find(|d| d.crate_name == decl.name && d.alias == alias && d.kind == dep_kind)
+            .find(|d| {
+                d.crate_name == decl.name
+                    && d.alias == alias
+                    && d.kind == dep_kind
+                    && d.platform_spec.as_deref() == platform_spec
+            })
+            .or_else(|| {
+                pm.declarations
+                    .iter()
+                    .find(|d| d.crate_name == decl.name && d.alias == alias && d.kind == dep_kind)
+            })
     {
         return found.version_req.clone();
     }
@@ -873,8 +939,13 @@ fn unresolved_declaration_reason(
     registries: &[RegistrySpec],
 ) -> String {
     if let Some(reg_url) = &decl.registry {
+        let candidate = if reg_url.starts_with("sparse+") || reg_url.starts_with("registry+") {
+            reg_url.clone()
+        } else {
+            format!("sparse+{reg_url}")
+        };
         if let CargoSourceKind::Registry { index_url } =
-            classify_cargo_source(&format!("sparse+{reg_url}"), registries)
+            classify_cargo_source(&candidate, registries)
             && let Some(spec) = registries.iter().find(|s| s.index_url == index_url)
         {
             let label = spec.name.as_deref().unwrap_or(index_url.as_str());
@@ -890,7 +961,10 @@ fn unresolved_declaration_reason(
                 decl.name
             );
         }
-        return format!("unresolved dependency from registry '{reg_url}'");
+        return format!(
+            "unresolved dependency from registry '{}'",
+            scrub_url_credentials_in_text(reg_url)
+        );
     }
     if decl.optional {
         return format!(
@@ -1007,17 +1081,6 @@ fn scan_vendored_package_build_script(
     else {
         return;
     };
-    let Some(raw_rel) = custom_build
-        .src_path
-        .as_std_path()
-        .strip_prefix(sandbox_source_root)
-        .ok()
-    else {
-        return;
-    };
-    let Ok(script_rel) = resolve_contained_path(canonical_tree_root, Path::new(""), raw_rel) else {
-        return;
-    };
     let mut row = PlanRow::new(
         PlanSubject::Package(id.clone()),
         AnalyzerId::Cargo,
@@ -1026,23 +1089,79 @@ fn scan_vendored_package_build_script(
         PlanStatus::Complete,
     );
     row.attempts = 1;
-    if let Ok(source) = super::manifest::read_contained_utf8(
+    let Some(raw_rel) = custom_build
+        .src_path
+        .as_std_path()
+        .strip_prefix(sandbox_source_root)
+        .ok()
+    else {
+        output.diagnostics.push(AnalyzerDiagnostic {
+            path: manifest_rel,
+            message: format!(
+                "vendored build script of '{} {}' is not inside the source tree",
+                pkg.name, pkg.version
+            ),
+        });
+        row.status = PlanStatus::Failed;
+        row.error = Some(format!(
+            "vendored build script of '{} {}' is not inside the source tree",
+            pkg.name, pkg.version
+        ));
+        output.plan.push(row);
+        return;
+    };
+    // Keep the leaf uncanonicalized so `read_contained_utf8`'s `O_NOFOLLOW`
+    // refuses even an intra-tree leaf symlink.
+    let script_rel = match resolve_contained_file_path(canonical_tree_root, Path::new(""), raw_rel)
+    {
+        Ok(rel) => rel,
+        Err(reason) => {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: manifest_rel,
+                message: format!(
+                    "vendored build script of '{} {}' escapes the source tree: {reason}",
+                    pkg.name, pkg.version
+                ),
+            });
+            row.status = PlanStatus::Failed;
+            row.error = Some(format!(
+                "vendored build script of '{} {}' escapes the source tree",
+                pkg.name, pkg.version
+            ));
+            output.plan.push(row);
+            return;
+        }
+    };
+    match super::manifest::read_contained_utf8(
         canonical_tree_root,
         Path::new(""),
         &script_rel,
         limits.max_file_bytes,
     ) {
-        let findings = super::build_script::scan_build_script(&source);
-        row.detail = Some(format!(
-            "scanned '{}' ({} finding(s))",
-            script_rel.display(),
-            findings.len()
-        ));
-        output.edges.extend(super::build_script::findings_to_edges(
-            id,
-            &script_rel,
-            &findings,
-        ));
+        Ok(source) => {
+            let findings = super::build_script::scan_build_script(&source);
+            row.detail = Some(format!(
+                "scanned '{}' ({} finding(s))",
+                script_rel.display(),
+                findings.len()
+            ));
+            output.edges.extend(super::build_script::findings_to_edges(
+                id,
+                &script_rel,
+                &findings,
+            ));
+        }
+        Err(reason) => {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: script_rel.clone(),
+                message: format!("vendored build script not scanned: {reason}"),
+            });
+            row.status = PlanStatus::Failed;
+            row.error = Some(format!(
+                "could not scan '{}': {reason}",
+                script_rel.display()
+            ));
+        }
     }
     output.plan.push(row);
 }
@@ -1809,5 +1928,171 @@ checksum = "{c2}"
                 .as_deref()
                 .is_some_and(|d| d.contains("disagreeing with resolved commit"))
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vendored_build_script_leaf_symlink_and_unreadable_failures_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        setup_workspace(dir.path());
+        std::fs::create_dir_all(dir.path().join("vendor/vpkg/src")).unwrap();
+        std::fs::write(
+            dir.path().join("vendor/vpkg/Cargo.toml"),
+            "[package]\nname = \"vpkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("vendor/vpkg/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.path().join("vendor/vpkg/real_build.rs"),
+            "fn main() { println!(\"cargo:rustc-link-lib=z\"); }\n",
+        )
+        .unwrap();
+        // Intra-tree leaf symlink: must be refused, never followed.
+        std::os::unix::fs::symlink(
+            dir.path().join("vendor/vpkg/real_build.rs"),
+            dir.path().join("vendor/vpkg/build.rs"),
+        )
+        .unwrap();
+
+        let source_id = SourceId {
+            kind: SourceKind::Path {
+                path: dir.path().canonicalize().unwrap(),
+            },
+            precise: Some("a".repeat(64)),
+        };
+        let manifests = WorkspaceManifests::load(
+            dir.path(),
+            &source_id,
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        let meta_val = json!({
+            "packages": [
+                {
+                    "name": "demo",
+                    "version": "0.1.0",
+                    "id": "path+file:///source#demo@0.1.0",
+                    "source": null,
+                    "dependencies": [
+                        { "name": "vpkg", "source": "registry+https://github.com/rust-lang/crates.io-index", "req": "^0.1", "kind": null, "rename": null, "optional": false, "uses_default_features": true, "features": [], "target": null, "registry": null }
+                    ],
+                    "targets": [{ "kind": ["lib"], "crate_types": ["lib"], "name": "demo", "src_path": "/source/src/lib.rs", "edition": "2021", "doc": true, "doctest": true, "test": true }],
+                    "features": {},
+                    "manifest_path": "/source/Cargo.toml",
+                    "edition": "2021"
+                },
+                {
+                    "name": "vpkg",
+                    "version": "0.1.0",
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#vpkg@0.1.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "dependencies": [],
+                    "targets": [
+                        { "kind": ["lib"], "crate_types": ["lib"], "name": "vpkg", "src_path": "/source/vendor/vpkg/src/lib.rs", "edition": "2021", "doc": true, "doctest": true, "test": true },
+                        { "kind": ["custom-build"], "crate_types": ["bin"], "name": "build-script-build", "src_path": "/source/vendor/vpkg/build.rs", "edition": "2021", "doc": false, "doctest": false, "test": false }
+                    ],
+                    "features": {},
+                    "manifest_path": "/source/vendor/vpkg/Cargo.toml",
+                    "edition": "2021"
+                }
+            ],
+            "workspace_members": ["path+file:///source#demo@0.1.0"],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+file:///source#demo@0.1.0", "dependencies": ["registry+https://github.com/rust-lang/crates.io-index#vpkg@0.1.0"], "deps": [{ "name": "vpkg", "pkg": "registry+https://github.com/rust-lang/crates.io-index#vpkg@0.1.0", "dep_kinds": [{ "kind": null, "target": null }] }], "features": [] },
+                    { "id": "registry+https://github.com/rust-lang/crates.io-index#vpkg@0.1.0", "dependencies": [], "deps": [], "features": [] }
+                ],
+                "root": "path+file:///source#demo@0.1.0"
+            },
+            "target_directory": "/output/target",
+            "version": 1,
+            "workspace_root": "/source"
+        });
+        let metadata: Metadata = serde_json::from_value(meta_val).unwrap();
+        let lock_text = format!(
+            "version = 4\n\n[[package]]\nname = \"vpkg\"\nversion = \"0.1.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+             checksum = \"{ITOA_CKSUM}\"\n"
+        );
+        let lock = CargoLock::parse(&lock_text, PathBuf::from("Cargo.lock"), &[]).unwrap();
+
+        let output = map_cargo_metadata(
+            &metadata,
+            Path::new("/source"),
+            &source_id,
+            &manifests,
+            Some(&lock),
+            &[],
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+
+        let bs_row = output
+            .plan
+            .iter()
+            .find(|r| {
+                r.build_system == Some(crate::model::BuildSystem::BuildScript)
+                    && matches!(&r.subject, PlanSubject::Package(id) if id.name == "vpkg")
+            })
+            .expect("vendored build script plan row");
+        assert_eq!(bs_row.status, PlanStatus::Failed);
+        assert!(bs_row.error.is_some());
+        assert!(
+            !output
+                .edges
+                .iter()
+                .any(|e| e.from.name == "vpkg" && e.requirement.name == "z"),
+            "leaf symlink must not be followed"
+        );
+    }
+
+    #[test]
+    fn unresolved_declaration_reason_handles_sparse_prefix_and_scrubs_credentials() {
+        let corp = RegistrySpec::named(
+            "corp",
+            "sparse+https://cargo.corp.example/index/",
+            CredentialSource::Env {
+                registry: "corp".into(),
+            },
+        )
+        .unwrap();
+        let dep: cargo_metadata::Dependency = serde_json::from_value(json!({
+            "name": "privdep",
+            "source": null,
+            "req": "^1.0",
+            "kind": null,
+            "rename": null,
+            "optional": true,
+            "uses_default_features": true,
+            "features": [],
+            "target": null,
+            "registry": "sparse+https://cargo.corp.example/index/"
+        }))
+        .unwrap();
+        let reason = unresolved_declaration_reason(&dep, &[corp]);
+        assert!(
+            reason.contains("registry 'corp'"),
+            "sparse+ prefix must not be doubled: {reason}"
+        );
+
+        let cred_dep: cargo_metadata::Dependency = serde_json::from_value(json!({
+            "name": "evil",
+            "source": null,
+            "req": "^1.0",
+            "kind": null,
+            "rename": null,
+            "optional": false,
+            "uses_default_features": true,
+            "features": [],
+            "target": null,
+            "registry": "sparse+https://user:super-secret@evil.example/index/"
+        }))
+        .unwrap();
+        let reason = unresolved_declaration_reason(&cred_dep, &[]);
+        assert!(
+            !reason.contains("super-secret"),
+            "credentials leaked into unresolved reason: {reason}"
+        );
     }
 }

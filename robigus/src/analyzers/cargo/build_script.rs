@@ -381,7 +381,14 @@ fn strip_rust_comments(source: &str) -> String {
                 let b = bytes[i];
                 out.push(b);
                 i += 1;
-                if b == b'"' && bytes[i..].starts_with(&vec![b'#'; hashes]) {
+                // Allocation-free closing check: a `starts_with(&vec![b'#';
+                // hashes])` here would allocate once per `"` byte inside the
+                // literal, so a hostile script with many `#`s and `"`s could
+                // exhaust memory before the size cap had any effect.
+                if b == b'"'
+                    && bytes.len() - i >= hashes
+                    && bytes[i..i + hashes].iter().all(|&c| c == b'#')
+                {
                     out.extend_from_slice(&bytes[i..i + hashes]);
                     i += hashes;
                     break;
@@ -539,5 +546,17 @@ fn main() {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].name, "c++");
         assert_eq!(findings[0].line, 6);
+    }
+
+    #[test]
+    fn hostile_raw_strings_do_not_exhaust_memory() {
+        let mut script = String::from("fn main() { let _s = r");
+        script.push_str(&"#".repeat(65_536));
+        script.push('"');
+        script.push_str(&"\"".repeat(65_536));
+        script.push_str(&"#".repeat(65_536));
+        script.push_str("; println!(\"cargo:rustc-link-lib=z\"); }");
+        let findings = scan_build_script(&script);
+        assert!(findings.iter().any(|f| f.name == "z"), "{findings:?}");
     }
 }
