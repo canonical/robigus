@@ -1,22 +1,55 @@
-//! Filtered, cycle-safe dependency graph rendering.
+//! Filtered, cycle-safe dependency graph rendering and `--why` provenance.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::fmt::Write;
 
 use robigus::{
-    AnalysisStatus, Confidence, DependencyGraph, DependencyKind, Edge, Evidence, PackageId,
-    Predicate, Requirement,
+    Analysis, AnalysisStatus, Atom, Confidence, Configuration, DEFAULT_DNF_TERM_CAP,
+    DependencyGraph, DependencyKind, Edge, Evaluator, Evidence, MachineArch, PackageId, Predicate,
+    Requirement,
 };
 use serde::Serialize;
 
-/// Options for selecting the graph view.
+const MAX_WHY_CHAINS: usize = 256;
+/// Upper bound on DFS edge-visit steps during `--why` reverse walks so dense
+/// cyclic graphs cannot trigger exponential traversal work.
+const MAX_WHY_VISITS: usize = 10_000;
+
+/// Options for selecting the graph view or querying provenance.
 #[derive(clap::Args, Debug, Default)]
 pub struct PrintArgs {
     /// Show only edges of this kind: normal, build, development, or runtime.
     /// Kind alone does not hide nodes; depth is measured over matching edges.
-    /// Predicates are shown, not evaluated.
     #[arg(long, value_parser = parse_kind)]
     pub kind: Option<DependencyKind>,
+
+    /// Evaluate predicates for this architecture (for example `amd64`, `arm64`,
+    /// or `all`); may be repeated.
+    #[arg(long = "arch", value_name = "ARCH", value_parser = parse_arch)]
+    pub arches: Vec<MachineArch>,
+
+    /// Evaluate predicates for this target platform (for example `linux`).
+    #[arg(long, value_name = "PLATFORM", value_parser = parse_non_empty)]
+    pub platform: Option<String>,
+
+    /// Evaluate predicates with this feature enabled (`<feat>` on root packages,
+    /// or `<pkg>/<feat>`); may be repeated.
+    #[arg(long = "feature", value_name = "FEATURE", value_parser = parse_non_empty)]
+    pub features: Vec<String>,
+
+    /// Evaluate predicates with this Debian build profile active (for example
+    /// `nocheck`); may be repeated.
+    #[arg(long = "build-profile", value_name = "PROFILE", value_parser = parse_non_empty)]
+    pub build_profiles: Vec<String>,
+
+    /// Evaluate predicates for this Ubuntu series (for example `noble`).
+    #[arg(long, value_name = "SERIES", value_parser = parse_non_empty)]
+    pub series: Option<String>,
+
+    /// Evaluate predicates with `NAME=VALUE` set in the environment; may be
+    /// repeated.
+    #[arg(long = "env", value_name = "NAME=VALUE", value_parser = parse_env_pair)]
+    pub env: Vec<(String, String)>,
 
     /// Maximum shortest distance from a root (root = 0), over matching edges.
     /// Unreachable nodes are omitted; without a limit they are shown, including
@@ -29,6 +62,23 @@ pub struct PrintArgs {
     /// error. Edges require visible endpoints; depth traversal ignores status.
     #[arg(long, value_parser = parse_status)]
     pub status: Option<AnalysisStatus>,
+
+    /// Reverse-walk provenance explaining why `<PKG|REQUIREMENT>` is present
+    /// and which feature activations enable each dependency chain.
+    #[arg(long, value_name = "PKG|REQUIREMENT", value_parser = parse_non_empty)]
+    pub why: Option<String>,
+}
+
+impl PrintArgs {
+    /// True when any CLI predicate filter flag was supplied.
+    pub fn has_predicate_filters(&self) -> bool {
+        !self.arches.is_empty()
+            || self.platform.is_some()
+            || !self.features.is_empty()
+            || !self.build_profiles.is_empty()
+            || self.series.is_some()
+            || !self.env.is_empty()
+    }
 }
 
 fn parse_kind(value: &str) -> Result<DependencyKind, String> {
@@ -49,6 +99,38 @@ fn parse_status(value: &str) -> Result<AnalysisStatus, String> {
         "error" => Ok(AnalysisStatus::Error),
         _ => Err("expected one of: not-started, started, complete, error".into()),
     }
+}
+
+pub(crate) fn parse_arch(value: &str) -> Result<MachineArch, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("architecture name cannot be empty".into());
+    }
+    if trimmed == "all" {
+        return Ok(MachineArch::All);
+    }
+    if let Ok(ubuntu) = trimmed.parse::<ubuntu_info_rust::Architecture>() {
+        return Ok(MachineArch::Ubuntu(ubuntu));
+    }
+    Ok(MachineArch::Unsupported(trimmed.to_string()))
+}
+
+fn parse_non_empty(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("value cannot be empty".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_env_pair(value: &str) -> Result<(String, String), String> {
+    let Some((name, val)) = value.split_once('=') else {
+        return Err("expected NAME=VALUE".into());
+    };
+    if name.trim().is_empty() {
+        return Err("environment variable name cannot be empty".into());
+    }
+    Ok((name.trim().to_string(), val.to_string()))
 }
 
 #[derive(Serialize)]
@@ -80,28 +162,92 @@ struct GraphView<'a> {
     edges: Vec<DisplayEdge<'a>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct WhyHop {
+    from: PackageId,
+    to: Option<PackageId>,
+    requirement: Requirement,
+    kinds: BTreeSet<DependencyKind>,
+    predicate: Predicate,
+    qualified_predicate: Predicate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct WhyChain {
+    root: Option<PackageId>,
+    hops: Vec<WhyHop>,
+    predicate: Predicate,
+    expanded_clauses: Vec<Predicate>,
+    required_features: Vec<String>,
+    root_features: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct WhyView<'a> {
+    query: &'a str,
+    chains: Vec<WhyChain>,
+    truncated: bool,
+}
+
+/// Render an [`Analysis`] with optional `--config` configuration override,
+/// predicate filters, or `--why` provenance (spec §9, §14).
+pub fn render_analysis(
+    analysis: &Analysis,
+    config_override: Option<&Configuration>,
+    args: &PrintArgs,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    render_with_config(
+        &analysis.graph,
+        &analysis.metadata.configuration,
+        config_override,
+        args,
+        json,
+    )
+}
+
 /// Render a filtered graph as text or a structured JSON document.
 ///
-/// Without a depth limit, all status-matching nodes are shown, including
-/// orphans and disconnected components; their depth is `null`/`unreachable`
-/// if they cannot be reached from a root over matching edges. With a limit,
-/// only nodes within that shortest distance are shown. Status affects display,
-/// not traversal. Resolved edges require both endpoints to be displayed;
-/// unresolved requirements require a displayed source and, if depth is limited,
-/// room for one more edge. Predicates are displayed but not evaluated.
-/// Returns an error if JSON serialization fails.
+/// Without predicate filter flags (`--arch`, `--platform`, `--feature`,
+/// `--build-profile`, `--series`, `--env`), predicates are displayed without
+/// evaluation. When predicate filters are supplied, predicates are evaluated
+/// against a default [`Configuration`] overlaid with those flags; use
+/// [`render_analysis`] to evaluate against a stored [`AnalysisMetadata`].
+#[cfg(test)]
 pub fn render(
     graph: &DependencyGraph,
     args: &PrintArgs,
     json: bool,
 ) -> Result<String, serde_json::Error> {
+    render_with_config(graph, &Configuration::default(), None, args, json)
+}
+
+fn render_with_config(
+    graph: &DependencyGraph,
+    recorded_config: &Configuration,
+    config_override: Option<&Configuration>,
+    args: &PrintArgs,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    let evaluator = build_evaluator(graph, recorded_config, config_override, args);
+
     // Build adjacency once, including the graph's separate unresolved list.
     let matching_edges: Vec<&Edge> = graph
         .raw_graph()
         .edge_weights()
         .chain(graph.unresolved().iter())
         .filter(|edge| args.kind.is_none_or(|kind| edge.kinds.contains(&kind)))
+        .filter(|edge| {
+            evaluator
+                .as_ref()
+                .is_none_or(|eval| eval.evaluate(&edge.predicate, Some(&edge.from.name)))
+        })
         .collect();
+
+    if let Some(query) = &args.why {
+        return render_why(graph, &matching_edges, args, query, json);
+    }
+
     let mut outgoing: BTreeMap<&PackageId, Vec<&Edge>> = BTreeMap::new();
     for &edge in &matching_edges {
         outgoing.entry(&edge.from).or_default().push(edge);
@@ -315,6 +461,548 @@ fn render_text(view: &GraphView<'_>) -> String {
     output
 }
 
+fn build_evaluator(
+    graph: &DependencyGraph,
+    recorded_config: &Configuration,
+    config_override: Option<&Configuration>,
+    args: &PrintArgs,
+) -> Option<Evaluator> {
+    if !args.has_predicate_filters() && config_override.is_none() {
+        return None;
+    }
+
+    let mut cfg = config_override
+        .cloned()
+        .unwrap_or_else(|| recorded_config.clone());
+
+    // Seed per-package unified `active_features` from the graph for packages
+    // not explicitly listed in `cfg.features`.
+    for (_, node) in graph.nodes() {
+        if !node.active_features.is_empty() && !cfg.features.contains_key(&node.id.name) {
+            cfg.features
+                .insert(node.id.name.clone(), node.active_features.clone());
+        }
+    }
+
+    if let Some(platform) = &args.platform {
+        cfg.platform = platform.clone();
+        match platform.as_str() {
+            "linux" => {
+                cfg.target_cfg
+                    .insert("target_os".to_string(), "linux".to_string());
+                cfg.target_cfg
+                    .insert("target_family".to_string(), "unix".to_string());
+            }
+            "windows" => {
+                cfg.target_cfg
+                    .insert("target_os".to_string(), "windows".to_string());
+                cfg.target_cfg
+                    .insert("target_family".to_string(), "windows".to_string());
+                cfg.target_cfg.remove("target");
+            }
+            other => {
+                cfg.target_cfg
+                    .insert("target_os".to_string(), other.to_string());
+                cfg.target_cfg.remove("target_family");
+                cfg.target_cfg.remove("target");
+            }
+        }
+    }
+
+    if !args.arches.is_empty() {
+        cfg.set_arches(args.arches.iter().cloned().collect());
+    }
+
+    if !args.features.is_empty() {
+        let mut overrides: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let root_names: BTreeSet<String> = graph.roots().iter().map(|r| r.name.clone()).collect();
+        for spec in &args.features {
+            if let Some((pkg, feat)) = spec.split_once('/') {
+                overrides
+                    .entry(pkg.to_string())
+                    .or_default()
+                    .insert(feat.to_string());
+            } else if !root_names.is_empty() {
+                for rname in &root_names {
+                    overrides
+                        .entry(rname.clone())
+                        .or_default()
+                        .insert(spec.clone());
+                }
+            } else {
+                for (id, _) in graph.nodes() {
+                    overrides
+                        .entry(id.name.clone())
+                        .or_default()
+                        .insert(spec.clone());
+                }
+            }
+        }
+        for (pkg, feats) in overrides {
+            cfg.features.insert(pkg, feats);
+        }
+    }
+
+    if !args.build_profiles.is_empty() {
+        cfg.build_profiles = args.build_profiles.iter().cloned().collect();
+    }
+    if let Some(series) = &args.series {
+        cfg.series = Some(series.clone());
+    }
+    for (k, v) in &args.env {
+        cfg.env.insert(k.clone(), v.clone());
+    }
+
+    Some(Evaluator::new(cfg))
+}
+
+fn render_why(
+    graph: &DependencyGraph,
+    matching_edges: &[&Edge],
+    args: &PrintArgs,
+    query: &str,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    let mut incoming: BTreeMap<&PackageId, Vec<&Edge>> = BTreeMap::new();
+    for &edge in matching_edges {
+        if let Some(to) = &edge.to {
+            incoming.entry(to).or_default().push(edge);
+        }
+    }
+    for edges in incoming.values_mut() {
+        edges.sort_by_cached_key(|e| {
+            (
+                e.from.clone(),
+                e.requirement.kind.as_str(),
+                e.requirement.name.clone(),
+                e.predicate.canonical_text(),
+            )
+        });
+    }
+
+    let root_set: BTreeSet<&PackageId> = graph.roots().iter().collect();
+    let root_names: BTreeSet<&str> = graph.roots().iter().map(|r| r.name.as_str()).collect();
+    let nodes_by_id: BTreeMap<&PackageId, (&PackageId, &robigus::Node)> =
+        graph.nodes().map(|(id, node)| (id, (id, node))).collect();
+
+    let mut matched_nodes: BTreeSet<&PackageId> = BTreeSet::new();
+    for (&id, &(_, node)) in &nodes_by_id {
+        if args.status.is_some_and(|st| node.status != st) {
+            continue;
+        }
+        if node_matches_query(id, query) {
+            matched_nodes.insert(id);
+        }
+    }
+    // Also match `<kind>:<name>` against resolved edges' requirements.
+    for &edge in matching_edges {
+        if let Some(to_id) = &edge.to
+            && requirement_matches_query(&edge.requirement, query)
+            && let Some(&(canonical_to, node)) = nodes_by_id.get(to_id)
+            && args.status.is_none_or(|st| node.status == st)
+        {
+            matched_nodes.insert(canonical_to);
+        }
+    }
+
+    let mut chains: Vec<WhyChain> = Vec::new();
+    let mut visits: usize = 0;
+    let mut truncated = false;
+
+    // 1. Reverse walk from matched resolved package nodes.
+    for &target_id in &matched_nodes {
+        if chains.len() >= MAX_WHY_CHAINS || visits >= MAX_WHY_VISITS {
+            truncated = true;
+            break;
+        }
+        if root_set.contains(target_id) {
+            chains.push(WhyChain {
+                root: Some(target_id.clone()),
+                hops: Vec::new(),
+                predicate: Predicate::TRUE,
+                expanded_clauses: vec![Predicate::TRUE],
+                required_features: Vec::new(),
+                root_features: Vec::new(),
+            });
+        }
+        if args.depth != Some(0) {
+            let mut visited = BTreeSet::from([target_id]);
+            let mut rev_hops: Vec<&Edge> = Vec::new();
+            walk_reverse_chains(
+                target_id,
+                &incoming,
+                &root_set,
+                &root_names,
+                args.depth,
+                &mut visited,
+                &mut rev_hops,
+                &mut visits,
+                &mut truncated,
+                &mut chains,
+            );
+        }
+    }
+
+    // 2. Reverse walk from matched unresolved requirement edges (`to = None`).
+    let mut unresolved_targets: Vec<&Edge> = matching_edges
+        .iter()
+        .copied()
+        .filter(|e| e.to.is_none() && requirement_matches_query(&e.requirement, query))
+        .collect();
+    unresolved_targets.sort_by_cached_key(|e| {
+        (
+            e.from.clone(),
+            e.requirement.kind.as_str(),
+            e.requirement.name.clone(),
+            e.predicate.canonical_text(),
+        )
+    });
+
+    for u_edge in unresolved_targets {
+        if chains.len() >= MAX_WHY_CHAINS || visits >= MAX_WHY_VISITS {
+            truncated = true;
+            break;
+        }
+        if args.depth == Some(0) {
+            continue;
+        }
+        let Some(&(from_id, from_node)) = nodes_by_id.get(&u_edge.from) else {
+            continue;
+        };
+        if args.status.is_some_and(|st| from_node.status != st) {
+            continue;
+        }
+        let mut visited = BTreeSet::from([from_id]);
+        let mut rev_hops = vec![u_edge];
+        if root_set.contains(from_id) || incoming.get(from_id).is_none_or(Vec::is_empty) {
+            if chains.len() < MAX_WHY_CHAINS {
+                chains.push(build_why_chain(&rev_hops, &root_set, &root_names));
+            } else {
+                truncated = true;
+            }
+        } else if args.depth.is_none_or(|limit| limit > 1) {
+            walk_reverse_chains(
+                from_id,
+                &incoming,
+                &root_set,
+                &root_names,
+                args.depth,
+                &mut visited,
+                &mut rev_hops,
+                &mut visits,
+                &mut truncated,
+                &mut chains,
+            );
+        }
+    }
+
+    chains.sort_by_cached_key(why_chain_key);
+    chains.dedup();
+
+    let view = WhyView {
+        query,
+        chains,
+        truncated,
+    };
+    if json {
+        serde_json::to_string_pretty(&view)
+    } else {
+        Ok(render_why_text(&view))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_reverse_chains<'a>(
+    current: &'a PackageId,
+    incoming: &BTreeMap<&'a PackageId, Vec<&'a Edge>>,
+    root_set: &BTreeSet<&'a PackageId>,
+    root_names: &BTreeSet<&'a str>,
+    max_depth: Option<usize>,
+    visited: &mut BTreeSet<&'a PackageId>,
+    rev_hops: &mut Vec<&'a Edge>,
+    visits: &mut usize,
+    truncated: &mut bool,
+    out: &mut Vec<WhyChain>,
+) {
+    if out.len() >= MAX_WHY_CHAINS || *visits >= MAX_WHY_VISITS {
+        *truncated = true;
+        return;
+    }
+    let Some(in_edges) = incoming.get(current) else {
+        if !rev_hops.is_empty() {
+            out.push(build_why_chain(rev_hops, root_set, root_names));
+        }
+        return;
+    };
+    if in_edges.is_empty() {
+        if !rev_hops.is_empty() {
+            out.push(build_why_chain(rev_hops, root_set, root_names));
+        }
+        return;
+    }
+
+    let mut progressed = false;
+    let mut hit_depth_cap = false;
+    for &edge in in_edges {
+        if out.len() >= MAX_WHY_CHAINS || *visits >= MAX_WHY_VISITS {
+            *truncated = true;
+            return;
+        }
+        *visits += 1;
+        if max_depth.is_some_and(|limit| rev_hops.len() >= limit) {
+            hit_depth_cap = true;
+            continue;
+        }
+        let parent = &edge.from;
+        if visited.contains(parent) {
+            continue;
+        }
+        progressed = true;
+        visited.insert(parent);
+        rev_hops.push(edge);
+
+        if root_set.contains(parent) {
+            out.push(build_why_chain(rev_hops, root_set, root_names));
+        } else {
+            walk_reverse_chains(
+                parent, incoming, root_set, root_names, max_depth, visited, rev_hops, visits,
+                truncated, out,
+            );
+        }
+
+        rev_hops.pop();
+        visited.remove(parent);
+    }
+
+    // Only emit a truncated chain when `--depth` stopped further reverse
+    // traversal; when all incoming edges were skipped as cycle back-edges,
+    // `current` is part of an already-visited cycle, not an independent origin.
+    if !progressed && hit_depth_cap && !rev_hops.is_empty() && !root_set.contains(current) {
+        out.push(build_why_chain(rev_hops, root_set, root_names));
+    }
+}
+
+fn build_why_chain(
+    rev_hops: &[&Edge],
+    root_set: &BTreeSet<&PackageId>,
+    root_names: &BTreeSet<&str>,
+) -> WhyChain {
+    let mut hops = Vec::with_capacity(rev_hops.len());
+    let mut qualified_preds = Vec::with_capacity(rev_hops.len());
+    for &edge in rev_hops.iter().rev() {
+        let qpred = qualify_predicate(&edge.predicate, &edge.from.name).canonicalized();
+        qualified_preds.push(qpred.clone());
+        hops.push(WhyHop {
+            from: edge.from.clone(),
+            to: edge.to.clone(),
+            requirement: edge.requirement.clone(),
+            kinds: edge.kinds.clone(),
+            predicate: edge.predicate.clone(),
+            qualified_predicate: qpred,
+        });
+    }
+
+    let root = hops
+        .first()
+        .and_then(|first| root_set.get(&first.from).map(|r| (*r).clone()));
+
+    let combined = if qualified_preds.is_empty() {
+        Predicate::TRUE
+    } else {
+        Predicate::and(qualified_preds).canonicalized()
+    };
+
+    let expanded_clauses = if predicate_contains_feature(&combined) {
+        match combined.dnf(DEFAULT_DNF_TERM_CAP) {
+            Ok(Predicate::Or(disjuncts)) => {
+                let mut clauses: Vec<Predicate> =
+                    disjuncts.into_iter().map(|d| d.canonicalized()).collect();
+                clauses.sort_by_cached_key(Predicate::canonical_text);
+                clauses.dedup();
+                clauses
+            }
+            Ok(single) => vec![single.canonicalized()],
+            Err(_) => vec![combined.clone()],
+        }
+    } else {
+        vec![combined.clone()]
+    };
+
+    let mut required_set = BTreeSet::new();
+    let mut root_feat_set = BTreeSet::new();
+    for clause in &expanded_clauses {
+        collect_positive_features(clause, root_names, &mut required_set, &mut root_feat_set);
+    }
+
+    WhyChain {
+        root,
+        hops,
+        predicate: combined,
+        expanded_clauses,
+        required_features: required_set.into_iter().collect(),
+        root_features: root_feat_set.into_iter().collect(),
+    }
+}
+
+fn qualify_predicate(predicate: &Predicate, pkg_name: &str) -> Predicate {
+    match predicate {
+        Predicate::And(ops) => {
+            Predicate::And(ops.iter().map(|p| qualify_predicate(p, pkg_name)).collect())
+        }
+        Predicate::Or(ops) => {
+            Predicate::Or(ops.iter().map(|p| qualify_predicate(p, pkg_name)).collect())
+        }
+        Predicate::Not(inner) => Predicate::Not(Box::new(qualify_predicate(inner, pkg_name))),
+        Predicate::Atom(Atom::Feature {
+            package: None,
+            name,
+        }) => Predicate::qualified_feature(pkg_name, name.clone()),
+        Predicate::Atom(other) => Predicate::Atom(other.clone()),
+    }
+}
+
+fn predicate_contains_feature(predicate: &Predicate) -> bool {
+    match predicate {
+        Predicate::And(ops) | Predicate::Or(ops) => ops.iter().any(predicate_contains_feature),
+        Predicate::Not(inner) => predicate_contains_feature(inner),
+        Predicate::Atom(Atom::Feature { .. }) => true,
+        Predicate::Atom(_) => false,
+    }
+}
+
+fn collect_positive_features(
+    predicate: &Predicate,
+    root_names: &BTreeSet<&str>,
+    required: &mut BTreeSet<String>,
+    root_feats: &mut BTreeSet<String>,
+) {
+    match predicate {
+        Predicate::And(ops) | Predicate::Or(ops) => {
+            for op in ops {
+                collect_positive_features(op, root_names, required, root_feats);
+            }
+        }
+        Predicate::Not(_) => {}
+        Predicate::Atom(Atom::Feature { package, name }) => {
+            let formatted = match package {
+                Some(pkg) => {
+                    let q = format!("{pkg}/{name}");
+                    if root_names.contains(pkg.as_str()) {
+                        root_feats.insert(q.clone());
+                    }
+                    q
+                }
+                None => name.clone(),
+            };
+            required.insert(formatted);
+        }
+        Predicate::Atom(_) => {}
+    }
+}
+
+fn node_matches_query(id: &PackageId, query: &str) -> bool {
+    id.name == query || format!("{}@{}", id.name, id.version) == query || id.to_string() == query
+}
+
+fn requirement_matches_query(req: &Requirement, query: &str) -> bool {
+    req.name == query || format!("{}:{}", req.kind.as_str(), req.name) == query
+}
+
+type WhyHopKey = (PackageId, Option<PackageId>, String);
+type WhyChainKey = (Option<PackageId>, Vec<WhyHopKey>, String);
+
+fn why_chain_key(chain: &WhyChain) -> WhyChainKey {
+    let hops = chain
+        .hops
+        .iter()
+        .map(|h| {
+            (
+                h.from.clone(),
+                h.to.clone(),
+                format!(
+                    "{}:{}:{}",
+                    h.requirement.kind.as_str(),
+                    h.requirement.name,
+                    h.predicate.canonical_text()
+                ),
+            )
+        })
+        .collect();
+    (chain.root.clone(), hops, chain.predicate.canonical_text())
+}
+
+fn render_why_text(view: &WhyView<'_>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Why {:?}:", view.query);
+    if view.chains.is_empty() {
+        let _ = writeln!(out, "  (no matching dependency paths)");
+    } else {
+        for (idx, chain) in view.chains.iter().enumerate() {
+            let origin = chain
+                .root
+                .as_ref()
+                .map_or_else(|| "orphan".to_string(), |r| format!("root {r}"));
+            let _ = writeln!(out, "  Chain {} ({origin}):", idx + 1);
+            if chain.hops.is_empty() {
+                let _ = writeln!(out, "    (queried package is itself a root)");
+                continue;
+            }
+            for hop in &chain.hops {
+                let dest = hop.to.as_ref().map_or_else(
+                    || {
+                        format!(
+                            "unresolved {}:{}",
+                            hop.requirement.kind.as_str(),
+                            hop.requirement.name
+                        )
+                    },
+                    ToString::to_string,
+                );
+                let kinds = hop
+                    .kinds
+                    .iter()
+                    .map(|k| match k {
+                        DependencyKind::Normal => "normal",
+                        DependencyKind::Build => "build",
+                        DependencyKind::Development => "development",
+                        DependencyKind::Runtime => "runtime",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = writeln!(
+                    out,
+                    "    {} -> {dest} kinds=[{kinds}] predicate={}",
+                    hop.from, hop.qualified_predicate
+                );
+            }
+            let _ = writeln!(out, "    condition: {}", chain.predicate);
+            if chain.expanded_clauses.len() > 1 {
+                let _ = writeln!(out, "    expanded clauses:");
+                for clause in &chain.expanded_clauses {
+                    let _ = writeln!(out, "      - {clause}");
+                }
+            }
+            if !chain.root_features.is_empty() {
+                let _ = writeln!(out, "    root features: {}", chain.root_features.join(", "));
+            }
+            if !chain.required_features.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    feature activations: {}",
+                    chain.required_features.join(", ")
+                );
+            }
+        }
+    }
+    if view.truncated {
+        let _ = writeln!(
+            out,
+            "  (truncated: traversal reached provenance search limit)"
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +1194,7 @@ mod tests {
             kind: Some(DependencyKind::Normal),
             depth: Some(2),
             status: Some(AnalysisStatus::Complete),
+            ..Default::default()
         };
         let json = render(&graph, &args, true).unwrap();
         let doc: Value = serde_json::from_str(&json).unwrap();
@@ -662,5 +1351,262 @@ mod tests {
         ] {
             assert!(help.contains(word), "missing {word} in {help}");
         }
+    }
+
+    #[test]
+    fn predicate_filters_evaluate_arch_cfg_feature_profile_series_and_env() {
+        use robigus::AnalysisMetadata;
+        use ubuntu_info_rust::Architecture;
+
+        let mut graph = DependencyGraph::new();
+        let root = id("app");
+        let x86_dep = id("x86-only");
+        let feat_dep = id("opt-serde");
+        let test_dep = id("test-helper");
+        let clang_dep = id("clang-tool");
+        let noble_dep = id("noble-lib");
+
+        graph.add_root(root.clone());
+        for pkg in [
+            &root, &x86_dep, &feat_dep, &test_dep, &clang_dep, &noble_dep,
+        ] {
+            let mut n = Node::new(pkg.clone());
+            n.status = AnalysisStatus::Complete;
+            graph.add_node(n);
+        }
+
+        let mut e_arch = edge(
+            "app",
+            Some("x86-only"),
+            "x86-only",
+            &[DependencyKind::Normal],
+        );
+        e_arch.predicate = Predicate::parse(r#"cfg("target_arch" = "x86_64")"#).unwrap();
+        graph.add_edge(e_arch);
+
+        let mut e_feat = edge(
+            "app",
+            Some("opt-serde"),
+            "opt-serde",
+            &[DependencyKind::Normal],
+        );
+        e_feat.predicate = Predicate::parse(r#"feature("json")"#).unwrap();
+        graph.add_edge(e_feat);
+
+        let mut e_prof = edge(
+            "app",
+            Some("test-helper"),
+            "test-helper",
+            &[DependencyKind::Development],
+        );
+        e_prof.predicate = Predicate::parse(r#"!build-profile("nocheck")"#).unwrap();
+        graph.add_edge(e_prof);
+
+        let mut e_env = edge(
+            "app",
+            Some("clang-tool"),
+            "clang-tool",
+            &[DependencyKind::Build],
+        );
+        e_env.predicate = Predicate::parse(r#"env("CC" = "clang")"#).unwrap();
+        graph.add_edge(e_env);
+
+        let mut e_series = edge(
+            "app",
+            Some("noble-lib"),
+            "noble-lib",
+            &[DependencyKind::Normal],
+        );
+        e_series.predicate = Predicate::parse(r#"series("noble")"#).unwrap();
+        graph.add_edge(e_series);
+
+        let analysis = Analysis {
+            metadata: AnalysisMetadata {
+                robigus_version: "0.1.0".into(),
+                project_name: "app".into(),
+                project_version: "1".into(),
+                source_kind: "path".into(),
+                source_uri: "app".into(),
+                source_digest: "abc".into(),
+                configuration: Configuration::default_analysis(),
+                toolchain: BTreeMap::new(),
+                network_mode: "offline".into(),
+                sandbox_mode: "offline".into(),
+                options: serde_json::json!({}),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+            graph,
+        };
+
+        // 1. `--arch amd64 --depth 1` (no features, no nocheck, no CC=clang, no series):
+        //    `x86-only` and `test-helper` match; `opt-serde`, `clang-tool`, `noble-lib` do not!
+        let amd64_args = PrintArgs {
+            arches: vec![MachineArch::Ubuntu(Architecture::Amd64)],
+            depth: Some(1),
+            ..PrintArgs::default()
+        };
+        let doc: Value =
+            serde_json::from_str(&render_analysis(&analysis, None, &amd64_args, true).unwrap())
+                .unwrap();
+        assert_eq!(nodes(&doc), vec!["app", "test-helper", "x86-only"]);
+
+        // 2. `--arch arm64 --feature json --build-profile nocheck --env CC=clang --series noble --depth 1`:
+        //    `x86-only` and `test-helper` disappear; `opt-serde`, `clang-tool`, `noble-lib` appear!
+        let arm64_args = PrintArgs {
+            arches: vec![MachineArch::Ubuntu(Architecture::Arm64)],
+            features: vec!["json".into()],
+            build_profiles: vec!["nocheck".into()],
+            env: vec![("CC".into(), "clang".into())],
+            series: Some("noble".into()),
+            depth: Some(1),
+            ..PrintArgs::default()
+        };
+        let doc2: Value =
+            serde_json::from_str(&render_analysis(&analysis, None, &arm64_args, true).unwrap())
+                .unwrap();
+        assert_eq!(
+            nodes(&doc2),
+            vec!["app", "clang-tool", "noble-lib", "opt-serde"]
+        );
+
+        // 3. Explicit `--config` override evaluates predicates even with empty CLI filter flags.
+        let mut cfg_override = Configuration::for_arch(MachineArch::Ubuntu(Architecture::Arm64));
+        cfg_override
+            .features
+            .insert("app".into(), BTreeSet::from(["json".into()]));
+        let doc3: Value = serde_json::from_str(
+            &render_analysis(
+                &analysis,
+                Some(&cfg_override),
+                &PrintArgs {
+                    depth: Some(1),
+                    ..PrintArgs::default()
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nodes(&doc3), vec!["app", "opt-serde", "test-helper"]);
+    }
+
+    #[test]
+    fn why_reverse_walk_expands_feature_clauses_and_handles_cycles() {
+        let mut graph = DependencyGraph::new();
+        let app = id("app");
+        let codec = id("codec");
+        let helper = id("helper");
+        graph.add_root(app.clone());
+        for pkg in [&app, &codec, &helper] {
+            let mut n = Node::new(pkg.clone());
+            n.status = AnalysisStatus::Complete;
+            graph.add_node(n);
+        }
+
+        // `app -> codec` enabled by `default` OR `video`.
+        let mut e1 = edge("app", Some("codec"), "codec", &[DependencyKind::Normal]);
+        e1.predicate = Predicate::parse(r#"feature("default") || feature("video")"#).unwrap();
+        graph.add_edge(e1);
+
+        // Legal cycle `codec <-> helper` must not infinite-loop `--why`.
+        let e_cyc1 = edge(
+            "codec",
+            Some("helper"),
+            "helper",
+            &[DependencyKind::Development],
+        );
+        let e_cyc2 = edge("helper", Some("codec"), "codec", &[DependencyKind::Normal]);
+        graph.add_edge(e_cyc1);
+        graph.add_edge(e_cyc2);
+
+        // Unresolved native tool requirement `tool:nasm` on `codec` behind `feature("asm") && arch("amd64")`.
+        let mut e_nasm = Edge {
+            from: codec.clone(),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Tool,
+                name: "nasm".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::parse(r#"feature("asm") && arch("amd64")"#).unwrap(),
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        };
+        graph.add_edge(e_nasm.clone());
+        e_nasm.requirement.name = "other".into();
+        let _ = e_nasm;
+
+        let why_args = PrintArgs {
+            why: Some("nasm".into()),
+            ..PrintArgs::default()
+        };
+        let text = render(&graph, &why_args, false).unwrap();
+        assert!(text.contains("Why \"nasm\":"));
+        assert!(text.contains("app/default"), "{text}");
+        assert!(text.contains("app/video"), "{text}");
+        assert!(text.contains("codec/asm"), "{text}");
+        assert!(text.contains("expanded clauses:"), "{text}");
+
+        let json_doc: Value =
+            serde_json::from_str(&render(&graph, &why_args, true).unwrap()).unwrap();
+        assert_eq!(json_doc["query"], "nasm");
+        let chains = json_doc["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0]["expanded_clauses"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            chains[0]["root_features"],
+            serde_json::json!(["app/default", "app/video"])
+        );
+        assert_eq!(
+            chains[0]["required_features"],
+            serde_json::json!(["app/default", "app/video", "codec/asm"])
+        );
+        assert_eq!(json_doc["truncated"], false);
+    }
+
+    #[test]
+    fn why_reverse_walk_bounds_work_on_dense_cyclic_clique() {
+        // Complete directed graph of 12 nodes with NO root: every DFS branch
+        // dead-ends on cycle back-edges and emits 0 chains. Without a visit
+        // budget (`MAX_WHY_VISITS`), enumerating simple paths in K_12 would
+        // take ~12! (~479M) steps; with the budget it finishes immediately.
+        let mut graph = DependencyGraph::new();
+        let names: Vec<String> = (0..12).map(|i| format!("c{i:02}")).collect();
+        for name in &names {
+            let mut n = Node::new(id(name));
+            n.status = AnalysisStatus::Complete;
+            graph.add_node(n);
+        }
+        for from in &names {
+            for to in &names {
+                if from != to {
+                    graph.add_edge(edge(from, Some(to), to, &[DependencyKind::Normal]));
+                }
+            }
+        }
+        graph.add_edge(Edge {
+            from: id(&names[0]),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Tool,
+                name: "needle".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        });
+
+        let args = PrintArgs {
+            why: Some("needle".into()),
+            ..PrintArgs::default()
+        };
+        let doc: Value = serde_json::from_str(&render(&graph, &args, true).unwrap()).unwrap();
+        assert_eq!(doc["truncated"], true);
+        let text = render(&graph, &args, false).unwrap();
+        assert!(text.contains("truncated"), "{text}");
     }
 }

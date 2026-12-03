@@ -3,12 +3,16 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use robigus::fetch::{DownloadLimits, ExtractionLimits, FetchOptions, GitOptions};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::commands::{fetch::FetchArgs, print::PrintArgs};
+use crate::commands::{
+    analyze::AnalyzeArgs,
+    fetch::FetchArgs,
+    print::{PrintArgs, parse_arch},
+};
 
 const CONFIG_HELP: &str = "TOML acquisition configuration (unknown fields are errors). Schema:
 [network]
@@ -30,6 +34,16 @@ timeout = 600 # seconds, positive integer
 max_submodule_depth = 4 # zero disables submodule expansion
 max_submodules = 64 # zero disables submodule fetching
 submodule_schemes = [\"https\"]
+[limits.expansion]
+max_depth = 10 # max shortest distance from roots (0 = roots only)
+max_nodes = 5000 # positive integer
+wall_clock = 3600 # seconds, positive integer
+tool_timeout = 900 # seconds, positive integer
+[configuration]
+# Optional primary Configuration override for analyze and print:
+# arches = [\"amd64\", \"arm64\"], platform = \"linux\", series = \"noble\",
+# build-profiles = [\"nocheck\"], env = { CC = \"clang\" },
+# features = { mypkg = [\"serde\"] }
 [subagent]
 enabled = false # future opt-in placeholder; no sub-agent is invoked
 [registries.internal] # Cargo registry for `fetch crate:<name>@<version> --registry internal`
@@ -40,10 +54,11 @@ credential-provider = { env = true } # default: ROBIGUS_REGISTRY_INTERNAL_TOKEN
 Tokens are used only for registries that require authentication, are never
 stored by robigus, and are never read from Cargo's credentials or config.
 All fields are optional. Size/count limits must be positive except the two
-submodule limits. Download limits apply to HTTP; extraction limits apply to
-tarballs and git checkouts; git limits apply to git acquisition. Local sources
-are hashed in place without acquisition limits. Graph readers do not acquire
-sources. This file does not yet override recorded graph predicate configuration.";
+submodule limits and max_depth. Download limits apply to HTTP; extraction limits
+apply to tarballs and git checkouts; git limits apply to git acquisition. Local
+sources are hashed in place without acquisition limits. Graph readers do not
+acquire sources and use [configuration] when present to override the recorded
+predicate configuration.";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,10 +76,10 @@ pub struct Cli {
     /// Forbid network acquisition (local sources and supported cache hits only).
     #[arg(long, global = true)]
     pub offline: bool,
-    /// Future analysis sandbox preference; fetch and graph readers do not establish one.
+    /// Sandbox preference for analyze; fetch and graph readers do not establish one.
     #[arg(long, global = true, value_enum, default_value = "auto")]
     pub sandbox: SandboxChoice,
-    /// Positive analysis concurrency limit (future-only; fetch is a single acquisition).
+    /// Positive analysis concurrency limit (`--jobs`) for expansion.
     #[arg(long, global = true, default_value = "1")]
     pub jobs: NonZeroUsize,
     /// Enable debug tracing on stderr.
@@ -93,19 +108,25 @@ pub enum SandboxChoice {
     Native,
 }
 
+impl SandboxChoice {
+    pub fn to_preference(self) -> robigus::SandboxPreference {
+        match self {
+            Self::Auto => robigus::SandboxPreference::Auto,
+            Self::Bwrap => robigus::SandboxPreference::Bwrap,
+            Self::Native => robigus::SandboxPreference::Native,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Acquire a source and print its local path and digest.
     Fetch(FetchArgs),
-    /// Not implemented yet: fetch, analyze, and persist/resume an analysis.
-    Analyze {
-        #[arg(value_name = "SOURCE")]
-        source: String,
-    },
+    /// Fetch (if needed), analyze, and persist or resume a dependency graph.
+    Analyze(AnalyzeArgs),
     /// Validate an existing database's schema and graph integrity.
     Check,
-    /// Print an existing graph; predicates are displayed, not evaluated.
-    /// Predicate filters and --why are future work (WP-2.3).
+    /// Pretty-print an existing graph, with optional predicate filters or --why.
     Print(PrintArgs),
     /// Export the full analysis as JSON or a lossy DOT graph.
     ///
@@ -120,7 +141,7 @@ impl Cli {
     pub fn validate(&self) -> Result<(), CliError> {
         if matches!(
             self.command,
-            Command::Analyze { .. } | Command::Check | Command::Print(_) | Command::Export
+            Command::Analyze(_) | Command::Check | Command::Print(_) | Command::Export
         ) && self.db.is_none()
         {
             return Err(CliError::Usage(
@@ -160,11 +181,90 @@ impl Cli {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub configuration: ConfigurationConfig,
     pub network: NetworkConfig,
     pub limits: LimitsConfig,
     pub subagent: SubagentConfig,
     /// Named Cargo registries (spec §14), Cargo's `[registries]` syntax.
-    pub registries: std::collections::BTreeMap<String, RegistryConfig>,
+    pub registries: BTreeMap<String, RegistryConfig>,
+}
+
+/// Optional `[configuration]` table overriding the primary predicate
+/// [`robigus::Configuration`] for `analyze` and `print` (spec §11.2, §14).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ConfigurationConfig {
+    pub arches: Option<Vec<String>>,
+    pub platform: Option<String>,
+    pub features: Option<BTreeMap<String, BTreeSet<String>>>,
+    pub build_profiles: Option<BTreeSet<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub series: Option<String>,
+    pub target_cfg: Option<BTreeMap<String, String>>,
+}
+
+impl ConfigurationConfig {
+    pub fn is_set(&self) -> bool {
+        self.arches.is_some()
+            || self.platform.is_some()
+            || self.features.is_some()
+            || self.build_profiles.is_some()
+            || self.env.is_some()
+            || self.series.is_some()
+            || self.target_cfg.is_some()
+    }
+
+    pub fn apply_to(&self, base: &mut robigus::Configuration) -> Result<(), CliError> {
+        if let Some(platform) = &self.platform {
+            if platform.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "configuration.platform cannot be empty".into(),
+                ));
+            }
+            base.platform = platform.trim().to_string();
+            if base.platform != "linux" {
+                base.target_cfg
+                    .insert("target_os".to_string(), base.platform.clone());
+                if base.platform == "windows" {
+                    base.target_cfg
+                        .insert("target_family".to_string(), "windows".to_string());
+                } else {
+                    base.target_cfg.remove("target_family");
+                }
+                base.target_cfg.remove("target");
+            }
+        }
+        if let Some(raw_arches) = &self.arches {
+            let mut parsed = BTreeSet::new();
+            for raw in raw_arches {
+                let arch = parse_arch(raw)
+                    .map_err(|reason| CliError::Usage(format!("configuration.arches: {reason}")))?;
+                parsed.insert(arch);
+            }
+            base.set_arches(parsed);
+        }
+        if let Some(features) = &self.features {
+            base.features = features.clone();
+        }
+        if let Some(profiles) = &self.build_profiles {
+            base.build_profiles = profiles.clone();
+        }
+        if let Some(env) = &self.env {
+            base.env = env.clone();
+        }
+        if let Some(series) = &self.series {
+            if series.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "configuration.series cannot be empty".into(),
+                ));
+            }
+            base.series = Some(series.trim().to_string());
+        }
+        if let Some(target_cfg) = &self.target_cfg {
+            base.target_cfg.extend(target_cfg.clone());
+        }
+        Ok(())
+    }
 }
 
 /// One `[registries.<name>]` entry.
@@ -284,6 +384,16 @@ pub struct LimitsConfig {
     pub download: DownloadConfig,
     pub extraction: ExtractionConfig,
     pub git: GitConfig,
+    pub expansion: ExpansionConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExpansionConfig {
+    pub max_depth: Option<usize>,
+    pub max_nodes: Option<NonZeroUsize>,
+    pub wall_clock: Option<NonZeroU64>,
+    pub tool_timeout: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -315,6 +425,8 @@ pub struct GitConfig {
 
 impl Config {
     pub fn validate(&self) -> Result<(), CliError> {
+        let mut scratch = robigus::Configuration::default_analysis();
+        self.configuration.apply_to(&mut scratch)?;
         // Proxy policy uses literal DNS hosts, not URLs, wildcards or IPs.
         self.network.proxy_policy()?;
         for name in self.registries.keys() {
@@ -389,11 +501,74 @@ impl Config {
         }
     }
 
-    pub fn describe_future_settings(&self) {
+    pub fn analysis_configuration(&self) -> Result<robigus::Configuration, CliError> {
+        let mut cfg = robigus::Configuration::default_analysis();
+        self.configuration.apply_to(&mut cfg)?;
+        Ok(cfg)
+    }
+
+    pub fn print_configuration_override(
+        &self,
+        recorded: &robigus::Configuration,
+    ) -> Result<Option<robigus::Configuration>, CliError> {
+        if !self.configuration.is_set() {
+            return Ok(None);
+        }
+        let mut cfg = recorded.clone();
+        self.configuration.apply_to(&mut cfg)?;
+        Ok(Some(cfg))
+    }
+
+    pub fn registries_vec(&self) -> Result<Vec<robigus::RegistrySpec>, CliError> {
+        self.registries
+            .keys()
+            .map(|name| self.registry(name))
+            .collect()
+    }
+
+    pub fn expansion_limits(
+        &self,
+        jobs: NonZeroUsize,
+        cli_max_depth: Option<usize>,
+        cli_max_nodes: Option<NonZeroUsize>,
+    ) -> robigus::ExpansionLimits {
+        robigus::ExpansionLimits {
+            max_depth: cli_max_depth.or(self.limits.expansion.max_depth),
+            max_nodes: cli_max_nodes
+                .or(self.limits.expansion.max_nodes)
+                .map(NonZeroUsize::get),
+            wall_clock: self
+                .limits
+                .expansion
+                .wall_clock
+                .map(|secs| Duration::from_secs(secs.get())),
+            jobs,
+        }
+    }
+
+    pub fn analyzer_limits(&self) -> robigus::AnalyzerLimits {
+        let defaults = robigus::AnalyzerLimits::default();
+        robigus::AnalyzerLimits {
+            tool_timeout: self
+                .limits
+                .expansion
+                .tool_timeout
+                .map_or(defaults.tool_timeout, |secs| {
+                    Duration::from_secs(secs.get())
+                }),
+            ..defaults
+        }
+    }
+
+    pub fn describe_future_settings(&self, command: &Command) {
         let network = &self.network;
-        if network.allowlist.is_some() || !network.allow.is_empty() || !network.deny.is_empty() {
+        if matches!(command, Command::Fetch(_))
+            && (network.allowlist.is_some()
+                || !network.allow.is_empty()
+                || !network.deny.is_empty())
+        {
             eprintln!(
-                "notice: [network] settings apply to sandboxed analysis (analyze, not yet implemented); fetch runs on the host and does NOT enforce them"
+                "notice: [network] settings apply to analyze; fetch runs on the host and does NOT enforce them"
             );
         }
         if self.subagent.enabled {
@@ -419,11 +594,10 @@ pub enum CliError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     Sandbox(#[from] robigus::SandboxUnavailable),
-    // The expansion engine will produce this only after an analysis has finished.
-    #[allow(dead_code)]
     #[error("analysis finished with an incomplete graph: {0}")]
     #[diagnostic(code(tsp_analyzer::incomplete))]
     Incomplete(String),
+    #[allow(dead_code)]
     #[error("{0} is not implemented yet; no analysis, export, or sandbox setup was performed")]
     #[diagnostic(code(tsp_analyzer::not_implemented))]
     NotImplemented(&'static str),
@@ -448,6 +622,7 @@ impl From<robigus::RobigusError> for CliError {
         match error {
             robigus::RobigusError::Store(error) => Self::Database(error),
             robigus::RobigusError::Sandbox(error) => Self::Sandbox(error),
+            robigus::RobigusError::Incomplete(error) => Self::Incomplete(error.to_string()),
             robigus::RobigusError::Predicate(error) => Self::Usage(error.to_string()),
             robigus::RobigusError::Fetch(
                 error @ (robigus::FetchError::InvalidDigest(_)

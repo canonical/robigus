@@ -36,7 +36,7 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
         .map_err(|error| CliError::Analysis(format!("cannot initialize tracing: {error}")))?;
 
     let config = cli.load_config()?;
-    config.describe_future_settings();
+    config.describe_future_settings(&cli.command);
     let output = commands::run(&cli, &config).await?;
     std::io::stdout()
         .lock()

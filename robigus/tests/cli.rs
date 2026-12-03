@@ -741,16 +741,108 @@ async fn status_filter_does_not_stop_depth_traversal() {
 }
 
 #[test]
-fn placeholder_commands_explicitly_fail_instead_of_claiming_success() {
+fn analyze_fails_closed_when_native_sandbox_is_requested() {
     let dir = tempfile::tempdir().expect("tempdir");
     let source = source_fixture(&dir);
-    let db = dir.path().join("stub.db");
-    let placeholder = predicate::str::is_match("(?i)(not (yet )?implemented|stub|placeholder)")
-        .expect("placeholder regex");
+    let db = dir.path().join("native.db");
     with_db(&dir, &db)
-        .arg("analyze")
+        .args(["--sandbox", "native", "analyze"])
         .arg(&source)
         .assert()
-        .failure()
-        .stderr(placeholder.clone());
+        .code(4)
+        .stderr(predicate::str::contains("no sandbox available"));
+    assert!(!db.exists());
+}
+
+#[test]
+fn analyze_offline_end_to_end_resume_limits_mismatch_and_print_why() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_dir = dir.path().join("cargo-ws");
+    fs::create_dir_all(ws_dir.join("crates/app/src")).expect("app dir");
+    fs::create_dir_all(ws_dir.join("crates/helper/src")).expect("helper dir");
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\", \"crates/helper\"]\n",
+    )
+    .expect("ws Cargo.toml");
+    fs::write(
+        ws_dir.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\ndefault = [\"fast\"]\nfast = [\"dep:itoa\"]\n\n\
+         [dependencies]\nhelper = { path = \"../helper\" }\n\
+         itoa = { version = \"^1.0\", optional = true }\n\n\
+         [target.'cfg(target_arch = \"x86_64\")'.dependencies]\n\
+         x86dep = \"0.2\"\n",
+    )
+    .expect("app Cargo.toml");
+    fs::write(ws_dir.join("crates/app/src/main.rs"), "fn main() {}\n").expect("main.rs");
+    fs::write(
+        ws_dir.join("crates/helper/Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("helper Cargo.toml");
+    fs::write(ws_dir.join("crates/helper/src/lib.rs"), "pub fn h() {}\n").expect("lib.rs");
+
+    // 1. Offline analyze -> exit 0, check -> exit 0, resume -> exit 0 (`resumed: true`).
+    let db = dir.path().join("ws.db");
+    let first_json = stdout(
+        with_db(&dir, &db)
+            .args(["--offline", "--format", "json", "analyze"])
+            .arg(&ws_dir),
+    );
+    let first_val: Value = serde_json::from_slice(&first_json).expect("analyze json");
+    assert_eq!(first_val["network_mode"], "offline");
+    assert_eq!(first_val["resumed"], false);
+    assert_eq!(first_val["node_count"], 2);
+
+    with_db(&dir, &db).arg("check").assert().success();
+
+    let resumed_json = stdout(
+        with_db(&dir, &db)
+            .args(["--offline", "--format", "json", "analyze"])
+            .arg(&ws_dir),
+    );
+    let resumed_val: Value = serde_json::from_slice(&resumed_json).expect("resumed json");
+    assert_eq!(resumed_val["resumed"], true);
+
+    // 2. `print --why itoa` explains the feature activation on `app`.
+    let why_out = stdout(with_db(&dir, &db).args(["--format", "json", "print", "--why", "itoa"]));
+    let why_val: Value = serde_json::from_slice(&why_out).expect("why json");
+    assert_eq!(why_val["query"], "itoa");
+    assert_eq!(
+        why_val["chains"][0]["root_features"],
+        serde_json::json!(["app/default", "app/fast"])
+    );
+
+    // 3. Predicate filters on `print`: `--arch arm64` hides `x86dep`; `--arch amd64` shows it.
+    let arm64_out = stdout(with_db(&dir, &db).args(["print", "--arch", "arm64"]));
+    assert_names(&arm64_out, &["app", "helper"], &["x86dep", "itoa"]);
+    let amd64_feat_out =
+        stdout(with_db(&dir, &db).args(["print", "--arch", "amd64", "--feature", "app/fast"]));
+    assert_names(&amd64_feat_out, &["app", "helper", "x86dep", "itoa"], &[]);
+
+    // 4. Node limit (`--max-nodes 1` on a 2-crate workspace) -> exit 5, non-Complete nodes queryable!
+    let lim_db = dir.path().join("limited.db");
+    with_db(&dir, &lim_db)
+        .args(["--offline", "analyze", "--max-nodes", "1"])
+        .arg(&ws_dir)
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("incomplete graph"));
+    with_db(&dir, &lim_db).arg("check").assert().success();
+    let not_started = print(&dir, &lim_db, "text", &["--status", "not-started"]);
+    assert_names(&not_started, &["helper"], &[]);
+
+    // 5. Mutating source tree against existing DB -> resume identity mismatch -> exit 3!
+    fs::write(
+        ws_dir.join("crates/helper/src/lib.rs"),
+        "pub fn changed() {}\n",
+    )
+    .expect("mutate source");
+    with_db(&dir, &db)
+        .args(["--offline", "analyze"])
+        .arg(&ws_dir)
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("mismatch"));
 }

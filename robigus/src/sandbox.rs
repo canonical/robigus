@@ -32,6 +32,16 @@ pub enum SandboxMode {
     Native,
 }
 
+impl SandboxMode {
+    /// Stored metadata form (`bwrap` or `native`; spec §11.2).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bwrap => "bwrap",
+            Self::Native => "native",
+        }
+    }
+}
+
 /// Requested sandbox mechanism. There is intentionally no unsandboxed mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxPreference {

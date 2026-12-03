@@ -973,6 +973,143 @@ pub(super) fn build_offline_output(
     output
 }
 
+/// Inspects one already-resolved Cargo dependency package at `root_rel` inside
+/// `source_tree`: validates package identity, infers deliverable targets, scans
+/// `package.links` and `build.rs` for native requirements, and emits the
+/// package's `Manifest` (and optional `BuildScript`) plan rows without
+/// re-emitting unpinned manifest-only crate edges (spec §7.7, §8.1).
+pub(super) fn inspect_single_package(
+    source_tree: &Path,
+    root_rel: &Path,
+    package: &PackageId,
+    limits: &AnalyzerLimits,
+) -> Result<AnalyzerOutput, AnalyzerError> {
+    let canonical_tree_root = std::fs::canonicalize(source_tree).map_err(|error| {
+        AnalyzerError::Project(format!("cannot resolve dependency source root: {error}"))
+    })?;
+    let pkg_rel_dir = resolve_contained_path(&canonical_tree_root, Path::new(""), root_rel)
+        .map_err(AnalyzerError::Project)?;
+    let manifest_rel = pkg_rel_dir.join("Cargo.toml");
+
+    let content = read_contained_utf8(
+        &canonical_tree_root,
+        &pkg_rel_dir,
+        Path::new("Cargo.toml"),
+        limits.max_file_bytes,
+    )
+    .map_err(|reason| {
+        AnalyzerError::Project(format!("manifest '{}': {reason}", manifest_rel.display()))
+    })?;
+    let doc = content
+        .parse::<toml_edit::Document<String>>()
+        .map_err(|error| {
+            AnalyzerError::Project(format!(
+                "malformed '{}' ({})",
+                manifest_rel.display(),
+                format_toml_error(&content, &error)
+            ))
+        })?;
+
+    // A sub-package inside a multi-crate git repository may inherit
+    // `version.workspace = true` or `[workspace.dependencies]` from the
+    // checkout's top-level `Cargo.toml`.
+    let mut workspace_version = doc
+        .get("workspace")
+        .and_then(|ws| ws.get("package"))
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let mut workspace_deps = parse_workspace_deps(&doc, &pkg_rel_dir);
+
+    if !pkg_rel_dir.as_os_str().is_empty()
+        && is_contained_regular_file(&canonical_tree_root, Path::new("Cargo.toml"))
+        && let Ok(root_text) = read_contained_utf8(
+            &canonical_tree_root,
+            Path::new(""),
+            Path::new("Cargo.toml"),
+            limits.max_file_bytes,
+        )
+        && let Ok(root_doc) = root_text.parse::<toml_edit::Document<String>>()
+    {
+        if workspace_version.is_none() {
+            workspace_version = root_doc
+                .get("workspace")
+                .and_then(|ws| ws.get("package"))
+                .and_then(|pkg| pkg.get("version"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+        }
+        if workspace_deps.is_empty() {
+            workspace_deps = parse_workspace_deps(&root_doc, Path::new(""));
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    let Some(mut parsed) = parse_package_manifest(
+        &doc,
+        &content,
+        &canonical_tree_root,
+        &pkg_rel_dir,
+        &manifest_rel,
+        false,
+        &package.source_id,
+        workspace_version.as_deref(),
+        &workspace_deps,
+        &mut diagnostics,
+    )?
+    else {
+        return Err(AnalyzerError::Project(format!(
+            "manifest '{}' does not define Cargo package '{}'",
+            manifest_rel.display(),
+            package.name
+        )));
+    };
+
+    if parsed.id.name != package.name || parsed.id.version != package.version {
+        return Err(AnalyzerError::Inconsistent(format!(
+            "manifest '{}' declares '{} {}', expected '{} {}'",
+            manifest_rel.display(),
+            parsed.id.name,
+            parsed.id.version,
+            package.name,
+            package.version
+        )));
+    }
+    parsed.id = package.clone();
+
+    let mut output = AnalyzerOutput {
+        network_mode: NetworkMode::Offline,
+        diagnostics,
+        ..AnalyzerOutput::default()
+    };
+
+    let mut node = Node::new(package.clone());
+    node.targets = parsed.targets.clone();
+    output.nodes.push(node);
+
+    append_build_script_and_links(&parsed, &canonical_tree_root, limits, &mut output);
+
+    let mut manifest_row = PlanRow::new(
+        PlanSubject::Package(package.clone()),
+        AnalyzerId::Cargo,
+        AnalysisStrategy::Manifest,
+        None,
+        if parsed.node_errors.is_empty() {
+            PlanStatus::Complete
+        } else {
+            PlanStatus::Failed
+        },
+    );
+    manifest_row.attempts = 1;
+    if !parsed.node_errors.is_empty() {
+        manifest_row.error = Some(parsed.node_errors.join("; "));
+    }
+    output.plan.push(manifest_row);
+
+    output.normalize();
+    Ok(output)
+}
+
 /// Why a plain dependency declaration stays unresolved in manifest-only
 /// analysis: the `--offline` fallback, or (online) a `cargo metadata` run
 /// that could not complete and left only the manifest evidence.

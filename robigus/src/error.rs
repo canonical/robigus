@@ -37,6 +37,11 @@ pub enum RobigusError {
     /// An analyzer failed (CLI exit code 1).
     #[error(transparent)]
     Analyzer(#[from] AnalyzerError),
+    /// Expansion finished with an incomplete graph due to configured limits or
+    /// per-node errors; non-`Complete` nodes remain queryable in the store
+    /// (CLI exit code 5; spec §7.7, §14).
+    #[error(transparent)]
+    Incomplete(#[from] IncompleteError),
 }
 
 /// Analyzer failures (spec §7.5). Problems confined to one package — a
@@ -124,6 +129,10 @@ pub enum StoreError {
     /// yield an equal value (spec §11.3, lossless round trip).
     #[error("cannot store losslessly: {0}")]
     Unrepresentable(String),
+    /// Re-running `analyze` against an existing database found a different
+    /// recorded source identity or configuration (spec §7.7, CLI exit code 3).
+    #[error("cannot resume analysis against existing database: {0}")]
+    ResumeMismatch(String),
     /// The store could not timestamp a write because the system clock is
     /// unusable. Nothing was written. Unlike the other variants, the CLI
     /// reports this as an analysis failure (exit code 1), since the database
@@ -317,4 +326,103 @@ fn format_sandbox_attempts(attempts: &[SandboxAttempt]) -> String {
         .iter()
         .map(|attempt| format!("\n  - {attempt}"))
         .collect()
+}
+
+/// One reason an expansion run finished without every node reaching
+/// [`crate::model::AnalysisStatus::Complete`] (spec §7.7, §14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IncompleteReason {
+    /// Expansion stopped at the configured maximum distance from roots.
+    DepthLimit {
+        /// Configured maximum depth (`0` = roots only).
+        max_depth: usize,
+        /// Number of discovered nodes beyond `max_depth` left unexpanded.
+        skipped_nodes: usize,
+    },
+    /// Expansion stopped at the configured maximum node count.
+    NodeLimit {
+        /// Configured maximum number of analyzed nodes.
+        max_nodes: usize,
+        /// Total nodes present in the graph when expansion stopped.
+        total_nodes: usize,
+    },
+    /// Expansion stopped because the wall-clock limit elapsed.
+    WallClockTimeout {
+        /// Configured wall-clock budget in milliseconds.
+        timeout_ms: u64,
+    },
+    /// One or more nodes finished in `AnalysisStatus::Error`.
+    NodeErrors {
+        /// Display labels of the failed nodes.
+        packages: Vec<String>,
+    },
+    /// Every detected analyzer for the project is unimplemented/unsupported
+    /// (for example a C/C++-only project before WP-3.1), leaving no analyzed
+    /// packages.
+    UnsupportedAnalyzers {
+        /// Descriptions of the skipped analyzers.
+        analyzers: Vec<String>,
+    },
+    /// Nodes remained in a non-`Complete` state after expansion finished.
+    UnfinishedNodes {
+        /// Count of nodes not in `AnalysisStatus::Complete`.
+        count: usize,
+    },
+}
+
+impl std::fmt::Display for IncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DepthLimit {
+                max_depth,
+                skipped_nodes,
+            } => write!(
+                f,
+                "depth limit {max_depth} reached ({skipped_nodes} node(s) not expanded)"
+            ),
+            Self::NodeLimit {
+                max_nodes,
+                total_nodes,
+            } => write!(
+                f,
+                "node limit {max_nodes} reached ({total_nodes} node(s) in graph)"
+            ),
+            Self::WallClockTimeout { timeout_ms } => {
+                write!(f, "wall-clock limit of {timeout_ms} ms elapsed")
+            }
+            Self::NodeErrors { packages } => write!(
+                f,
+                "{} node(s) failed analysis ({})",
+                packages.len(),
+                packages.join(", ")
+            ),
+            Self::UnsupportedAnalyzers { analyzers } => write!(
+                f,
+                "no supported analyzer completed ({})",
+                analyzers.join("; ")
+            ),
+            Self::UnfinishedNodes { count } => {
+                write!(f, "{count} node(s) did not reach Complete")
+            }
+        }
+    }
+}
+
+/// Returned when an analysis run persists a valid, queryable graph that is not
+/// completely analyzed due to configured limits or node errors (CLI exit code
+/// 5; spec §7.7, §14).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{summary}", summary = format_incomplete_reasons(.reasons))]
+pub struct IncompleteError {
+    /// Every condition that prevented full graph completion.
+    pub reasons: Vec<IncompleteReason>,
+}
+
+fn format_incomplete_reasons(reasons: &[IncompleteReason]) -> String {
+    reasons
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
 }

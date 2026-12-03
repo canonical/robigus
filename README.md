@@ -9,7 +9,7 @@ This repository is a Cargo workspace with two crates:
 
 | Crate | What it is | Status |
 |---|---|---|
-| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestone M1 (foundations) is complete; analysis (`analyze`) arrives in M2/M3. |
+| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestone M1 (foundations) and Rust/Cargo analysis + expansion (`analyze`, `print --why`) are implemented; C/C++ analysis and LLM sub-agents arrive in M3. |
 | [`rapt`](rapt/) | Library and `rapt` CLI for querying the Ubuntu archive: package and source records, dependencies, reverse dependencies, `madison`-style version tables. | Usable; robigus will use it for Ubuntu archive mapping in Phase 2. |
 
 The two crates are independent today. robigus answers *"what does this project depend on?"*; rapt answers *"what does Ubuntu already provide?"*. Phase 2 joins them to decide which dependencies the archive satisfies and which must be packaged.
@@ -28,7 +28,7 @@ flowchart TD
 
 robigus analyzes a target software project, discovers and expands its full transitive dependency graph, and persists that graph so it can later be mapped onto the Ubuntu archive. The normative specification is [`robigus/AGENTS.md`](robigus/AGENTS.md); progress is tracked in [`robigus/plans/phase_1_plan.md`](robigus/plans/phase_1_plan.md).
 
-### What is implemented (Milestone M1, WP-2.1 and WP-2.6)
+### What is implemented (Milestone M1 and Milestone M2 WP-2.1–2.3, WP-2.6)
 
 - **Acquisition** (`fetch`): git repositories (pinned commits, recursive submodules), source tarballs (gzip, xz, zstd), local paths, and published crates from crates.io or any compatible sparse registry, stored in a content-addressed cache. Crates are verified against the registry index checksum. Extraction is hardened against path traversal, escaping links, device nodes, setuid entries, and decompression bombs. Downloads follow at most 5 redirects and never downgrade from HTTPS to HTTP.
 - **Registry authentication** (`credentials`): private registries that require a token are supported through an environment variable, a Cargo-protocol credential process, or a `0600` token file. robigus never stores tokens or reads Cargo's credentials; tokens go only to their registry's hosts over HTTPS and never appear in logs, errors or records (see `robigus/SECURITY.md`).
@@ -40,8 +40,9 @@ robigus analyzes a target software project, discovers and expands its full trans
 - **Export** (`export`): lossless JSON snapshots and lossy Graphviz DOT.
 - **Sandbox** (`sandbox`): a mandatory, fail-closed bubblewrap sandbox for any project code robigus runs (see [Sandbox requirements](#sandbox-requirements)).
 - **Allowlist proxy** (`sandbox::proxy`): sandboxed commands that need the network reach it only through an allowlisting forward proxy. It enforces the host allowlist, `Host`/`CONNECT`/TLS SNI agreement and public-only upstream addresses, relays TLS without interception, and logs every request.
+- **Rust/Cargo analysis & expansion** (`analyzers::cargo`, `expand`, `analyze`): sandboxed `cargo metadata` behind the allowlist proxy (with offline `toml_edit` fallback), `Cargo.lock` v1–v4 checksum/commit verification, static `build.rs` scanning, concurrent `BTreeSet` expansion (`--jobs`), Tarjan SCC cycle completion, depth/node/time limits, resumable runs, and `print --why` feature provenance.
 
-Not yet implemented: the `analyze` command, the Cargo and C/C++ analyzers, graph expansion and resume, the native (Landlock) sandbox, and LLM-assisted analysis. These are the rest of Milestones M2 and M3 in the plan.
+Not yet implemented: the C/C++ analyzer, the native (Landlock) sandbox, and LLM-assisted analysis (Milestone M3).
 
 ### `tsp-analyzer` quickstart
 
@@ -58,9 +59,15 @@ tsp-analyzer fetch crate:serde@1.0.219                      # from crates.io
 tsp-analyzer fetch crate:internal-lib@2.1.0 --registry internal   # [registries.internal] in --config
 tsp-analyzer --offline fetch crate:serde@1.0.219 --sha256 <CHECKSUM>  # cached, no network
 
-# Work with an analysis database (produced by `analyze` once M2 lands).
+# Analyze a project (persisting/resuming into a one-analysis-per-DB SQLite file).
+tsp-analyzer --db analysis.db analyze ./path/to/project
+tsp-analyzer --db analysis.db --offline analyze ./path/to/project
+
+# Inspect, validate, query provenance, and export an analysis database.
 tsp-analyzer --db analysis.db check                       # integrity report; exit 3 on problems
 tsp-analyzer --db analysis.db print --kind build --depth 2
+tsp-analyzer --db analysis.db print --arch amd64 --feature fast
+tsp-analyzer --db analysis.db print --why zlib            # reverse feature/requirement provenance
 tsp-analyzer --db analysis.db --format json export > analysis.json   # lossless
 tsp-analyzer --db analysis.db --format dot export | dot -Tsvg > graph.svg
 ```

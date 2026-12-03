@@ -1,5 +1,6 @@
 //! Dispatch for the independently implemented acquisition and graph renderers.
 
+pub mod analyze;
 pub mod check;
 pub mod fetch;
 pub mod print;
@@ -43,10 +44,17 @@ pub async fn run(cli: &Cli, config: &Config) -> Result<CommandOutput, CliError> 
         Command::Print(args) => {
             let store = open_reader(database_path(cli)?).await?;
             let analysis = store.load().await?;
-            let text = print::render(&analysis.graph, args, json).map_err(output_error)?;
+            let cfg_override =
+                config.print_configuration_override(&analysis.metadata.configuration)?;
+            let text = print::render_analysis(&analysis, cfg_override.as_ref(), args, json)
+                .map_err(output_error)?;
             Ok(CommandOutput::success(text))
         }
-        Command::Analyze { .. } => Err(CliError::NotImplemented("analyze")),
+        Command::Analyze(args) => {
+            let db = database_path(cli)?;
+            let text = analyze::run(args, db, cli, config, json).await?;
+            Ok(CommandOutput::success(text))
+        }
         Command::Export => {
             let store = open_reader(database_path(cli)?).await?;
             let snapshot = store.export_snapshot().await?;
@@ -214,7 +222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn analyze_stub_fails_without_opening_database_or_establishing_sandbox() {
+    async fn analyze_fails_closed_before_opening_database_when_sandbox_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.db");
         let cli = Cli::try_parse_from([
@@ -228,8 +236,8 @@ mod tests {
         ])
         .unwrap();
         let error = run(&cli, &Config::default()).await.unwrap_err();
-        assert!(matches!(error, CliError::NotImplemented(_)));
-        assert_eq!(error.exit_code(), 1);
+        assert!(matches!(error, CliError::Sandbox(_)));
+        assert_eq!(error.exit_code(), 4);
         assert!(!path.exists());
     }
 
