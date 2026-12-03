@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. M2 is underway: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), and WP-2.2 (Cargo analyzer) are implemented and verified locally. `analyze`, expansion (WP-2.3), fixtures/snapshots (WP-2.4), E2E integration (WP-2.5), and M3 remain unimplemented.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. M2 is nearly complete: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), and WP-2.3 (expansion engine, `analyze`, and `print --why`) are implemented and verified locally. Fixtures/snapshots (WP-2.4), E2E integration (WP-2.5), and M3 remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -521,18 +521,27 @@ Files: `robigus/src/expand.rs`, `robigus/src/commands/analyze.rs`, `robigus/src/
 
 Tasks:
 
-- [ ] Work queue with `BTreeSet` ordering and a `--jobs` concurrency limit; analyzers `Send + Sync`.
-- [ ] Status lifecycle: persist `Started` **before** work; `Complete` only when every targeted dependency is `Complete`; `Error` records the cause in plan rows.
-- [ ] Wire the already-implemented graph/store edge merging (union `kinds`, max confidence, merged evidence) into expansion.
-- [ ] Wire the existing Tarjan SCC detection into expansion findings. Define SCC-level completion semantics: requiring every dependency to be `Complete` first cannot independently complete a legal cycle.
-- [ ] Limits: depth (max distance from roots) and node count → stop, exit 5, non-`Complete` nodes remain queryable.
-- [ ] Resume: verify recorded source identity (URI + digest) and configuration against the request → exit 3 on mismatch; skip `Complete`, re-run `Started`, retry `Error`.
-- [ ] Wire the `analyze` command: fetch → detect → roots → expand → store.
-- [ ] `print --why <PKG|REQUIREMENT>`: reverse walk expanding predicates that contain feature atoms; add predicate filters `--arch`/`--platform`/`--feature`/`--build-profile`/`--series`/`--env` evaluated against the recorded configuration.
+- [x] Work queue with `BTreeSet` ordering and a `--jobs` concurrency limit; analyzers `Send + Sync`.
+- [x] Status lifecycle: persist `Started` **before** work; `Complete` only when every targeted dependency is `Complete`; `Error` records the cause in plan rows.
+- [x] Wire the already-implemented graph/store edge merging (union `kinds`, max confidence, merged evidence) into expansion.
+- [x] Wire the existing Tarjan SCC detection into expansion findings. Define SCC-level completion semantics: requiring every dependency to be `Complete` first cannot independently complete a legal cycle.
+- [x] Limits: depth (max distance from roots) and node count → stop, exit 5, non-`Complete` nodes remain queryable.
+- [x] Resume: verify recorded source identity (URI + digest) and configuration against the request → exit 3 on mismatch; skip `Complete`, re-run `Started`, retry `Error`.
+- [x] Wire the `analyze` command: fetch → detect → roots → expand → store.
+- [x] `print --why <PKG|REQUIREMENT>`: reverse walk expanding predicates that contain feature atoms; add predicate filters `--arch`/`--platform`/`--feature`/`--build-profile`/`--series`/`--env` evaluated against the recorded configuration.
 
 Tests: resume (inject a mid-run failure, re-run, assert transitions), limits → exit 5, `check` status invariants, `--why` provenance on feature fixtures.
 
 Acceptance: §7.7 semantics verified end-to-end; `analyze` command complete.
+
+**Status: met locally.** Tests: 9 `expand` unit tests (resume after mid-run failure with `Complete` skipping and source/config mismatch rejection, Tarjan SCC cycle completion and member-error handling, depth/node limits and `--jobs` parallel execution, `CargoAnalyzer::seed_roots` pre-work `Started` persistence, non-Rust remote & unpinned-path policy enforcement, panicking worker isolation, unsupported-only project handling, persistent workspace derivation, shorter-path depth recovery), 1 `expand` doctest, 1 integration test in `robigus/tests/expand.rs` (Cargo `.crate` acquisition + `build.rs` scanning + `active_features` preservation + edge merging + `Skipped` `CppAnalyzer` stub), 3 new `commands::print` unit tests (`--why` DNF feature expansion with cycles, dense-clique visit cap, and predicate filters `--arch`/`--platform`/`--feature`/`--build-profile`/`--series`/`--env` + `--config` override), and end-to-end CLI tests in `robigus/tests/cli.rs` (`analyze --offline` → `check` → `print --why` → predicate filters → `--max-nodes` exit 5 → resume mismatch exit 3 → `--sandbox native` fail-closed exit 4). Not yet run in CI.
+
+**Code-review fixes (applied):**
+- **Explicit `ProjectAnalyzer::seed_roots` hook (`detect.rs`, `expand.rs`):** replaced the broken `type_name_of_val` check on `&dyn ProjectAnalyzer` with a proper `seed_roots` trait method implemented by `CargoAnalyzer`, so root nodes are genuinely persisted as `Started` with `Running` plan rows before `cargo metadata` executes and seeding errors are recorded as diagnostics instead of dropped.
+- **Node metadata preservation across expansion (`expand.rs`):** `upsert_node_merged` / `persist_merged_output` union `active_features`, preserve `path`, and merge `targets`/`provides`/`conflicts` so per-package dependency inspection never wipes unified features resolved by `cargo metadata`.
+- **Host dependency policy for all ecosystems (`expand.rs`, `analyzers/cargo/mod.rs`):** non-Rust remote dependencies (`Git`, `Tarball`, `Registry`) now go through `fetch_remote_dependency_with_policy` (`DependencyFetchPolicy`, credential rejection, `url_check`, `https`-only submodules, disabled git redirects), and the production unpinned `SourceKind::Path` bypass was removed.
+- **Persistent tool logs, panic isolation & unsupported-only roots (`expand.rs`, `commands/analyze.rs`, `error.rs`):** `analyze_with_report` defaults to a persistent `<db>.logs` sibling workspace (falling back to `<cache>/logs` when `<db>` is inside the source tree); panicking worker tasks mark only their own node `Error` without aborting siblings; projects where all detected analyzers return `Unsupported` finish with `IncompleteReason::UnsupportedAnalyzers` (exit 5) rather than an empty complete graph.
+- **`print --why` bounds & bookkeeping cleanups (`commands/print.rs`, `expand.rs`, `cli.rs`):** added `MAX_WHY_VISITS` + `truncated` reporting and an indexed `nodes_by_id` map to `render_why`; preserved existing root plan rows and cached `plan_attempts` in memory (eliminating O(N²) `plan_rows()` queries); cleared `depth_skipped_nodes` / stale queue depths on shorter paths; updated stale CLI help text.
 
 ### WP-2.4 — Fixtures and snapshots (M, ~2d)
 

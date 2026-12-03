@@ -19,6 +19,7 @@ pub mod credentials;
 pub mod detect;
 pub mod dpkg;
 pub mod error;
+pub mod expand;
 pub mod export;
 pub mod feature;
 pub mod fetch;
@@ -43,8 +44,13 @@ pub use detect::{
     TestSystem, analyzers, detect,
 };
 pub use error::{
-    AnalyzerError, ClockError, DetectError, DpkgError, FetchError, InvalidHost, PredicateError,
-    RobigusError, SandboxAttempt, SandboxUnavailable, StoreError,
+    AnalyzerError, ClockError, DetectError, DpkgError, FetchError, IncompleteError,
+    IncompleteReason, InvalidHost, PredicateError, RobigusError, SandboxAttempt,
+    SandboxUnavailable, StoreError,
+};
+pub use expand::{
+    AnalysisOptions, ExpandConfig, ExpansionLimits, ExpansionReport, NetworkPolicy, analyze,
+    analyze_with_report, expand,
 };
 pub use feature::{FeatureExpr, FeatureExprError};
 pub use fetch::{

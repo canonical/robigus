@@ -996,6 +996,59 @@ impl Configuration {
         configuration.target_cfg = derived;
         configuration
     }
+
+    /// The default primary configuration for `analyze` (spec §4.4): every
+    /// `ubuntu-info-rust` architecture except `i386` on `linux`, with base
+    /// Linux/Unix `target_cfg` facts populated.
+    pub fn default_analysis() -> Self {
+        Self {
+            arches: MachineArch::default_analysis_set().into_iter().collect(),
+            platform: "linux".to_string(),
+            target_cfg: derived_cfg(None),
+            ..Self::default()
+        }
+    }
+
+    /// Replaces `self.arches` and refreshes the architecture-derived keys in
+    /// `self.target_cfg` (`target_arch`, `target`, `target_endian`,
+    /// `target_pointer_width` when `arches` names a single supported Ubuntu
+    /// architecture, plus `target_os`/`target_family`/`target_env`/`target_vendor`
+    /// when `self.platform == "linux"`), keeping any custom `target_cfg` keys.
+    pub fn set_arches(&mut self, arches: BTreeSet<MachineArch>) {
+        for key in [
+            "target_arch",
+            "target",
+            "target_endian",
+            "target_pointer_width",
+        ] {
+            self.target_cfg.remove(key);
+        }
+        let single_ubuntu = if arches.len() == 1 {
+            match arches.iter().next() {
+                Some(MachineArch::Ubuntu(arch)) => Some(*arch),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if self.platform == "linux" {
+            for (k, v) in derived_cfg(single_ubuntu) {
+                self.target_cfg.insert(k, v);
+            }
+        } else if let Some(arch) = single_ubuntu {
+            self.target_cfg.insert(
+                "target_arch".to_string(),
+                rust_target_arch(arch).to_string(),
+            );
+            self.target_cfg
+                .insert("target_endian".to_string(), arch_endian(arch).to_string());
+            self.target_cfg.insert(
+                "target_pointer_width".to_string(),
+                arch_pointer_width(arch).to_string(),
+            );
+        }
+        self.arches = arches;
+    }
 }
 
 fn derived_cfg(arch: Option<Architecture>) -> BTreeMap<String, String> {

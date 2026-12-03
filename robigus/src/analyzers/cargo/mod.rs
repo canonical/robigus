@@ -28,8 +28,8 @@ pub use build_script::{BuildScriptFinding, scan_build_script};
 
 use self::lockfile::{CargoLock, normalize_sha256};
 use self::manifest::{
-    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, is_contained_regular_file,
-    read_contained_utf8, resolve_contained_path,
+    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, inspect_single_package,
+    is_contained_regular_file, node_rel_path, read_contained_utf8, resolve_contained_path,
 };
 use self::metadata::map_cargo_metadata;
 use crate::analyzers::{
@@ -385,6 +385,71 @@ pub async fn acquire_dependency_with_policy(
     }
 }
 
+/// Fetches a pinned non-Rust remote dependency (`Git`, `Tarball`, or
+/// `Registry`) through the same [`DependencyFetchPolicy`] used by
+/// [`acquire_dependency_with_policy`]: unconditional credential rejection,
+/// cache-first lookup, `https` default-port literal-DNS allowlist + public DNS
+/// validation on cache miss, `FetchOptions::url_check`, and `https`-only git
+/// submodules with HTTP redirects disabled.
+pub(crate) async fn fetch_remote_dependency_with_policy(
+    input: SourceInput,
+    cache: &Cache,
+    options: &FetchOptions,
+    registries: &[RegistrySpec],
+    offline: bool,
+    policy: &DependencyFetchPolicy,
+) -> Result<FetchedSource, RobigusError> {
+    let (url, kind_label, configured_origin, is_git): (
+        Url,
+        &'static str,
+        Option<(String, u16)>,
+        bool,
+    ) = match &input {
+        SourceInput::Git { url, .. } => (url.clone(), "git", None, true),
+        SourceInput::Tarball { url, .. } => (url.clone(), "tarball", None, false),
+        SourceInput::Registry(req) => {
+            let configured_origin = registries
+                .iter()
+                .find(|spec| spec.index_url == req.registry.index_url)
+                .and_then(url_origin);
+            (
+                req.registry.index_url.clone(),
+                "registry",
+                configured_origin,
+                false,
+            )
+        }
+        SourceInput::Path { .. } => {
+            return Err(AnalyzerError::Project(
+                "fetch_remote_dependency_with_policy called with a local path input".into(),
+            )
+            .into());
+        }
+    };
+
+    reject_url_credentials(&url, kind_label)?;
+    if offline {
+        return fetch_offline(input, cache).await;
+    }
+
+    fetch_pinned_with_policy(
+        input,
+        cache,
+        options,
+        policy,
+        &url,
+        registries,
+        configured_origin,
+        kind_label,
+        |hardened| {
+            if is_git && !policy.allow_local_for_tests {
+                hardened.git.submodule_schemes.retain(|s| s == "https");
+            }
+        },
+    )
+    .await
+}
+
 fn url_origin(spec: &RegistrySpec) -> Option<(String, u16)> {
     let host = spec.index_url.host_str()?.to_ascii_lowercase();
     let port = spec.index_url.port_or_known_default()?;
@@ -404,6 +469,8 @@ fn reject_url_credentials(url: &Url, kind_label: &str) -> Result<(), FetchError>
         );
         return Err(if kind_label == "git" {
             FetchError::Git(msg)
+        } else if kind_label == "tarball" {
+            FetchError::Download(msg)
         } else {
             FetchError::InvalidRegistry(msg)
         });
@@ -434,6 +501,8 @@ fn check_dependency_url(
     let make_err = |reason: String| {
         if kind_label == "git" {
             FetchError::Git(reason)
+        } else if kind_label == "tarball" {
+            FetchError::Download(reason)
         } else {
             FetchError::Registry(reason)
         }
@@ -576,6 +645,8 @@ async fn validate_dependency_url(
     let make_err = |reason: String| {
         if kind_label == "git" {
             FetchError::Git(reason)
+        } else if kind_label == "tarball" {
+            FetchError::Download(reason)
         } else {
             FetchError::Registry(reason)
         }
@@ -600,6 +671,53 @@ async fn validate_dependency_url(
         )));
     }
     Ok(())
+}
+
+/// Discovers the workspace-member root [`crate::model::Node`]s of a Cargo root
+/// without executing `cargo metadata`, so expansion can persist root nodes and
+/// transition them to `Started` **before** tool introspection runs (spec §7.7).
+pub(crate) async fn seed_workspace_roots(
+    source: &FetchedSource,
+    root_rel: &Path,
+    limits: &AnalyzerLimits,
+) -> Result<Vec<crate::model::Node>, AnalyzerError> {
+    let source_tree = source.tree.clone();
+    let source_id = source.source_id();
+    let root_rel = root_rel.to_path_buf();
+    let limits = *limits;
+    tokio::task::spawn_blocking(move || {
+        let manifests = WorkspaceManifests::load(&source_tree, &source_id, &root_rel, &limits)?;
+        let mut roots = Vec::new();
+        for pkg in manifests.packages.values() {
+            if pkg.is_workspace_member {
+                let mut node = crate::model::Node::new(pkg.id.clone());
+                node.path = Some(node_rel_path(&pkg.rel_dir));
+                node.targets = pkg.targets.clone();
+                roots.push(node);
+            }
+        }
+        Ok(roots)
+    })
+    .await
+    .map_err(|error| AnalyzerError::Task(error.to_string()))?
+}
+
+/// Inspects a single already-resolved Cargo dependency package (`package`)
+/// whose source was acquired at `ctx.source` / `ctx.root` during expansion
+/// (spec §7.7, §8.1).
+pub(crate) async fn analyze_package(
+    package: &PackageId,
+    ctx: &AnalysisContext<'_>,
+) -> Result<AnalyzerOutput, AnalyzerError> {
+    let source_tree = ctx.source.tree.clone();
+    let root_rel = ctx.root.to_path_buf();
+    let package = package.clone();
+    let limits = ctx.limits;
+    tokio::task::spawn_blocking(move || {
+        inspect_single_package(&source_tree, &root_rel, &package, &limits)
+    })
+    .await
+    .map_err(|error| AnalyzerError::Task(error.to_string()))?
 }
 
 /// Runs the Rust/Cargo analyzer on `ctx` (spec §8.1).

@@ -63,7 +63,7 @@ pub async fn run(
     Ok(fetched)
 }
 
-fn parse_source(args: &FetchArgs, config: &Config) -> Result<SourceInput, CliError> {
+pub(crate) fn parse_source(args: &FetchArgs, config: &Config) -> Result<SourceInput, CliError> {
     if let Some(spec) = args.source.strip_prefix("crate:") {
         return parse_registry_source(spec, args, config);
     }

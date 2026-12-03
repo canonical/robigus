@@ -848,12 +848,37 @@ pub trait ProjectAnalyzer: Send + Sync {
     /// report the highest confidence among their markers, or
     /// [`Confidence::ZERO`] when none is present.
     fn detect(&self, tree: &ProjectTree) -> Confidence;
+    /// Optional lightweight pre-discovery of root [`crate::model::Node`]s
+    /// before [`ProjectAnalyzer::analyze`] runs, so expansion can persist root
+    /// nodes and transition them to `Started` **before** tool introspection
+    /// executes (spec §7.7, §22.23). Returns an empty list by default.
+    async fn seed_roots(
+        &self,
+        _ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<Vec<crate::model::Node>, crate::error::AnalyzerError> {
+        Ok(Vec::new())
+    }
+
     /// Discovers packages, edges, targets, plan rows, and expansion tasks for
     /// one detected root (spec §7.5).
     async fn analyze(
         &self,
         ctx: &crate::analyzers::AnalysisContext<'_>,
     ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError>;
+
+    /// Inspects a single resolved dependency `package` whose source tree was
+    /// acquired at `ctx.source` / `ctx.root` during recursive expansion (spec
+    /// §7.7). Defaults to [`ProjectAnalyzer::analyze`]; [`CargoAnalyzer`]
+    /// overrides this to scan the package's manifest targets, `links`, and
+    /// `build.rs` without re-running workspace-wide `cargo metadata`.
+    async fn analyze_package(
+        &self,
+        package: &crate::model::PackageId,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError> {
+        let _ = package;
+        self.analyze(ctx).await
+    }
 }
 
 /// The Rust/Cargo analyzer (spec §8.1).
@@ -870,11 +895,26 @@ impl ProjectAnalyzer for CargoAnalyzer {
         analyzer_confidence(tree, AnalyzerId::Cargo)
     }
 
+    async fn seed_roots(
+        &self,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<Vec<crate::model::Node>, crate::error::AnalyzerError> {
+        crate::analyzers::cargo::seed_workspace_roots(ctx.source, ctx.root, &ctx.limits).await
+    }
+
     async fn analyze(
         &self,
         ctx: &crate::analyzers::AnalysisContext<'_>,
     ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError> {
         crate::analyzers::cargo::analyze(ctx).await
+    }
+
+    async fn analyze_package(
+        &self,
+        package: &crate::model::PackageId,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError> {
+        crate::analyzers::cargo::analyze_package(package, ctx).await
     }
 }
 
