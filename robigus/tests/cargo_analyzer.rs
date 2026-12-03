@@ -19,10 +19,10 @@ use robigus::model::{Ecosystem, GitReference, PackageVersion};
 use robigus::registry::{IndexUrlPolicy, RegistrySpec};
 use robigus::{
     Allowlist, AnalysisContext, AnalysisMetadata, AnalysisStatus, AnalyzerLimits, AnalyzerOutput,
-    Cache, CargoAnalyzer, ConfidenceTier, Configuration, CredentialSource, DependencyFetchPolicy,
-    FetchOptions, HostName, NetworkAccess, NetworkMode, PackageId, PlanStatus, ProjectAnalyzer,
-    ProxyPolicy, Sandbox, SandboxPreference, SourceId, SourceKind, Store, acquire_dependency,
-    acquire_dependency_with_policy, establish_sandbox,
+    BuildSystem, Cache, CargoAnalyzer, ConfidenceTier, Configuration, CredentialSource,
+    DependencyFetchPolicy, FetchOptions, HostName, NetworkAccess, NetworkMode, PackageId,
+    PlanStatus, ProjectAnalyzer, ProxyPolicy, Sandbox, SandboxPreference, SourceId, SourceKind,
+    Store, acquire_dependency, acquire_dependency_with_policy, establish_sandbox,
 };
 use sha2::{Digest as _, Sha256};
 use wiremock::matchers::{header, method, path};
@@ -497,13 +497,15 @@ async fn acquire_dependency_fetches_registry_crate_with_mandatory_checksum_and_a
         },
         ecosystem: Ecosystem::Rust,
     };
+    let limits = AnalyzerLimits::default();
     assert!(
         acquire_dependency(
             &unpinned,
             &cache,
             &options,
             std::slice::from_ref(&reg),
-            false
+            false,
+            &limits,
         )
         .await
         .is_err()
@@ -513,20 +515,36 @@ async fn acquire_dependency_fetches_registry_crate_with_mandatory_checksum_and_a
     let mut wrong = unpinned.clone();
     wrong.source_id.precise = Some("0".repeat(64));
     assert!(
-        acquire_dependency(&wrong, &cache, &options, std::slice::from_ref(&reg), false)
-            .await
-            .is_err()
+        acquire_dependency(
+            &wrong,
+            &cache,
+            &options,
+            std::slice::from_ref(&reg),
+            false,
+            &limits,
+        )
+        .await
+        .is_err()
     );
 
-    // 3. Default policy rejects plain `http://127.0.0.1` loopback; explicit
-    //    test policy succeeds, extracts into cache, and serves offline afterward.
+    // 3. Default policy rejects plain `http://127.0.0.1` loopback on a cache
+    //    miss; explicit test policy succeeds, extracts into cache, and once
+    //    cached even the default policy and offline mode serve it without
+    //    touching the network.
     let mut pinned = unpinned;
     pinned.source_id.precise = Some(cksum.clone());
     assert!(
-        acquire_dependency(&pinned, &cache, &options, std::slice::from_ref(&reg), false)
-            .await
-            .is_err(),
-        "default DependencyFetchPolicy must reject plain HTTP / loopback"
+        acquire_dependency(
+            &pinned,
+            &cache,
+            &options,
+            std::slice::from_ref(&reg),
+            false,
+            &limits,
+        )
+        .await
+        .is_err(),
+        "default DependencyFetchPolicy must reject plain HTTP / loopback on a cache miss"
     );
     let test_policy = DependencyFetchPolicy::allow_local_for_tests();
     let resolved = acquire_dependency_with_policy(
@@ -536,6 +554,7 @@ async fn acquire_dependency_fetches_registry_crate_with_mandatory_checksum_and_a
         std::slice::from_ref(&reg),
         false,
         &test_policy,
+        &limits,
     )
     .await
     .unwrap();
@@ -543,10 +562,30 @@ async fn acquire_dependency_fetches_registry_crate_with_mandatory_checksum_and_a
     assert!(resolved.package_subdir.as_os_str().is_empty());
     assert!(resolved.fetched.tree.join("src/lib.rs").is_file());
 
-    let offline_hit =
-        acquire_dependency(&pinned, &cache, &options, std::slice::from_ref(&reg), true)
-            .await
-            .unwrap();
+    // Cache-first: now that the checksum is cached, even default policy succeeds
+    // without touching the network.
+    let cached_online_hit = acquire_dependency(
+        &pinned,
+        &cache,
+        &options,
+        std::slice::from_ref(&reg),
+        false,
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_online_hit.fetched.tree, resolved.fetched.tree);
+
+    let offline_hit = acquire_dependency(
+        &pinned,
+        &cache,
+        &options,
+        std::slice::from_ref(&reg),
+        true,
+        &limits,
+    )
+    .await
+    .unwrap();
     assert_eq!(offline_hit.fetched.tree, resolved.fetched.tree);
 }
 
@@ -632,17 +671,25 @@ async fn acquire_dependency_fetches_git_workspace_at_locked_commit() {
 
     // Production policy rejects `file://` git URLs; explicit test policy
     // checks out the exact locked commit and locates `crates/sub`.
+    let limits = AnalyzerLimits::default();
     assert!(
-        acquire_dependency(&git_pkg, &cache, &options, &[], false)
+        acquire_dependency(&git_pkg, &cache, &options, &[], false, &limits)
             .await
             .is_err(),
         "default DependencyFetchPolicy must reject file:// git URLs"
     );
     let test_policy = DependencyFetchPolicy::allow_local_for_tests();
-    let resolved =
-        acquire_dependency_with_policy(&git_pkg, &cache, &options, &[], false, &test_policy)
-            .await
-            .unwrap();
+    let resolved = acquire_dependency_with_policy(
+        &git_pkg,
+        &cache,
+        &options,
+        &[],
+        false,
+        &test_policy,
+        &limits,
+    )
+    .await
+    .unwrap();
     assert_eq!(resolved.fetched.digest, commit_v1);
     assert_eq!(resolved.package_subdir, Path::new("crates/sub"));
     let lib_contents = std::fs::read_to_string(
@@ -659,28 +706,17 @@ async fn acquire_dependency_fetches_git_workspace_at_locked_commit() {
     let mut short = git_pkg;
     short.source_id.precise = Some(commit_v1[..12].to_string());
     assert!(
-        acquire_dependency(&short, &cache, &options, &[], false)
+        acquire_dependency(&short, &cache, &options, &[], false, &limits)
             .await
             .is_err()
     );
 }
 
-#[tokio::test]
-async fn sandboxed_workspace_analysis_snapshot() {
-    let test = "sandboxed_workspace_analysis_snapshot";
-    let Some(sandbox) = bwrap_with_cargo(test).await else {
-        return;
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("sandbox-ws");
-    let ws = dir.path().join("work");
-    std::fs::create_dir_all(&ws).unwrap();
-
+fn write_sandboxed_workspace_fixture(src: &Path) {
     // Deliberately omit `Cargo.lock` on the host so `SourceMount::Scratch` is
     // exercised inside bubblewrap without modifying `src` on the host.
     write_file(
-        &src,
+        src,
         "Cargo.toml",
         r#"[workspace]
 members = ["crates/app", "crates/core-lib"]
@@ -691,7 +727,7 @@ version = "0.5.0"
 "#,
     );
     write_file(
-        &src,
+        src,
         "crates/core-lib/Cargo.toml",
         r#"[package]
 name = "core-lib"
@@ -706,15 +742,15 @@ vend = { path = "../../vendor/vend", optional = true }
 extra = ["dep:vend"]
 "#,
     );
-    write_file(&src, "crates/core-lib/src/lib.rs", "pub fn core() {}\n");
+    write_file(src, "crates/core-lib/src/lib.rs", "pub fn core() {}\n");
     write_file(
-        &src,
+        src,
         "crates/core-lib/build.rs",
         "fn main() { println!(\"cargo:rustc-link-lib=m\"); }\n",
     );
 
     write_file(
-        &src,
+        src,
         "crates/app/Cargo.toml",
         r#"[package]
 name = "app"
@@ -731,21 +767,49 @@ core-lib = { path = "../core-lib" }
 core-lib = { path = "../core-lib" }
 "#,
     );
-    write_file(&src, "crates/app/src/main.rs", "fn main() {}\n");
+    write_file(src, "crates/app/src/main.rs", "fn main() {}\n");
 
     write_file(
-        &src,
+        src,
         "vendor/vend/Cargo.toml",
         "[package]\nname = \"vend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
-    write_file(&src, "vendor/vend/src/lib.rs", "");
+    write_file(src, "vendor/vend/src/lib.rs", "");
 
     write_file(
-        &src,
+        src,
         "vendor/unused/Cargo.toml",
         "[package]\nname = \"unused\"\nversion = \"9.9.9\"\nedition = \"2021\"\n",
     );
-    write_file(&src, "vendor/unused/src/lib.rs", "");
+    write_file(src, "vendor/unused/src/lib.rs", "");
+}
+
+#[test]
+fn sandboxed_workspace_snapshot_digest_matches_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sandbox-ws");
+    write_sandboxed_workspace_fixture(&src);
+    let digest = robigus::path_tree_digest(&src).unwrap();
+    let snap = include_str!("snapshots/cargo_sandboxed_workspace.snap");
+    assert!(
+        snap.contains(&format!("\"precise\": \"{digest}\"")),
+        "cargo_sandboxed_workspace.snap digest out of sync; expected {digest}"
+    );
+}
+
+#[tokio::test]
+async fn sandboxed_workspace_analysis_snapshot() {
+    let test = "sandboxed_workspace_analysis_snapshot";
+    let Some(sandbox) = bwrap_with_cargo(test).await else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sandbox-ws");
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    write_sandboxed_workspace_fixture(&src);
 
     let fetched = fetch_path(&src).await.unwrap();
     let db_path = dir.path().join("sandbox.db");
@@ -1007,6 +1071,7 @@ checksum = "{cksum}"
         std::slice::from_ref(&host_reg),
         false,
         &test_policy,
+        &AnalyzerLimits::default(),
     )
     .await
     .unwrap();
@@ -1271,6 +1336,131 @@ outside = { path = "../../outside" }
                 .as_deref()
                 .is_some_and(|e| e.contains("escapes the source tree"))
     }));
+}
+
+#[tokio::test]
+async fn oversized_build_script_marks_plan_failed_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("bs-project");
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    write_file(
+        &src,
+        "Cargo.toml",
+        "[package]\nname = \"bs-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&src, "src/lib.rs", "pub fn demo() {}\n");
+    let big = "x".repeat(4096);
+    write_file(&src, "build.rs", &big);
+
+    let fetched = fetch_path(&src).await.unwrap();
+    let store = Store::open(&dir.path().join("bs.db")).await.unwrap();
+    let config = Configuration::default();
+    let ctx = AnalysisContext {
+        source: &fetched,
+        root: Path::new(""),
+        configuration: &config,
+        registries: &[],
+        network: &NetworkAccess::Offline,
+        sandbox: None,
+        store: &store,
+        workspace: &ws,
+        limits: AnalyzerLimits {
+            max_file_bytes: 512,
+            ..AnalyzerLimits::default()
+        },
+    };
+
+    let output = CargoAnalyzer.analyze(&ctx).await.unwrap();
+    let row = output
+        .plan
+        .iter()
+        .find(|r| r.build_system == Some(BuildSystem::BuildScript))
+        .expect("build script plan row");
+    assert_eq!(row.status, PlanStatus::Failed);
+    assert!(
+        row.error
+            .as_deref()
+            .is_some_and(|e| e.contains("could not scan")),
+        "row.error: {:?}",
+        row.error
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("build script not scanned")),
+        "{:?}",
+        output.diagnostics
+    );
+
+    let ctx = AnalysisContext {
+        limits: AnalyzerLimits::default(),
+        ..ctx
+    };
+    let output = CargoAnalyzer.analyze(&ctx).await.unwrap();
+    let row = output
+        .plan
+        .iter()
+        .find(|r| r.build_system == Some(BuildSystem::BuildScript))
+        .unwrap();
+    assert_eq!(row.status, PlanStatus::Complete);
+    assert!(row.error.is_none());
+}
+
+#[tokio::test]
+async fn sandboxed_metadata_ignores_project_rustc_and_wrapper_config() {
+    let test = "sandboxed_metadata_ignores_project_rustc_and_wrapper_config";
+    let Some(sandbox) = bwrap_with_cargo(test).await else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("wrap-project");
+    let ws = dir.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    write_file(
+        &src,
+        ".cargo/config.toml",
+        "[build]\nrustc = \"/bin/false\"\nrustc-wrapper = \"/bin/false\"\n\
+         rustc-workspace-wrapper = \"/bin/false\"\n\
+         [registry]\nglobal-credential-providers = [\"/bin/false\"]\n",
+    );
+    write_file(
+        &src,
+        "Cargo.toml",
+        "[package]\nname = \"wrap-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&src, "src/lib.rs", "pub fn demo() {}\n");
+
+    let fetched = fetch_path(&src).await.unwrap();
+    let store = Store::open(&dir.path().join("wrap.db")).await.unwrap();
+    let config = Configuration::default();
+    let ctx = AnalysisContext {
+        source: &fetched,
+        root: Path::new(""),
+        configuration: &config,
+        registries: &[],
+        network: &NetworkAccess::Allowlist(ProxyPolicy::default()),
+        sandbox: Some(sandbox.as_ref()),
+        store: &store,
+        workspace: &ws,
+        limits: AnalyzerLimits {
+            tool_timeout: Duration::from_secs(60),
+            ..AnalyzerLimits::default()
+        },
+    };
+
+    let output = CargoAnalyzer.analyze(&ctx).await.unwrap();
+    assert_eq!(output.network_mode, NetworkMode::Allowlist);
+    assert!(output.roots.iter().any(|r| r.name == "wrap-demo"));
+    assert!(
+        output.plan.iter().all(|r| r.status != PlanStatus::Failed),
+        "project rustc/wrapper config was not neutralized: {:?}",
+        output.plan
+    );
 }
 
 /// Live crates.io smoke test behind `ROB_NETWORK_TESTS=1`.

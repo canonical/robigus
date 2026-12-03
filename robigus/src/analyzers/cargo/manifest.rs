@@ -19,9 +19,7 @@ use semver::{Version, VersionReq};
 use super::build_script::{findings_to_edges, links_edge, scan_build_script};
 use super::cfg::{PackageFeatures, combine_predicates, target_spec_to_predicate};
 use super::lockfile::format_toml_error;
-use crate::analyzers::{
-    AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, NetworkMode,
-};
+use crate::analyzers::{AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, NetworkMode};
 use crate::credentials::{CredentialSource, bounded};
 use crate::error::AnalyzerError;
 use crate::model::{
@@ -149,6 +147,37 @@ pub(super) fn node_rel_path(rel_dir: &Path) -> PathBuf {
     }
 }
 
+/// Resolves a file path relative to `base_rel` inside `canonical_tree_root`
+/// **without** canonicalizing the leaf component.
+///
+/// The parent directory is resolved step-by-step via [`resolve_contained_path`]
+/// so escaping directories and symlinks are rejected, while the leaf stays
+/// unexpanded so [`read_contained_utf8`] / `openat(O_NOFOLLOW)` can refuse any
+/// leaf symlink (even intra-tree) uniformly.
+pub(super) fn resolve_contained_file_path(
+    canonical_tree_root: &Path,
+    base_rel: &Path,
+    raw_rel: &Path,
+) -> Result<PathBuf, String> {
+    if raw_rel.is_absolute() || base_rel.is_absolute() {
+        return Err(format!(
+            "path '{}' is absolute and escapes the source tree",
+            bounded(&raw_rel.to_string_lossy())
+        ));
+    }
+    let (parent_raw, leaf_name) = match (raw_rel.parent(), raw_rel.file_name()) {
+        (Some(parent), Some(name)) => (parent, name),
+        _ => {
+            return Err(format!(
+                "path '{}' does not name a file",
+                bounded(&raw_rel.to_string_lossy())
+            ));
+        }
+    };
+    let dir_rel = resolve_contained_path(canonical_tree_root, base_rel, parent_raw)?;
+    Ok(dir_rel.join(leaf_name))
+}
+
 /// Opens and reads a regular UTF-8 file relative to `canonical_tree_root`,
 /// enforcing containment at open time:
 ///
@@ -161,27 +190,18 @@ pub(super) fn node_rel_path(rel_dir: &Path) -> PathBuf {
 ///   blocking;
 /// - enforces `max_bytes` **during** the read (`take(max_bytes + 1)`), not
 ///   solely from `stat.st_size`.
+///
+/// The `O_NOFOLLOW`/`O_NONBLOCK` guarantees are the Linux implementation
+/// below; the non-Linux fallback checks components lexically and verifies the
+/// opened file through its file descriptor, which closes the leaf-symlink
+/// race but cannot make opening a FIFO non-blocking.
 pub(super) fn read_contained_utf8(
     canonical_tree_root: &Path,
     base_rel: &Path,
     raw_rel: &Path,
     max_bytes: u64,
 ) -> Result<String, String> {
-    // Reject a leaf symlink before `resolve_contained_path` can canonicalize an
-    // intra-tree symlink target: manifests, lockfiles, Cargo configs, and build
-    // scripts must be real regular files.
-    let (parent_raw, leaf_name) = match (raw_rel.parent(), raw_rel.file_name()) {
-        (Some(parent), Some(name)) => (parent, name),
-        _ => {
-            return Err(format!(
-                "path '{}' does not name a file",
-                bounded(&raw_rel.to_string_lossy())
-            ));
-        }
-    };
-    let dir_rel = resolve_contained_path(canonical_tree_root, base_rel, parent_raw)?;
-    let rel_file = dir_rel.join(leaf_name);
-
+    let rel_file = resolve_contained_file_path(canonical_tree_root, base_rel, raw_rel)?;
     open_and_read_regular_utf8(canonical_tree_root, &rel_file, max_bytes)
 }
 
@@ -189,16 +209,10 @@ pub(super) fn read_contained_utf8(
 /// non-symlink regular file, verified without blocking or following a leaf
 /// symlink.
 pub(super) fn is_contained_regular_file(canonical_tree_root: &Path, rel_path: &Path) -> bool {
-    let Some(parent) = rel_path.parent() else {
+    let Ok(clean) = resolve_contained_file_path(canonical_tree_root, Path::new(""), rel_path)
+    else {
         return false;
     };
-    let Some(leaf) = rel_path.file_name() else {
-        return false;
-    };
-    let Ok(dir_rel) = resolve_contained_path(canonical_tree_root, Path::new(""), parent) else {
-        return false;
-    };
-    let clean = dir_rel.join(leaf);
     check_regular_file_nofollow(canonical_tree_root, &clean)
 }
 
@@ -493,6 +507,18 @@ impl ParsedCargoPackage {
     }
 }
 
+/// Shape of an in-tree `[registries.<name>] credential-provider` value in
+/// `.cargo/config.toml` (when present). Cargo requires CLI `--config`
+/// overrides to match the existing key's TOML type (string vs. array) when
+/// merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CargoCredProviderStyle {
+    /// No `credential-provider` key, or an array-valued key.
+    AbsentOrArray,
+    /// A string-valued `credential-provider = "…"` key.
+    String,
+}
+
 /// All in-tree manifests loaded for one Cargo analysis root, plus `.cargo`
 /// registry mappings found in the tree.
 #[derive(Debug, Clone)]
@@ -508,6 +534,10 @@ pub(super) struct WorkspaceManifests {
     /// Registry name → raw `index` string from `.cargo/config.toml` or
     /// `Cargo.toml` `[registries]`.
     pub(super) cargo_config_registries: BTreeMap<String, String>,
+    /// Every registry name declared in `.cargo/config.toml` or `Cargo.toml`
+    /// `[registries]`, mapped to the TOML shape of its `credential-provider`
+    /// key so CLI `--config` overrides match Cargo's merge type.
+    pub(super) cargo_config_cred_providers: BTreeMap<String, CargoCredProviderStyle>,
     /// Diagnostics collected while reading manifests.
     pub(super) diagnostics: Vec<AnalyzerDiagnostic>,
 }
@@ -560,7 +590,7 @@ impl WorkspaceManifests {
         }
 
         let mut diagnostics = Vec::new();
-        let cargo_config_registries = load_in_tree_registries(
+        let (cargo_config_registries, cargo_config_cred_providers) = load_in_tree_registries(
             &canonical_tree_root,
             &cargo_root_rel,
             &root_doc,
@@ -722,11 +752,13 @@ impl WorkspaceManifests {
             lockfile_rel,
             packages,
             cargo_config_registries,
+            cargo_config_cred_providers,
             diagnostics,
         })
     }
 
-    /// Names of registries referenced by any in-tree declaration that are
+    /// Names of registries referenced by any in-tree declaration — through
+    /// `registry = "name"` or an inline `registry-index = "url"` — that are
     /// configured with credentials in `registries` (or mapped to an
     /// authenticated URL via `.cargo/config.toml`).
     pub(super) fn referenced_authenticated_registries(
@@ -740,6 +772,15 @@ impl WorkspaceManifests {
                     && let Some(spec) = self.find_authenticated_registry(reg_name, registries)
                 {
                     found.insert(reg_name.clone(), spec);
+                }
+                if let Some(index) = &decl.registry_index
+                    && let Some(spec) = self.find_authenticated_registry_by_index(index, registries)
+                {
+                    let label = spec
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| spec.index_url.to_string());
+                    found.insert(label, spec);
                 }
             }
         }
@@ -768,12 +809,33 @@ impl WorkspaceManifests {
             .find(|s| s.index_url == normalized && !matches!(s.credentials, CredentialSource::None))
             .cloned()
     }
+
+    /// The configured authenticated registry whose index URL matches a raw
+    /// inline `registry-index = "…"` string, when one does.
+    pub(super) fn find_authenticated_registry_by_index(
+        &self,
+        raw_index: &str,
+        registries: &[RegistrySpec],
+    ) -> Option<RegistrySpec> {
+        let normalized = crate::registry::normalize_index_url(
+            raw_index,
+            crate::registry::IndexUrlPolicy::AllowInsecureHttp,
+        )
+        .ok()?;
+        registries
+            .iter()
+            .find(|s| s.index_url == normalized && !matches!(s.credentials, CredentialSource::None))
+            .cloned()
+    }
 }
 
 /// Builds a complete [`AnalyzerOutput`] from parsed manifests alone (used for
-/// `--offline` and when `cargo metadata` cannot run).
+/// `--offline` and when `cargo metadata` cannot run). Blocking: reads and scans
+/// `build.rs` files on disk, so callers in async contexts should invoke it
+/// inside `tokio::task::spawn_blocking`.
 pub(super) fn build_offline_output(
-    ctx: &AnalysisContext<'_>,
+    registries: &[RegistrySpec],
+    limits: &AnalyzerLimits,
     manifests: &WorkspaceManifests,
     tool_skip_detail: &str,
     network_mode: NetworkMode,
@@ -819,8 +881,7 @@ pub(super) fn build_offline_output(
 
             let mut detail_parts = Vec::new();
             if let Some(reg_name) = &decl.registry_name {
-                if let Some(auth_spec) =
-                    manifests.find_authenticated_registry(reg_name, ctx.registries)
+                if let Some(auth_spec) = manifests.find_authenticated_registry(reg_name, registries)
                 {
                     detail_parts.push(format!(
                         "declared against authenticated registry '{reg_name}' ({}); \
@@ -831,12 +892,23 @@ pub(super) fn build_offline_output(
                     detail_parts.push(format!("declared against registry '{reg_name}'"));
                 }
             } else if let Some(index) = &decl.registry_index {
-                detail_parts.push(format!(
-                    "declared against registry-index '{}'",
-                    bounded(index)
-                ));
+                if let Some(auth_spec) =
+                    manifests.find_authenticated_registry_by_index(index, registries)
+                {
+                    let label = auth_spec.name.as_deref().unwrap_or(index);
+                    detail_parts.push(format!(
+                        "declared against authenticated registry '{label}' ({}); \
+                         in-sandbox registry authentication is not available in Phase 1",
+                        auth_spec.index_url
+                    ));
+                } else {
+                    detail_parts.push(format!(
+                        "declared against registry-index '{}'",
+                        bounded(index)
+                    ));
+                }
             } else {
-                detail_parts.push("offline manifest-only declaration (unresolved)".to_string());
+                detail_parts.push(manifest_only_reason(network_mode));
             }
             let forwarded = feature_model.forwarded_subfeatures(&decl.alias);
             if !forwarded.is_empty() {
@@ -867,12 +939,7 @@ pub(super) fn build_offline_output(
             });
         }
 
-        append_build_script_and_links(
-            pkg,
-            &manifests.canonical_tree_root,
-            &ctx.limits,
-            &mut output,
-        );
+        append_build_script_and_links(pkg, &manifests.canonical_tree_root, limits, &mut output);
 
         let mut manifest_row = PlanRow::new(
             PlanSubject::Package(pkg.id.clone()),
@@ -904,6 +971,18 @@ pub(super) fn build_offline_output(
 
     output.normalize();
     output
+}
+
+/// Why a plain dependency declaration stays unresolved in manifest-only
+/// analysis: the `--offline` fallback, or (online) a `cargo metadata` run
+/// that could not complete and left only the manifest evidence.
+pub(super) fn manifest_only_reason(network_mode: NetworkMode) -> String {
+    match network_mode {
+        NetworkMode::Offline => "offline manifest-only declaration (unresolved)".to_string(),
+        NetworkMode::Allowlist => {
+            "manifest-only declaration (unresolved; cargo metadata unavailable)".to_string()
+        }
+    }
 }
 
 /// Scans an in-tree package's `build.rs` and `links` key and appends L2 edges
@@ -950,11 +1029,17 @@ pub(super) fn append_build_script_and_links(
                 .extend(findings_to_edges(&pkg.id, script_rel, &findings));
         }
         Err(reason) => {
+            // The build script exists but cannot be read as a contained
+            // regular file (a leaf symlink, FIFO, oversized, or non-UTF-8):
+            // the strategy failed for this package, so the row records the
+            // failure and expansion marks the node `Error` (spec §7.7)
+            // instead of silently claiming a completed scan.
             output.diagnostics.push(AnalyzerDiagnostic {
                 path: script_rel.clone(),
                 message: format!("build script not scanned: {reason}"),
             });
-            row.detail = Some(format!(
+            row.status = PlanStatus::Failed;
+            row.error = Some(format!(
                 "could not scan '{}': {reason}",
                 script_rel.display()
             ));
@@ -1100,7 +1185,9 @@ fn resolve_build_script_path(
         Some(item) if item.as_bool() == Some(false) => None,
         Some(item) if item.as_str().is_some() => {
             let raw = item.as_str().unwrap_or("build.rs");
-            match resolve_contained_path(canonical_tree_root, pkg_rel_dir, Path::new(raw)) {
+            // Keep the leaf uncanonicalized so `read_contained_utf8`'s
+            // `O_NOFOLLOW` refuses even an intra-tree leaf symlink.
+            match resolve_contained_file_path(canonical_tree_root, pkg_rel_dir, Path::new(raw)) {
                 Ok(rel) => Some(rel),
                 Err(reason) => {
                     node_errors.push(format!("package.build {reason}"));
@@ -1109,17 +1196,21 @@ fn resolve_build_script_path(
             }
         }
         _ => {
-            let candidate = pkg_rel_dir.join("build.rs");
+            let candidate = match resolve_contained_file_path(
+                canonical_tree_root,
+                pkg_rel_dir,
+                Path::new("build.rs"),
+            ) {
+                Ok(rel) => rel,
+                Err(reason) => {
+                    node_errors.push(format!("build.rs {reason}"));
+                    return None;
+                }
+            };
             if std::fs::symlink_metadata(canonical_tree_root.join(&candidate)).is_err() {
                 return None;
             }
-            match resolve_contained_path(canonical_tree_root, pkg_rel_dir, Path::new("build.rs")) {
-                Ok(_) => Some(candidate),
-                Err(reason) => {
-                    node_errors.push(format!("build.rs {reason}"));
-                    None
-                }
-            }
+            Some(candidate)
         }
     }
 }
@@ -1515,12 +1606,24 @@ fn parse_dep_table(
             continue;
         };
 
-        let inherited = dep_table
+        let requests_workspace = dep_table
             .get("workspace")
             .and_then(|w| w.as_bool())
-            .unwrap_or(false)
-            .then(|| workspace_deps.get(alias))
-            .flatten();
+            .unwrap_or(false);
+        let inherited = if requests_workspace {
+            let found = workspace_deps.get(alias);
+            if found.is_none() {
+                diagnostics.push(AnalyzerDiagnostic {
+                    path: manifest_rel.to_path_buf(),
+                    message: format!(
+                        "dependency '{alias}' sets `workspace = true` but was not found in [workspace.dependencies]"
+                    ),
+                });
+            }
+            found
+        } else {
+            None
+        };
 
         let crate_name = dep_table
             .get("package")
@@ -1544,13 +1647,12 @@ fn parse_dep_table(
             .get("default-features")
             .or_else(|| dep_table.get("default_features"))
             .and_then(|v| v.as_bool())
-            .map(|local| {
-                // In Cargo, `[workspace.dependencies] default-features = false`
-                // stays false unless `default-features = true` is set locally.
-                let ws_df = inherited.and_then(|ws| ws.default_features).unwrap_or(true);
-                ws_df || local
-            })
-            .unwrap_or_else(|| inherited.and_then(|ws| ws.default_features).unwrap_or(true));
+            // Cargo's inheritance rule: an explicitly stated member value
+            // wins (including re-enabling a workspace's `false`); only when
+            // the member says nothing does the workspace value apply, and
+            // the default is `true`.
+            .or_else(|| inherited.and_then(|ws| ws.default_features))
+            .unwrap_or(true);
 
         let mut features = inherited.map(|ws| ws.features.clone()).unwrap_or_default();
         features.extend(string_array(dep_table.get("features")));
@@ -1733,7 +1835,13 @@ fn expand_workspace_members(
         };
 
         let root_abs = canonical_tree_root.join(cargo_root_rel);
-        let max_depth = pattern_str.split('/').count() + 1;
+        // `**` matches arbitrarily nested directories; cap at 64 (matching
+        // `DetectionLimits::default().max_depth`) rather than slash count.
+        let max_depth = if pattern_str.contains("**") {
+            64
+        } else {
+            pattern_str.split('/').count() + 1
+        };
         let walker = walkdir::WalkDir::new(&root_abs)
             .min_depth(1)
             .max_depth(max_depth)
@@ -1808,16 +1916,26 @@ fn load_in_tree_registries(
     root_doc: &toml_edit::Document<String>,
     max_file_bytes: u64,
     diagnostics: &mut Vec<AnalyzerDiagnostic>,
-) -> BTreeMap<String, String> {
+) -> (
+    BTreeMap<String, String>,
+    BTreeMap<String, CargoCredProviderStyle>,
+) {
     let mut registries = BTreeMap::new();
+    let mut cred_providers = BTreeMap::new();
     if let Some(table) = root_doc.get("registries").and_then(|i| i.as_table_like()) {
-        collect_registries_table(table, &mut registries);
+        collect_registries_table(table, &mut registries, &mut cred_providers);
     }
 
-    // Check `.cargo/config.toml` and `.cargo/config` at the tree root and Cargo root.
+    // Check `.cargo/config.toml` and `.cargo/config` from the tree root down
+    // through every ancestor directory of `cargo_root_rel` (matching Cargo's
+    // hierarchical config discovery inside the source tree, inner overrides outer).
     let mut candidate_dirs = vec![PathBuf::new()];
-    if !cargo_root_rel.as_os_str().is_empty() {
-        candidate_dirs.push(cargo_root_rel.to_path_buf());
+    let mut prefix = PathBuf::new();
+    for component in cargo_root_rel.components() {
+        if let Component::Normal(seg) = component {
+            prefix.push(seg);
+            candidate_dirs.push(prefix.clone());
+        }
     }
     for dir in candidate_dirs {
         for name in [".cargo/config.toml", ".cargo/config"] {
@@ -1832,7 +1950,7 @@ fn load_in_tree_registries(
                 }) {
                 Ok(doc) => {
                     if let Some(table) = doc.get("registries").and_then(|i| i.as_table_like()) {
-                        collect_registries_table(table, &mut registries);
+                        collect_registries_table(table, &mut registries, &mut cred_providers);
                     }
                 }
                 Err(problem) => diagnostics.push(AnalyzerDiagnostic {
@@ -1842,17 +1960,32 @@ fn load_in_tree_registries(
             }
         }
     }
-    registries
+    (registries, cred_providers)
 }
 
-fn collect_registries_table(table: &dyn toml_edit::TableLike, out: &mut BTreeMap<String, String>) {
+fn collect_registries_table(
+    table: &dyn toml_edit::TableLike,
+    indexes: &mut BTreeMap<String, String>,
+    cred_providers: &mut BTreeMap<String, CargoCredProviderStyle>,
+) {
     for (name, item) in table.iter() {
-        if let Some(index) = item
-            .as_table_like()
-            .and_then(|t| t.get("index"))
-            .and_then(|v| v.as_str())
-        {
-            out.insert(name.to_string(), index.to_string());
+        let Some(reg_table) = item.as_table_like() else {
+            continue;
+        };
+        if let Some(index) = reg_table.get("index").and_then(|v| v.as_str()) {
+            indexes.insert(name.to_string(), index.to_string());
+        }
+        if let Some(provider) = reg_table.get("credential-provider") {
+            let style = if provider.is_str() {
+                CargoCredProviderStyle::String
+            } else {
+                CargoCredProviderStyle::AbsentOrArray
+            };
+            cred_providers.insert(name.to_string(), style);
+        } else {
+            cred_providers
+                .entry(name.to_string())
+                .or_insert(CargoCredProviderStyle::AbsentOrArray);
         }
     }
 }
@@ -2107,5 +2240,155 @@ itoa = { workspace = true, optional = true }
         let _ = Url::parse("https://cargo.corp.example/index/").unwrap();
         let auth = loaded.referenced_authenticated_registries(&[corp]);
         assert!(auth.contains_key("corp"));
+    }
+
+    #[test]
+    fn manifest_only_reason_distinguishes_offline_from_failed_metadata() {
+        let offline = manifest_only_reason(NetworkMode::Offline);
+        let online = manifest_only_reason(NetworkMode::Allowlist);
+        assert!(offline.contains("offline"), "{offline}");
+        assert!(!online.contains("offline"), "{online}");
+    }
+
+    #[test]
+    fn default_features_inheritance_follows_cargo_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("member/src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[workspace]
+members = ["member"]
+
+[workspace.dependencies]
+ws-true = { version = "1", default-features = true }
+ws-false = { version = "1", default-features = false }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("member/Cargo.toml"),
+            r#"[package]
+name = "member"
+version = "0.1.0"
+
+[dependencies]
+ws-true-off = { workspace = true, package = "ws-true", default-features = false }
+ws-true = { workspace = true, default-features = false }
+ws-false = { workspace = true, default-features = true }
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("member/src/lib.rs"), "").unwrap();
+
+        let loaded = WorkspaceManifests::load(
+            dir.path(),
+            &test_source_id(dir.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        let member = loaded.packages.get(Path::new("member")).unwrap();
+        let by_alias: BTreeMap<&str, bool> = member
+            .declarations
+            .iter()
+            .map(|d| (d.alias.as_str(), d.default_features))
+            .collect();
+        assert_eq!(by_alias.get("ws-true"), Some(&false));
+        assert_eq!(by_alias.get("ws-false"), Some(&true));
+        // Missing `[workspace.dependencies]` entry for `ws-true-off` produces a diagnostic.
+        assert!(
+            loaded.diagnostics.iter().any(
+                |d| d.message.contains("ws-true-off") && d.message.contains("workspace = true")
+            ),
+            "{:?}",
+            loaded.diagnostics
+        );
+    }
+
+    #[test]
+    fn registry_index_declarations_find_authenticated_registries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+privdep = { version = "1.0", registry-index = "sparse+https://cargo.corp.example/index/" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+
+        let loaded = WorkspaceManifests::load(
+            dir.path(),
+            &test_source_id(dir.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        let corp = RegistrySpec::named(
+            "corp",
+            "sparse+https://cargo.corp.example/index/",
+            CredentialSource::Env {
+                registry: "corp".into(),
+            },
+        )
+        .unwrap();
+        let auth = loaded.referenced_authenticated_registries(&[corp]);
+        assert!(auth.contains_key("corp"), "{auth:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intra_tree_leaf_symlink_build_script_is_refused_and_marks_plan_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "sym-build"
+version = "0.1.0"
+build = "link_build.rs"
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.path().join("real_build.rs"),
+            "fn main() { println!(\"cargo:rustc-link-lib=z\"); }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("real_build.rs"),
+            dir.path().join("link_build.rs"),
+        )
+        .unwrap();
+
+        let loaded = WorkspaceManifests::load(
+            dir.path(),
+            &test_source_id(dir.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        let output = build_offline_output(
+            &[],
+            &AnalyzerLimits::default(),
+            &loaded,
+            "offline",
+            NetworkMode::Offline,
+        );
+        let row = output
+            .plan
+            .iter()
+            .find(|r| r.build_system == Some(BuildSystem::BuildScript))
+            .expect("build script plan row");
+        assert_eq!(row.status, PlanStatus::Failed);
+        assert!(row.error.is_some());
+        // Must not have followed the symlink to discover `z`.
+        assert!(!output.edges.iter().any(|e| e.requirement.name == "z"));
     }
 }

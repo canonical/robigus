@@ -344,8 +344,23 @@ impl Default for GitOptions {
     }
 }
 
+/// A synchronous, lexical network-policy check applied to every URL that is
+/// *discovered during* a fetch rather than named by the caller: git submodule
+/// URLs from the untrusted `.gitmodules`, the registry `config.json` download
+/// endpoint, and HTTP redirect targets (spec §7.2, §8.1).
+///
+/// The check must be fast and must not resolve DNS: redirect checks run on
+/// async runtime threads, and the pre-fetch validation of the primary URL
+/// ([`crate::DependencyFetchPolicy`]) performs the DNS checks separately.
+/// [`FetchOptions::url_check`] installs one; root fetches leave it unset, so
+/// operator-initiated downloads keep following redirects to arbitrary hosts
+/// (CDNs). When set on a git fetch, `gix` HTTP redirects are disabled
+/// (`http.followRedirects = false`) so git clones cannot follow unvalidated
+/// redirects.
+pub type UrlCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
+
 /// Resource limits and policy for [`fetch`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct FetchOptions {
     /// Bounds on tarball downloads.
     pub download: DownloadLimits,
@@ -354,6 +369,22 @@ pub struct FetchOptions {
     pub extraction: ExtractionLimits,
     /// Git clone and submodule policy.
     pub git: GitOptions,
+    /// Network-policy check for dynamically discovered URLs (see
+    /// [`UrlCheck`]). Host-side dependency acquisition sets this so a
+    /// project-controlled `.gitmodules` or registry `config.json` cannot
+    /// redirect fetching to hosts the operator never allowed.
+    pub url_check: Option<UrlCheck>,
+}
+
+impl std::fmt::Debug for FetchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchOptions")
+            .field("download", &self.download)
+            .field("extraction", &self.extraction)
+            .field("git", &self.git)
+            .field("url_check", &self.url_check.is_some())
+            .finish()
+    }
 }
 
 // 4. Dispatch
@@ -533,7 +564,7 @@ pub async fn fetch_tarball(
         }
     }
 
-    let bytes = download(url, &options.download).await?;
+    let bytes = download(url, &options.download, &options.url_check).await?;
     let url = url.clone();
     let cache = cache.clone();
     let limits = options.extraction;
@@ -606,7 +637,8 @@ fn fetch_git_sync(
     let commit = cloned.map_err(|error| {
         if interrupt.load(Ordering::SeqCst) {
             FetchError::Git(format!(
-                "git fetch of {url} exceeded the {:?} time limit",
+                "git fetch of '{}' exceeded the {:?} time limit",
+                scrub_url_credentials(url.as_str()),
                 options.git.timeout
             ))
         } else {
@@ -644,9 +676,17 @@ fn checkout_tree(
     options: &FetchOptions,
     interrupt: &AtomicBool,
 ) -> Result<String, FetchError> {
-    let commit = clone_and_checkout(url, reference, dest, interrupt)?;
+    let follow_redirects = options.url_check.is_none();
+    let commit = clone_and_checkout(url, reference, dest, follow_redirects, interrupt)?;
     let mut fetched = 0;
-    checkout_submodules(dest, &options.git, interrupt, 1, &mut fetched)?;
+    checkout_submodules(
+        dest,
+        &options.git,
+        &options.url_check,
+        interrupt,
+        1,
+        &mut fetched,
+    )?;
     check_worktree_limits(dest, &options.extraction)?;
     Ok(commit)
 }
@@ -683,6 +723,26 @@ impl Drop for Watchdog {
     }
 }
 
+/// Formats an untrusted URL for an error message, removing userinfo (and the
+/// query and fragment of a credential-bearing URL) so credentials from a
+/// hostile `.gitmodules` or redirect target cannot leak into logs or stored
+/// records.
+fn scrub_url_credentials(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let had_credentials = !url.username().is_empty() || url.password().is_some();
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            if had_credentials {
+                url.set_query(None);
+                url.set_fragment(None);
+            }
+            crate::credentials::bounded(url.as_str())
+        }
+        Err(_) => crate::credentials::bounded(raw),
+    }
+}
+
 /// One submodule to check out, read from the superproject before cloning.
 struct PendingSubmodule {
     name: String,
@@ -701,6 +761,7 @@ struct PendingSubmodule {
 fn checkout_submodules(
     worktree: &Path,
     options: &GitOptions,
+    url_check: &Option<UrlCheck>,
     interrupt: &AtomicBool,
     depth: usize,
     fetched: &mut usize,
@@ -779,9 +840,25 @@ fn checkout_submodules(
             .ok_or_else(|| {
                 FetchError::Git(format!(
                     "submodule '{}' URL '{}' is not allowed: only {:?} URLs may be fetched",
-                    submodule.name, submodule.url, options.submodule_schemes
+                    submodule.name,
+                    scrub_url_credentials(&submodule.url),
+                    options.submodule_schemes
                 ))
             })?;
+        // `.gitmodules` is untrusted project content: the scheme allowlist
+        // above restricts the transport, and the caller's network policy
+        // restricts the host, so a submodule cannot bypass either to reach
+        // an unallowlisted or internal endpoint.
+        if let Some(check) = url_check {
+            check(&url).map_err(|reason| {
+                FetchError::Git(format!(
+                    "submodule '{}' URL '{}' was refused by the network policy: {}",
+                    submodule.name,
+                    scrub_url_credentials(url.as_str()),
+                    reason
+                ))
+            })?;
+        }
         let dest = worktree.join(rel);
         // The superproject checkout leaves the gitlink as an empty directory
         // (or nothing); anything else means the path is already in use.
@@ -803,6 +880,7 @@ fn checkout_submodules(
             &url,
             &GitReference::Rev(submodule.commit.clone()),
             &dest,
+            url_check.is_none(),
             interrupt,
         )?;
         if checked_out != submodule.commit {
@@ -811,7 +889,7 @@ fn checkout_submodules(
                 submodule.name, submodule.commit
             )));
         }
-        checkout_submodules(&dest, options, interrupt, depth + 1, fetched)?;
+        checkout_submodules(&dest, options, url_check, interrupt, depth + 1, fetched)?;
     }
     Ok(())
 }
@@ -898,14 +976,23 @@ fn clone_and_checkout(
     url: &Url,
     reference: &GitReference,
     dest: &Path,
+    follow_redirects: bool,
     interrupt: &AtomicBool,
 ) -> Result<String, FetchError> {
+    let mut open_opts = gix::open::Options::isolated();
+    if !follow_redirects {
+        // When a network policy (`url_check`) is installed, disable git HTTP
+        // redirects because `gix`'s HTTP transport does not expose a custom
+        // redirect callback; otherwise an allowlisted git host could redirect
+        // to an internal or non-HTTPS target.
+        open_opts = open_opts.config_overrides(["http.followRedirects=false"]);
+    }
     let mut prepare = gix::clone::PrepareFetch::new(
         url.as_str(),
         dest,
         gix::create::Kind::WithWorktree,
         gix::create::Options::default(),
-        gix::open::Options::isolated(),
+        open_opts,
     )
     .map_err(|error| FetchError::Git(format!("clone preparation failed: {error}")))?;
     let (mut prepare_checkout, _) = prepare
@@ -977,11 +1064,15 @@ fn point_head_at(repo: &gix::Repository, commit: &gix::hash::ObjectId) -> Result
 }
 
 // 6. Tarball acquisition
-async fn download(url: &Url, limits: &DownloadLimits) -> Result<Vec<u8>, FetchError> {
+async fn download(
+    url: &Url,
+    limits: &DownloadLimits,
+    url_check: &Option<UrlCheck>,
+) -> Result<Vec<u8>, FetchError> {
     let failed = |error: &dyn std::fmt::Display| {
         FetchError::Download(format!("download of {url} failed: {error}"))
     };
-    let response = http_client(limits)
+    let response = http_client(limits, url_check)
         .map_err(|error| failed(&error))?
         .get(url.as_str())
         .send()
@@ -999,22 +1090,40 @@ pub(crate) const MAX_REDIRECTS: usize = 5;
 
 /// The HTTP client for every download: robigus user agent, the connect and
 /// whole-request timeouts, and the restricted redirect policy.
-pub(crate) fn http_client(limits: &DownloadLimits) -> Result<reqwest::Client, reqwest::Error> {
+///
+/// `url_check`, when set, is applied to every redirect target (see
+/// [`UrlCheck`]).
+pub(crate) fn http_client(
+    limits: &DownloadLimits,
+    url_check: &Option<UrlCheck>,
+) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .user_agent(http_user_agent())
         .connect_timeout(limits.connect_timeout)
         .timeout(limits.timeout)
-        .redirect(redirect_policy())
+        .redirect(redirect_policy(url_check.clone()))
         .build()
 }
 
-/// At most [`MAX_REDIRECTS`] hops, and never from `https` to anything else
-/// (spec §7.2). Redirects to other hosts are followed; reqwest removes
-/// `Authorization` (and cookies) whenever the scheme, host or port changes,
-/// so registry tokens are never forwarded.
-fn redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        match check_redirect(attempt.url(), attempt.previous()) {
+/// At most [`MAX_REDIRECTS`] hops, never from `https` to anything else (spec
+/// §7.2), and — when a [`UrlCheck`] is installed — every redirect target must
+/// pass the caller's network policy. Redirects to other hosts are followed;
+/// reqwest removes `Authorization` (and cookies) whenever the scheme, host or
+/// port changes, so registry tokens are never forwarded.
+fn redirect_policy(url_check: Option<UrlCheck>) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let checked =
+            check_redirect(attempt.url(), attempt.previous()).and_then(|()| match &url_check {
+                Some(check) => check(attempt.url()).map_err(|reason| {
+                    format!(
+                        "redirect to '{}' was refused by the network policy: {}",
+                        scrub_url_credentials(attempt.url().as_str()),
+                        reason
+                    )
+                }),
+                None => Ok(()),
+            });
+        match checked {
             Ok(()) => attempt.follow(),
             Err(reason) => attempt.error(reason),
         }
@@ -1572,7 +1681,11 @@ pub async fn fetch_registry(
     {
         return Ok(cached_registry_source(request, tree, digest.clone())?);
     }
-    let client = crate::registry::RegistryClient::new(request.registry.clone(), options.download)?;
+    let client = crate::registry::RegistryClient::new_with_url_policy(
+        request.registry.clone(),
+        options.download,
+        options.url_check.clone(),
+    )?;
     let downloaded = client
         .download_crate(
             &request.name,
@@ -2484,10 +2597,10 @@ mod tests {
             max_bytes: 1024,
             ..DownloadLimits::default()
         };
-        let error = download(&url, &limits).await.unwrap_err();
+        let error = download(&url, &limits, &None).await.unwrap_err();
         assert!(error.to_string().contains("download limit"), "{error}");
         assert_eq!(
-            download(&url, &DownloadLimits::default())
+            download(&url, &DownloadLimits::default(), &None)
                 .await
                 .unwrap()
                 .len(),
@@ -2502,7 +2615,7 @@ mod tests {
             timeout: Duration::from_millis(100),
             ..DownloadLimits::default()
         };
-        let error = download(&url, &limits).await.unwrap_err();
+        let error = download(&url, &limits, &None).await.unwrap_err();
         assert!(matches!(error, FetchError::Download(_)), "{error}");
     }
 
@@ -2808,5 +2921,175 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         drop(Watchdog::start(Duration::from_secs(60), flag.clone()));
         assert!(!flag.load(Ordering::SeqCst), "dropping it first disarms it");
+    }
+
+    fn policy_check() -> UrlCheck {
+        Arc::new(|url: &Url| {
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err("URL must not embed credentials".to_string());
+            }
+            if url.scheme() != "https" {
+                return Err(format!("scheme '{}' is not allowed", url.scheme()));
+            }
+            if url.port().is_some() {
+                return Err("must use the default https port".to_string());
+            }
+            let host = url.host_str().unwrap_or_default();
+            let allowlisted = [
+                "crates.io",
+                "ubuntu.com",
+                "github.com",
+                "gitlab.com",
+                "codeberg.org",
+            ]
+            .iter()
+            .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")));
+            if !allowlisted {
+                return Err(format!(
+                    "host '{host}' is not permitted by the network allowlist"
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn submodule_urls_are_policy_checked_and_credentials_scrubbed() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (superproject, _) = superproject_with_submodule(dir.path());
+        git(
+            &superproject,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.vendor/sub.url",
+                "https://user:secret-submodule-token@untrusted.example/repo.git",
+            ],
+        );
+        git(&superproject, &["add", "-A"]);
+        git(
+            &superproject,
+            &["commit", "-q", "-m", "hostile submodule url"],
+        );
+
+        let (cache, _cache_dir) = temp_cache();
+        let options = FetchOptions {
+            url_check: Some(policy_check()),
+            ..FetchOptions::default()
+        };
+        let error = fetch_git(
+            &file_url(&superproject),
+            &GitReference::DefaultBranch,
+            &cache,
+            &options,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("refused by the network policy"),
+            "expected a policy rejection, got: {error}"
+        );
+        assert!(
+            !error.contains("secret-submodule-token"),
+            "credential leaked into the error message: {error}"
+        );
+        assert!(
+            !cache.root().join("git").exists()
+                || fs::read_dir(cache.root().join("git")).unwrap().count() == 0,
+            "a rejected fetch caches nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_targets_are_policy_checked_and_credentials_scrubbed() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/refused"))
+            .respond_with(wiremock::ResponseTemplate::new(302).insert_header(
+                "Location",
+                "https://user:secret-redirect-token@untrusted.example/elsewhere?k=secret",
+            ))
+            .mount(&server)
+            .await;
+        let allowed = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/allowed"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/final", allowed.uri())),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/final"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"followed".to_vec()))
+            .mount(&allowed)
+            .await;
+
+        let check: UrlCheck = Arc::new(|url: &Url| {
+            if url.host_str() == Some("untrusted.example") {
+                Err("host is not permitted by the network allowlist".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        let refused = Url::parse(&format!("{}/refused", server.uri())).unwrap();
+        let error = download(&refused, &DownloadLimits::default(), &Some(check.clone()))
+            .await
+            .unwrap_err();
+        let full_chain = format!("{error:?} {error}");
+        assert!(
+            error.to_string().contains("error following redirect"),
+            "the policy check did not stop the redirect: {error}"
+        );
+        assert!(
+            !full_chain.contains("secret-redirect-token"),
+            "redirect credential leaked into error: {full_chain}"
+        );
+
+        let allowed_url = Url::parse(&format!("{}/allowed", server.uri())).unwrap();
+        let body = download(&allowed_url, &DownloadLimits::default(), &Some(check))
+            .await
+            .unwrap();
+        assert_eq!(body, b"followed".to_vec());
+    }
+
+    #[tokio::test]
+    async fn git_http_redirects_are_disabled_when_url_check_is_installed() {
+        let target = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let redirector = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/repo.git/info/refs", target.uri())),
+            )
+            .mount(&redirector)
+            .await;
+
+        let (cache, _cache_dir) = temp_cache();
+        let options = FetchOptions {
+            url_check: Some(Arc::new(|_| Ok(()))),
+            ..FetchOptions::default()
+        };
+        let url = Url::parse(&format!("{}/repo.git", redirector.uri())).unwrap();
+        let err = fetch_git(&url, &GitReference::DefaultBranch, &cache, &options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RobigusError::Fetch(FetchError::Git(_))),
+            "expected git fetch error when redirect is disabled, got: {err}"
+        );
+        // `target` expects 0 requests; verified on drop of `target`.
     }
 }

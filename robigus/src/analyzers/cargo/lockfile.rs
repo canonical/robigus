@@ -1,7 +1,7 @@
 //! `Cargo.lock` parsing and Cargo `source` string classification (spec §8.1,
 //! §7.2.1; WP-2.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use semver::Version;
@@ -166,7 +166,7 @@ fn parse_git_source(without_prefix: &str) -> CargoSourceKind {
     }
 }
 
-fn scrub_url_credentials_in_text(raw: &str) -> String {
+pub(super) fn scrub_url_credentials_in_text(raw: &str) -> String {
     let prefix = raw
         .find('+')
         .map(|idx| (&raw[..=idx], &raw[idx + 1..]))
@@ -237,7 +237,7 @@ pub(super) struct CargoLock {
     relative_path: PathBuf,
     registry: BTreeMap<RegistryLockKey, LockedPackage>,
     git: BTreeMap<GitLockKey, LockedPackage>,
-    git_by_pkg: BTreeMap<GitPkgKey, Vec<String>>,
+    git_by_pkg: BTreeMap<GitPkgKey, BTreeSet<String>>,
 }
 
 impl CargoLock {
@@ -269,9 +269,20 @@ impl CargoLock {
         let mut legacy_checksums: BTreeMap<(String, String, String), String> = BTreeMap::new();
         if let Some(metadata) = doc.get("metadata").and_then(|item| item.as_table_like()) {
             for (key, value) in metadata.iter() {
-                if let Some(parsed_key) = parse_legacy_checksum_key(key)
-                    && let Some(hex) = value.as_str().and_then(normalize_sha256)
-                {
+                if let Some(parsed_key) = parse_legacy_checksum_key(key) {
+                    let Some(raw_hex) = value.as_str() else {
+                        return Err(format!(
+                            "Cargo.lock [metadata] entry '{}' has a non-string checksum",
+                            bounded(key)
+                        ));
+                    };
+                    let Some(hex) = normalize_sha256(raw_hex) else {
+                        return Err(format!(
+                            "Cargo.lock [metadata] entry '{}' has an invalid SHA-256 checksum '{}'",
+                            bounded(key),
+                            bounded(raw_hex)
+                        ));
+                    };
                     legacy_checksums.insert(parsed_key, hex);
                 }
             }
@@ -304,17 +315,23 @@ impl CargoLock {
             let Some(source_str) = table.get("source").and_then(|i| i.as_str()) else {
                 continue;
             };
-            let inline_checksum = table.get("checksum").and_then(|i| i.as_str());
-            let checksum = match inline_checksum {
-                Some(raw) => match normalize_sha256(raw) {
-                    Some(valid) => Some(valid),
-                    None => {
+            let checksum = match table.get("checksum") {
+                Some(item) => {
+                    let Some(raw) = item.as_str() else {
                         return Err(format!(
-                            "Cargo.lock package '{name} {version}' has an invalid SHA-256 checksum '{}'",
-                            bounded(raw)
+                            "Cargo.lock package '{name} {version}' has a non-string checksum"
                         ));
+                    };
+                    match normalize_sha256(raw) {
+                        Some(valid) => Some(valid),
+                        None => {
+                            return Err(format!(
+                                "Cargo.lock package '{name} {version}' has an invalid SHA-256 checksum '{}'",
+                                bounded(raw)
+                            ));
+                        }
                     }
-                },
+                }
                 None => legacy_checksums
                     .get(&(
                         name.to_string(),
@@ -327,14 +344,25 @@ impl CargoLock {
 
             match classify_cargo_source(source_str, registries) {
                 CargoSourceKind::Registry { index_url } => {
-                    lock.registry.insert(
-                        RegistryLockKey {
-                            name: name.to_string(),
-                            version,
-                            index_url,
-                        },
-                        LockedPackage { checksum, lines },
-                    );
+                    let key = RegistryLockKey {
+                        name: name.to_string(),
+                        version,
+                        index_url,
+                    };
+                    // The same `(name, version, registry)` listed twice with
+                    // *different* checksums is a contradiction: silently
+                    // keeping either one would make the pinned identity
+                    // depend on entry order.
+                    if let Some(existing) = lock.registry.get(&key)
+                        && existing.checksum != checksum
+                    {
+                        return Err(format!(
+                            "Cargo.lock lists '{} {}' twice with different checksums",
+                            bounded(name),
+                            key.version
+                        ));
+                    }
+                    lock.registry.insert(key, LockedPackage { checksum, lines });
                 }
                 CargoSourceKind::Git { url, commit, .. } => {
                     lock.git_by_pkg
@@ -344,7 +372,7 @@ impl CargoLock {
                             url: url.clone(),
                         })
                         .or_default()
-                        .push(commit.clone());
+                        .insert(commit.clone());
                     lock.git.insert(
                         GitLockKey {
                             name: name.to_string(),
@@ -474,10 +502,11 @@ impl CargoLock {
             url: url.clone(),
         };
         if let Some(other_commits) = self.git_by_pkg.get(&pkg_key) {
+            let formatted: Vec<&str> = other_commits.iter().map(String::as_str).collect();
             return Err(format!(
                 "Cargo.lock pins git crate '{name} {version}' ({url}) at [{}], \
                  disagreeing with resolved commit {commit}",
-                other_commits.join(", ")
+                formatted.join(", ")
             ));
         }
         Err(format!(
@@ -684,5 +713,43 @@ source = "git+https://github.com/example/gitdep?branch=main#{commit}"
             !parse_err.contains("SECRET_RAW_FILE_CONTENT_CANARY"),
             "{parse_err}"
         );
+    }
+
+    #[test]
+    fn conflicting_duplicate_and_invalid_lockfile_checksums_are_rejected() {
+        let cksum_a = "49f1f14873335454500d59611f1cf4a4b0f786f9ac11f4312a78e4cf2566695b";
+        let cksum_b = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70";
+        let entry = |cksum: &str| {
+            format!(
+                "[[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 checksum = \"{cksum}\"\n\n"
+            )
+        };
+        let conflict = format!("version = 4\n\n{}{}", entry(cksum_a), entry(cksum_b));
+        let err = CargoLock::parse(&conflict, PathBuf::from("Cargo.lock"), &[]).unwrap_err();
+        assert!(err.contains("twice with different checksums"), "{err}");
+
+        // Identical duplicates deduplicate to one pinned entry.
+        let dup = format!("version = 4\n\n{}{}", entry(cksum_a), entry(cksum_a));
+        let lock = CargoLock::parse(&dup, PathBuf::from("Cargo.lock"), &[]).unwrap();
+        let crates_io = Url::parse(CRATES_IO_INDEX).unwrap();
+        let (itoa_id, _) = lock
+            .resolve_registry_source_id("itoa", &Version::new(1, 0, 11), &crates_io)
+            .unwrap();
+        assert_eq!(itoa_id.precise.as_deref(), Some(cksum_a));
+
+        // Non-string inline checksum is rejected.
+        let non_string = "version = 4\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\n\
+                          source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                          checksum = 12345\n";
+        let err = CargoLock::parse(non_string, PathBuf::from("Cargo.lock"), &[]).unwrap_err();
+        assert!(err.contains("non-string checksum"), "{err}");
+
+        // Invalid legacy [metadata] checksum is rejected.
+        let bad_v1 = "[metadata]\n\
+                      \"checksum itoa 1.0.11 (registry+https://github.com/rust-lang/crates.io-index)\" = \"not-hex\"\n";
+        let err = CargoLock::parse(bad_v1, PathBuf::from("Cargo.lock"), &[]).unwrap_err();
+        assert!(err.contains("invalid SHA-256 checksum"), "{err}");
     }
 }

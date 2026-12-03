@@ -49,7 +49,7 @@ pub use error::{
 pub use feature::{FeatureExpr, FeatureExprError};
 pub use fetch::{
     Cache, DownloadLimits, ExtractionLimits, FetchOptions, FetchedSource, GitOptions, Provenance,
-    RegistryCrate, RegistrySource, SourceInput, fetch_offline,
+    RegistryCrate, RegistrySource, SourceInput, UrlCheck, fetch_offline,
 };
 pub use model::{
     AnalysisStatus, AnalysisStrategy, AnalyzerId, BuildSystem, ConfidenceTier, Conflict,

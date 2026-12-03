@@ -1331,6 +1331,13 @@ impl DependencyGraph {
     pub fn add_node(&mut self, mut node: Node) -> NodeIndex {
         if let Some(&ix) = self.index.get(&node.id) {
             node.status = self.graph[ix].status;
+            // Union `active_features`: the same package can be discovered
+            // more than once (for example via two paths in one `cargo
+            // metadata` run), and losing either discovery's features would
+            // make the result depend on discovery order.
+            let mut features = std::mem::take(&mut self.graph[ix].active_features);
+            features.append(&mut node.active_features);
+            node.active_features = features;
             self.graph[ix] = node;
             ix
         } else {
@@ -1567,41 +1574,134 @@ pub fn path_tree_digest(root: &Path) -> Result<String, RobigusError> {
         if entry.depth() == 0 || entry.file_type().is_dir() {
             continue;
         }
-        let relative = entry
+        let is_symlink = entry.file_type().is_symlink();
+        if !is_symlink && !entry.file_type().is_file() {
+            // FIFOs, sockets, and device nodes: opening one blocks or reads
+            // unbounded data, so a tree containing one is rejected rather
+            // than hashed (mirroring the manifest reader's stance, §7.2).
+            return Err(FetchError::Walk(format!(
+                "source tree contains a non-regular file at '{}'",
+                entry.path().display()
+            ))
+            .into());
+        }
+        let rel_path = entry
             .path()
             .strip_prefix(&root)
-            .map_err(|_| FetchError::Walk("entry outside source root".to_string()))?
-            .to_string_lossy()
-            .into_owned();
-        let is_symlink = entry.file_type().is_symlink();
-        entries.push((relative, entry.path().to_path_buf(), is_symlink));
+            .map_err(|_| FetchError::Walk("entry outside source root".to_string()))?;
+        let relative = rel_path.to_string_lossy().into_owned();
+        entries.push((relative, rel_path.to_path_buf(), is_symlink));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"robigus-tree-digest-v1\n");
-    for (relative, path, is_symlink) in entries {
+    hasher.update(b"robigus-tree-digest-v2\n");
+    for (relative, rel_path, is_symlink) in entries {
+        hasher.update((relative.len() as u64).to_le_bytes());
         hasher.update(relative.as_bytes());
-        hasher.update([0]);
         if is_symlink {
             hasher.update(b"l");
-            let target = std::fs::read_link(&path).map_err(FetchError::from)?;
-            hasher.update(target.to_string_lossy().as_bytes());
+            let target = std::fs::read_link(root.join(&rel_path)).map_err(FetchError::from)?;
+            let target_str = target.to_string_lossy();
+            hasher.update((target_str.len() as u64).to_le_bytes());
+            hasher.update(target_str.as_bytes());
         } else {
             hasher.update(b"f");
-            let mut file = std::fs::File::open(&path).map_err(FetchError::from)?;
+            let mut file = open_regular_file_nofollow(&root, &rel_path)?;
+            let mut file_hasher = sha2::Sha256::new();
+            let mut total_len: u64 = 0;
             let mut buffer = [0u8; 64 * 1024];
             loop {
                 let read = file.read(&mut buffer).map_err(FetchError::from)?;
                 if read == 0 {
                     break;
                 }
-                hasher.update(&buffer[..read]);
+                total_len = total_len.saturating_add(read as u64);
+                file_hasher.update(&buffer[..read]);
             }
+            hasher.update(total_len.to_le_bytes());
+            hasher.update(file_hasher.finalize());
         }
-        hasher.update([0]);
     }
     Ok(to_hex(hasher.finalize().as_slice()))
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_file_nofollow(root: &Path, rel_path: &Path) -> Result<std::fs::File, RobigusError> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+    use std::path::Component;
+
+    let names: Vec<_> = rel_path
+        .components()
+        .map(|c| match c {
+            Component::Normal(name) => Ok(name),
+            _ => Err(FetchError::Walk(format!(
+                "invalid relative path '{}' inside source tree",
+                rel_path.display()
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let (file_name, directories) = names.split_last().ok_or_else(|| {
+        FetchError::Walk(format!(
+            "empty relative path '{}' inside source tree",
+            rel_path.display()
+        ))
+    })?;
+
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = openat(
+        CWD,
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| FetchError::Walk(format!("cannot open source tree root: {error}")))?;
+    for dir_name in directories {
+        current = openat(&current, *dir_name, dir_flags, Mode::empty()).map_err(|error| {
+            FetchError::Walk(format!(
+                "cannot traverse directory for '{}': {error}",
+                rel_path.display()
+            ))
+        })?;
+    }
+    let file_fd = openat(
+        &current,
+        *file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        FetchError::Walk(format!(
+            "cannot open '{}' without following symlinks: {error}",
+            rel_path.display()
+        ))
+    })?;
+    let stat = fstat(&file_fd).map_err(|error| {
+        FetchError::Walk(format!("cannot stat '{}': {error}", rel_path.display()))
+    })?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(FetchError::Walk(format!(
+            "source tree contains a non-regular file at '{}'",
+            rel_path.display()
+        ))
+        .into());
+    }
+    Ok(std::fs::File::from(file_fd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_regular_file_nofollow(root: &Path, rel_path: &Path) -> Result<std::fs::File, RobigusError> {
+    let full = root.join(rel_path);
+    let file = std::fs::File::open(&full).map_err(FetchError::from)?;
+    let meta = file.metadata().map_err(FetchError::from)?;
+    if !meta.is_file() {
+        return Err(FetchError::Walk(format!(
+            "source tree contains a non-regular file at '{}'",
+            rel_path.display()
+        ))
+        .into());
+    }
+    Ok(file)
 }
 
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
@@ -2144,5 +2244,53 @@ mod tests {
         std::fs::remove_file(dir.path().join("link.txt")).unwrap();
         let without_link = path_tree_digest(dir.path()).unwrap();
         assert_ne!(with_link, without_link);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_digest_rejects_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        let fifo = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let error = path_tree_digest(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("non-regular file"), "{error}");
+    }
+
+    #[test]
+    fn tree_digest_length_prefixes_prevent_delimiter_collisions() {
+        let single = tempfile::tempdir().unwrap();
+        std::fs::write(single.path().join("a"), b"x\0b\0fy").unwrap();
+
+        let split = tempfile::tempdir().unwrap();
+        std::fs::write(split.path().join("a"), b"x").unwrap();
+        std::fs::write(split.path().join("b"), b"y").unwrap();
+
+        assert_ne!(
+            path_tree_digest(single.path()).unwrap(),
+            path_tree_digest(split.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn add_node_unions_active_features_of_rediscoveries() {
+        let mut graph = DependencyGraph::new();
+        let id = test_id("a", 1);
+        let mut first = Node::new(id.clone());
+        first.active_features = BTreeSet::from(["std".to_string()]);
+        graph.add_node(first);
+        let mut second = Node::new(id.clone());
+        second.active_features = BTreeSet::from(["serde".to_string()]);
+        graph.add_node(second);
+        let node = graph.node(&id).unwrap();
+        assert_eq!(
+            node.active_features,
+            BTreeSet::from(["serde".to_string(), "std".to_string()])
+        );
+        assert_eq!(node.status, AnalysisStatus::NotStarted);
     }
 }
