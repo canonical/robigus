@@ -315,6 +315,13 @@ pub async fn analyze_with_report(
             None
         };
 
+    // Reject a `--db` path inside a local source tree before walking or
+    // creating the database file (prevents digest self-mutation on resume and
+    // keeps the SQLite database out of sandboxed source mounts).
+    if let SourceInput::Path { path } = &input {
+        ensure_db_outside_source_tree(&options.db_path, path)?;
+    }
+
     let allow_yanked_opt = match &input {
         SourceInput::Registry(req) if req.allow_yanked => Some(true),
         _ => None,
@@ -324,6 +331,20 @@ pub async fn analyze_with_report(
     } else {
         fetch(input, &options.cache, &options.fetch_options).await?
     };
+
+    ensure_db_outside_source_tree(&options.db_path, &fetched.tree)?;
+
+    // When creating a fresh database, verify the source tree contains at least
+    // one detected project root before `Store::open` creates the SQLite file.
+    if !options.db_path.exists() {
+        let pre_tree = ProjectTree::discover(&fetched.tree, &DetectionLimits::default()).await?;
+        if detect(&pre_tree).roots.is_empty() {
+            return Err(AnalyzerError::Project(
+                "no supported project markers or manifests detected in source tree".to_string(),
+            )
+            .into());
+        }
+    }
 
     let store = Store::open(&options.db_path).await?;
     let mut extra = serde_json::Map::new();
@@ -362,6 +383,64 @@ pub async fn analyze_with_report(
     cfg.extra_metadata_options = extra;
 
     expand(&fetched, cfg).await
+}
+
+fn ensure_db_outside_source_tree(db_path: &Path, source_tree: &Path) -> Result<(), RobigusError> {
+    let Ok(canon_src) = std::fs::canonicalize(source_tree) else {
+        // Non-existent source directories fail naturally during `fetch_path`.
+        return Ok(());
+    };
+    let abs_db = if db_path.is_absolute() {
+        db_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(FetchError::from)?
+            .join(db_path)
+    };
+    // If `abs_db` itself already exists (including as a symlink), check its
+    // canonical target directly as well as its lexical ancestor resolution.
+    if let Ok(canon_existing_db) = std::fs::canonicalize(&abs_db)
+        && canon_existing_db.starts_with(&canon_src)
+    {
+        return Err(AnalyzerError::InvalidDatabasePath(format!(
+            "database '{}' must be outside the analyzed source tree '{}'",
+            db_path.display(),
+            source_tree.display()
+        ))
+        .into());
+    }
+    let resolved_db = resolve_with_existing_ancestor(&abs_db);
+    if resolved_db.starts_with(&canon_src) {
+        return Err(AnalyzerError::InvalidDatabasePath(format!(
+            "database '{}' must be outside the analyzed source tree '{}'",
+            db_path.display(),
+            source_tree.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn resolve_with_existing_ancestor(abs_path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = abs_path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cursor.file_name() else {
+            return abs_path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return abs_path.to_path_buf();
+        };
+        cursor = parent;
+    }
 }
 
 fn derive_persistent_workspace(db_path: &Path, source_tree: &Path, cache_root: &Path) -> PathBuf {
@@ -498,6 +577,39 @@ pub async fn expand(
         })
         .collect();
 
+    // Load existing graph state when resuming (`prior_metadata.is_some()`), and
+    // verify effective roots BEFORE writing metadata so neither fresh nor
+    // resumed runs mutate `metadata` when no supported project markers exist.
+    let prior_analysis = if prior_metadata.is_some() {
+        Some(config.store.load().await?)
+    } else {
+        None
+    };
+
+    let mut project_roots = detection.roots.clone();
+    if project_roots.is_empty() {
+        let custom_applicable: BTreeSet<AnalyzerId> = config
+            .analyzers
+            .iter()
+            .filter(|a| a.detect(&tree) > Confidence::ZERO)
+            .map(|a| a.id())
+            .collect();
+        if !custom_applicable.is_empty() {
+            project_roots.push(ProjectRoot {
+                path: PathBuf::new(),
+                analyzers: custom_applicable,
+            });
+        } else if prior_analysis
+            .as_ref()
+            .is_none_or(|a| a.graph.roots().is_empty())
+        {
+            return Err(AnalyzerError::Project(
+                "no supported project markers or manifests detected in source tree".to_string(),
+            )
+            .into());
+        }
+    }
+
     let (project_name, project_version) = infer_project_identity(
         prior_metadata.as_ref(),
         &detection.characteristics.name,
@@ -541,10 +653,11 @@ pub async fn expand(
     };
     config.store.write_metadata(&metadata).await?;
 
-    // Load current graph state (non-empty when resuming) and keep a live node
-    // cache so re-upserting a dependency during `analyze_package` preserves
-    // unified `active_features`, `path`, `targets`, `provides`, and `conflicts`.
-    let initial_analysis = config.store.load().await?;
+    let initial_analysis = match prior_analysis {
+        Some(existing) => existing,
+        None => config.store.load().await?,
+    };
+
     let mut known_nodes: BTreeMap<PackageId, Node> = initial_analysis
         .graph
         .nodes()
@@ -611,29 +724,6 @@ pub async fn expand(
         (None, None) => unreachable!(),
     };
 
-    // Determine effective roots (including custom analyzers when detection found
-    // no standard markers).
-    let mut project_roots = detection.roots.clone();
-    if project_roots.is_empty() {
-        let custom_applicable: BTreeSet<AnalyzerId> = config
-            .analyzers
-            .iter()
-            .filter(|a| a.detect(&tree) > Confidence::ZERO)
-            .map(|a| a.id())
-            .collect();
-        if !custom_applicable.is_empty() {
-            project_roots.push(ProjectRoot {
-                path: PathBuf::new(),
-                analyzers: custom_applicable,
-            });
-        } else {
-            return Err(AnalyzerError::Project(
-                "no supported project markers or manifests detected in source tree".to_string(),
-            )
-            .into());
-        }
-    }
-
     let mut locally_analyzed_ok: BTreeSet<PackageId> = complete_nodes.clone();
     let mut error_nodes: BTreeSet<PackageId> = BTreeSet::new();
     let mut started_budget_set: BTreeSet<PackageId> = complete_nodes.clone();
@@ -681,6 +771,12 @@ pub async fn expand(
                     if !skipped_unregistered.is_empty() {
                         config.store.upsert_plan_rows(&skipped_unregistered).await?;
                     }
+                    let skip_reason = if analyzer_id.is_shipped() {
+                        "analyzer not registered"
+                    } else {
+                        "ecosystem analyzer not implemented in v1"
+                    };
+                    skipped_root_analyzers.push(format!("{}: {skip_reason}", analyzer_id.as_str()));
                     continue;
                 };
                 if root_build_systems.is_empty() {
@@ -692,12 +788,8 @@ pub async fn expand(
                     break;
                 }
 
-                let root_ws = workspace_root.join(format!(
-                    "root-{}",
-                    sanitize_rel_for_dir(&root.path, analyzer_id.as_str())
-                ));
                 if config.sandbox.is_some() {
-                    tokio::fs::create_dir_all(&root_ws)
+                    tokio::fs::create_dir_all(&workspace_root)
                         .await
                         .map_err(FetchError::from)?;
                 }
@@ -710,7 +802,7 @@ pub async fn expand(
                     network: &config.network,
                     sandbox: config.sandbox.as_deref(),
                     store: &config.store,
-                    workspace: &root_ws,
+                    workspace: &workspace_root,
                     limits: config.analyzer_limits,
                 };
 
@@ -948,7 +1040,6 @@ pub async fn expand(
     let mut in_flight: JoinSet<NodeTaskOutput> = JoinSet::new();
     let mut in_flight_ids: BTreeSet<PackageId> = BTreeSet::new();
     let mut in_flight_meta: HashMap<tokio::task::Id, (PackageId, AnalyzerId, u32)> = HashMap::new();
-    let mut task_seq: u64 = 0;
 
     while (!work_queue.is_empty() || !in_flight.is_empty()) && !timeout_hit {
         while in_flight.len() < config.limits.jobs.get() && !work_queue.is_empty() {
@@ -1004,8 +1095,7 @@ pub async fn expand(
                 .update_status(&pkg_id, AnalysisStatus::Started)
                 .await?;
 
-            task_seq += 1;
-            let node_ws = workspace_root.join(format!("node-{task_seq}"));
+            let task_ws = workspace_root.clone();
             let task_pkg = pkg_id.clone();
             let task_cache = config.cache.clone();
             let task_fetch_opts = config.fetch_options.clone();
@@ -1033,7 +1123,7 @@ pub async fn expand(
                     &task_net,
                     task_sandbox.as_deref(),
                     &task_store,
-                    &node_ws,
+                    &task_ws,
                 )
                 .await;
                 NodeTaskOutput {
@@ -1887,19 +1977,6 @@ fn build_options_json(
         map.insert(k.clone(), v.clone());
     }
     serde_json::Value::Object(map)
-}
-
-fn sanitize_rel_for_dir(path: &Path, suffix: &str) -> String {
-    let raw = path.to_string_lossy();
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    if cleaned.is_empty() {
-        format!("top-{suffix}")
-    } else {
-        format!("{cleaned}-{suffix}")
-    }
 }
 
 fn wall_clock_exceeded(started: Instant, limit: Option<Duration>) -> bool {

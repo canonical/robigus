@@ -78,6 +78,11 @@ pub enum AnalyzerError {
     /// A blocking analysis task failed to run or complete.
     #[error("analysis task failed: {0}")]
     Task(String),
+    /// The requested database path lies inside the analyzed source tree, which
+    /// would mutate local tree digests and expose database contents to the
+    /// sandbox. A usage error (CLI exit code 2).
+    #[error("invalid database path: {0}")]
+    InvalidDatabasePath(String),
 }
 
 /// SQLite persistence failures.
