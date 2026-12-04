@@ -7,6 +7,9 @@ members = [
     "rapt",
     "robigus"
 ]
+# Fixture manifests sit inside the `robigus` member directory; snapshot and CLI
+# tests copy them into an isolated `tempdir` before running Cargo or `expand`.
+exclude = ["robigus/tests/fixtures"]
 
 [workspace.package]
 rust-version = "1.97.1"

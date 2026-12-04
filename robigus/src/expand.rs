@@ -46,8 +46,8 @@ use crate::fetch::{
     Cache, FetchOptions, FetchedSource, SourceInput, fetch, fetch_offline, fetch_path,
 };
 use crate::model::{
-    AnalysisStatus, AnalysisStrategy, AnalyzerId, DependencyGraph, Ecosystem, Node, PackageId,
-    PlanRow, PlanStatus, PlanSubject, SourceKind,
+    AnalysisStatus, AnalysisStrategy, AnalyzerId, BuildSystem, DependencyGraph, Ecosystem, Node,
+    PackageId, PlanRow, PlanStatus, PlanSubject, SourceKind,
 };
 use crate::predicate::Configuration;
 use crate::registry::RegistrySpec;
@@ -541,9 +541,32 @@ pub async fn expand(
     };
     config.store.write_metadata(&metadata).await?;
 
+    // Load current graph state (non-empty when resuming) and keep a live node
+    // cache so re-upserting a dependency during `analyze_package` preserves
+    // unified `active_features`, `path`, `targets`, `provides`, and `conflicts`.
+    let initial_analysis = config.store.load().await?;
+    let mut known_nodes: BTreeMap<PackageId, Node> = initial_analysis
+        .graph
+        .nodes()
+        .map(|(id, node)| (id.clone(), node.clone()))
+        .collect();
+    let mut complete_nodes: BTreeSet<PackageId> = known_nodes
+        .iter()
+        .filter(|(_, n)| n.status == AnalysisStatus::Complete)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let all_existing_roots_complete = !initial_analysis.graph.roots().is_empty()
+        && initial_analysis
+            .graph
+            .roots()
+            .iter()
+            .all(|root_id| complete_nodes.contains(root_id));
+
     // Preserve all existing root plan rows on resume (including `Failed` and
     // `Running` rows so prior `error` text and `attempts` counts are not reset
-    // before the root analyzer actually re-runs); only insert genuinely new rows.
+    // before the root analyzer actually re-runs); only insert genuinely new rows,
+    // and never insert fresh `Pending` root rows when root analysis is already
+    // complete on resume.
     let existing_plans = config.store.plan_rows().await?;
     let mut plan_attempts: BTreeMap<PlanIdentityKey, u32> = existing_plans
         .iter()
@@ -553,7 +576,10 @@ pub async fn expand(
     let new_detection_plans: Vec<PlanRow> = detection
         .plan
         .iter()
-        .filter(|row| !plan_attempts.contains_key(&PlanIdentityKey::of(row)))
+        .filter(|row| {
+            !plan_attempts.contains_key(&PlanIdentityKey::of(row))
+                && (!all_existing_roots_complete || row.status != PlanStatus::Pending)
+        })
         .cloned()
         .collect();
     if !new_detection_plans.is_empty() {
@@ -608,20 +634,6 @@ pub async fn expand(
         }
     }
 
-    // Load current graph state (non-empty when resuming) and keep a live node
-    // cache so re-upserting a dependency during `analyze_package` preserves
-    // unified `active_features`, `path`, `targets`, `provides`, and `conflicts`.
-    let initial_analysis = config.store.load().await?;
-    let mut known_nodes: BTreeMap<PackageId, Node> = initial_analysis
-        .graph
-        .nodes()
-        .map(|(id, node)| (id.clone(), node.clone()))
-        .collect();
-    let mut complete_nodes: BTreeSet<PackageId> = known_nodes
-        .iter()
-        .filter(|(_, n)| n.status == AnalysisStatus::Complete)
-        .map(|(id, _)| id.clone())
-        .collect();
     let mut locally_analyzed_ok: BTreeSet<PackageId> = complete_nodes.clone();
     let mut error_nodes: BTreeSet<PackageId> = BTreeSet::new();
     let mut started_budget_set: BTreeSet<PackageId> = complete_nodes.clone();
@@ -633,19 +645,47 @@ pub async fn expand(
 
     // 3. Run root analyzers on each detected ProjectRoot (unless all root
     //    packages are already `Complete` on resume).
-    let all_existing_roots_complete = !initial_analysis.graph.roots().is_empty()
-        && initial_analysis
-            .graph
-            .roots()
-            .iter()
-            .all(|root_id| complete_nodes.contains(root_id));
-
     if !all_existing_roots_complete {
         for root in &project_roots {
             for &analyzer_id in &root.analyzers {
+                let mut root_build_systems: BTreeSet<Option<BuildSystem>> = detection
+                    .plan
+                    .iter()
+                    .chain(existing_plans.iter())
+                    .filter(|row| {
+                        row.analyzer == analyzer_id
+                            && row.strategy == AnalysisStrategy::Manifest
+                            && matches!(&row.subject, PlanSubject::Root(p) if p == &root.path)
+                    })
+                    .map(|row| row.build_system)
+                    .collect();
+
                 let Some(analyzer) = config.analyzers.iter().find(|a| a.id() == analyzer_id) else {
+                    // Unshipped analyzers (`Node`, `Python`, `Go`) were already
+                    // inserted as `Skipped` by `detect()`. If a shipped analyzer
+                    // was omitted from a custom `ExpandConfig::analyzers`, mark
+                    // its `Pending` detection rows `Skipped` so none stay `Pending`.
+                    let mut skipped_unregistered = Vec::new();
+                    for row in detection.plan.iter().chain(existing_plans.iter()) {
+                        if row.analyzer == analyzer_id
+                            && row.strategy == AnalysisStrategy::Manifest
+                            && row.status == PlanStatus::Pending
+                            && matches!(&row.subject, PlanSubject::Root(p) if p == &root.path)
+                        {
+                            let mut updated = row.clone();
+                            updated.status = PlanStatus::Skipped;
+                            updated.detail = Some("analyzer not registered".to_string());
+                            skipped_unregistered.push(updated);
+                        }
+                    }
+                    if !skipped_unregistered.is_empty() {
+                        config.store.upsert_plan_rows(&skipped_unregistered).await?;
+                    }
                     continue;
                 };
+                if root_build_systems.is_empty() {
+                    root_build_systems.insert(None);
+                }
 
                 if wall_clock_exceeded(started_instant, config.limits.wall_clock) {
                     timeout_hit = true;
@@ -757,20 +797,26 @@ pub async fn expand(
                     }
                 }
 
-                // Mark the root-keyed detection plan row `Running`.
-                let root_attempts = bump_root_attempts(&mut plan_attempts, &root.path, analyzer_id);
-                let mut root_plan = PlanRow::new(
-                    PlanSubject::Root(root.path.clone()),
-                    analyzer_id,
-                    AnalysisStrategy::Manifest,
-                    None,
-                    PlanStatus::Running,
-                );
-                root_plan.attempts = root_attempts;
-                config
-                    .store
-                    .upsert_plan_rows(std::slice::from_ref(&root_plan))
-                    .await?;
+                // Mark every root-keyed detection plan row for `(root.path,
+                // analyzer_id)` `Running` (covering `build_system: None`,
+                // `Some(BuildScript)`, `Some(Cmake)`, etc. so none stay `Pending`).
+                let mut root_plans: Vec<PlanRow> = root_build_systems
+                    .iter()
+                    .map(|&bs| {
+                        let attempts =
+                            bump_root_attempts(&mut plan_attempts, &root.path, analyzer_id, bs);
+                        let mut row = PlanRow::new(
+                            PlanSubject::Root(root.path.clone()),
+                            analyzer_id,
+                            AnalysisStrategy::Manifest,
+                            bs,
+                            PlanStatus::Running,
+                        );
+                        row.attempts = attempts;
+                        row
+                    })
+                    .collect();
+                config.store.upsert_plan_rows(&root_plans).await?;
 
                 let analyze_res = match remaining_budget(started_instant, config.limits.wall_clock)
                 {
@@ -792,16 +838,20 @@ pub async fn expand(
 
                 match analyze_res {
                     Err(AnalyzerError::Unsupported(reason)) => {
-                        root_plan.status = PlanStatus::Skipped;
-                        root_plan.detail = Some(reason.clone());
-                        config.store.upsert_plan_rows(&[root_plan]).await?;
+                        for row in &mut root_plans {
+                            row.status = PlanStatus::Skipped;
+                            row.detail = Some(reason.clone());
+                        }
+                        config.store.upsert_plan_rows(&root_plans).await?;
                         skipped_root_analyzers.push(format!("{}: {reason}", analyzer_id.as_str()));
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        root_plan.status = PlanStatus::Failed;
-                        root_plan.error = Some(msg.clone());
-                        config.store.upsert_plan_rows(&[root_plan]).await?;
+                        for row in &mut root_plans {
+                            row.status = PlanStatus::Failed;
+                            row.error = Some(msg.clone());
+                        }
+                        config.store.upsert_plan_rows(&root_plans).await?;
 
                         if preseeded_ids.is_empty() {
                             return Err(err.into());
@@ -830,8 +880,10 @@ pub async fn expand(
                         }
                     }
                     Ok(output) => {
-                        root_plan.status = PlanStatus::Complete;
-                        config.store.upsert_plan_rows(&[root_plan]).await?;
+                        for row in &mut root_plans {
+                            row.status = PlanStatus::Complete;
+                        }
+                        config.store.upsert_plan_rows(&root_plans).await?;
 
                         toolchain.extend(output.toolchain.clone());
                         network_mode_str = output.network_mode.as_str().to_string();
@@ -1696,12 +1748,16 @@ impl PlanIdentityKey {
         }
     }
 
-    fn root_manifest(root_path: &Path, analyzer: AnalyzerId) -> Self {
+    fn root_manifest(
+        root_path: &Path,
+        analyzer: AnalyzerId,
+        build_system: Option<BuildSystem>,
+    ) -> Self {
         Self {
             subject: PlanSubject::Root(root_path.to_path_buf()),
             analyzer,
             strategy: AnalysisStrategy::Manifest,
-            build_system: None,
+            build_system,
         }
     }
 }
@@ -1736,8 +1792,9 @@ fn bump_root_attempts(
     attempts_map: &mut BTreeMap<PlanIdentityKey, u32>,
     root_path: &Path,
     analyzer: AnalyzerId,
+    build_system: Option<BuildSystem>,
 ) -> u32 {
-    let key = PlanIdentityKey::root_manifest(root_path, analyzer);
+    let key = PlanIdentityKey::root_manifest(root_path, analyzer, build_system);
     let next = attempts_map
         .get(&key)
         .copied()
@@ -2673,5 +2730,65 @@ mod tests {
             AnalysisStatus::Complete
         );
         assert!(store.check().await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn polyglot_multi_build_system_root_leaves_zero_pending_or_running_plan_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("polyglot");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(proj.join("native")).unwrap();
+        std::fs::write(
+            proj.join("Cargo.toml"),
+            "[package]\nname = \"poly\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            proj.join("build.rs"),
+            "fn main() { println!(\"cargo:rustc-link-lib=z\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("native/CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.16)\nproject(poly C)\n",
+        )
+        .unwrap();
+
+        let fetched = fetch_path(&proj).await.unwrap();
+        let store = Store::open(&tmp.path().join("poly.db")).await.unwrap();
+        let report = expand(
+            &fetched,
+            ExpandConfig::new(store.clone(), Cache::new(tmp.path().join("cache"))),
+        )
+        .await
+        .unwrap();
+        assert!(report.is_complete(), "{:?}", report.incomplete_reasons);
+
+        let plans = store.plan_rows().await.unwrap();
+        assert!(
+            plans
+                .iter()
+                .all(|r| !matches!(r.status, PlanStatus::Pending | PlanStatus::Running)),
+            "completed run left Pending/Running plan rows: {plans:#?}"
+        );
+        // Detection proposed `(Root(""), Cargo, Manifest, Some(BuildScript))` and
+        // `(Root(""), Cpp, Manifest, Some(Cmake))`; verify both transitioned cleanly
+        // without creating a duplicate `build_system: None` Cpp row.
+        assert!(plans.iter().any(|r| {
+            r.subject == PlanSubject::Root(PathBuf::new())
+                && r.analyzer == AnalyzerId::Cargo
+                && r.build_system == Some(BuildSystem::BuildScript)
+                && r.status == PlanStatus::Complete
+        }));
+        let cpp_root_rows: Vec<&PlanRow> = plans
+            .iter()
+            .filter(|r| {
+                r.subject == PlanSubject::Root(PathBuf::new()) && r.analyzer == AnalyzerId::Cpp
+            })
+            .collect();
+        assert_eq!(cpp_root_rows.len(), 1, "{cpp_root_rows:#?}");
+        assert_eq!(cpp_root_rows[0].build_system, Some(BuildSystem::Cmake));
+        assert_eq!(cpp_root_rows[0].status, PlanStatus::Skipped);
     }
 }

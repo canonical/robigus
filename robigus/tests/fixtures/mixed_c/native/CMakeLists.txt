@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(mixed_native C)
+enable_testing()
+find_package(ZLIB REQUIRED)
+add_library(mixed_native STATIC shim.c)
+target_include_directories(mixed_native PUBLIC include)
+add_test(NAME mixed_smoke COMMAND mixed_native)

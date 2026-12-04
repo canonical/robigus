@@ -1454,15 +1454,25 @@ mod tests {
 
     #[tokio::test]
     async fn reports_unreachable_upstreams_and_slow_clients() {
-        // A port with no listener: allowed, but the connection fails.
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
+        // Reserve a port with a bound-but-not-listening `TcpSocket` and keep it
+        // alive across `exchange`: the kernel holds `port` in its bind table
+        // (preventing reuse by `Harness::start`, parallel test listeners, or
+        // loopback TCP self-connect) while `connect()` still receives
+        // `ECONNREFUSED` because `listen()` was never called.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).await.is_err(),
+            "bound non-listening socket must hold port {port} against reuse"
+        );
+
         let proxy = Harness::start(pinned("index.crates.io", &[port])).await;
         let response = proxy
             .exchange(format!("CONNECT index.crates.io:{port} HTTP/1.1\r\n\r\n").as_bytes())
             .await;
         assert_eq!(status_of(&response), 502);
+        drop(reserved);
 
         // A client that never finishes its request head.
         let mut slow = TcpStream::connect(proxy.address).await.unwrap();

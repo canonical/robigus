@@ -1,0 +1,5 @@
+# Keep fixture files and snapshots byte-identical across platforms and git
+# `core.autocrlf` settings so SHA-256 tree digests (`path_tree_digest`) and
+# isolated git fixture commit hashes match in every checkout.
+robigus/tests/fixtures/** text eol=lf
+robigus/tests/snapshots/** text eol=lf

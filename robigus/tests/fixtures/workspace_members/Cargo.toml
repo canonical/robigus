@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["tools/standalone"]
+
+[workspace.package]
+version = "0.4.0"
+
+[workspace.dependencies]
+core-lib = { path = "crates/core_lib" }
+shared-log = { version = "^0.4", default-features = false, features = ["kv"] }

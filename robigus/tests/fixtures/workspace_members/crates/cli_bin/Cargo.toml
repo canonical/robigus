@@ -1,0 +1,8 @@
+[package]
+name = "cli-bin"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+core-lib = { workspace = true }
+shared-log = { workspace = true, default-features = true }

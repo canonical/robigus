@@ -1,0 +1,9 @@
+[package]
+name = "path-escape-attempt"
+version = "0.1.0"
+edition = "2021"
+build = "../../outside_build.rs"
+
+[dependencies]
+safe-dep = "1.0.0"
+escaped-dep = { path = "../../outside_crate" }

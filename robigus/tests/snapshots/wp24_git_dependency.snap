@@ -1,0 +1,476 @@
+---
+source: robigus/tests/fixtures_snapshots.rs
+expression: redacted
+---
+{
+  "edges": [
+    {
+      "edge": {
+        "confidence": 95,
+        "evidence": [
+          {
+            "confidence": 75,
+            "detail": null,
+            "location": {
+              "end_line": 7,
+              "path": "Cargo.toml",
+              "start_line": 7
+            },
+            "method": "manifest"
+          },
+          {
+            "confidence": 90,
+            "detail": "pinned in Cargo.lock",
+            "location": {
+              "end_line": 15,
+              "path": "Cargo.lock",
+              "start_line": 12
+            },
+            "method": "lockfile"
+          },
+          {
+            "confidence": 95,
+            "detail": "resolved by cargo metadata",
+            "location": null,
+            "method": "tool_output"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "git-dep-consumer",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "git-helper",
+          "version_req": {
+            "SemVer": "^0.5"
+          }
+        },
+        "to": {
+          "ecosystem": "rust",
+          "name": "git-helper",
+          "source_id": {
+            "kind": {
+              "Git": {
+                "reference": {
+                  "Tag": "v0.5.0"
+                },
+                "url": "<TMP>/"
+              }
+            },
+            "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+          },
+          "version": {
+            "SemVer": "0.5.0"
+          }
+        }
+      },
+      "id": 1
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "Cargo.toml package.links = \"m\"",
+            "location": {
+              "end_line": 5,
+              "path": "crates/git_helper/Cargo.toml",
+              "start_line": 5
+            },
+            "method": "build_script"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "git-helper",
+          "source_id": {
+            "kind": {
+              "Git": {
+                "reference": {
+                  "Tag": "v0.5.0"
+                },
+                "url": "<TMP>/"
+              }
+            },
+            "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+          },
+          "version": {
+            "SemVer": "0.5.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "generic",
+          "name": "m",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 2
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "cargo:rustc-link-lib directive (shared library 'm')",
+            "location": {
+              "end_line": 2,
+              "path": "crates/git_helper/build.rs",
+              "start_line": 2
+            },
+            "method": "build_script"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "git-helper",
+          "source_id": {
+            "kind": {
+              "Git": {
+                "reference": {
+                  "Tag": "v0.5.0"
+                },
+                "url": "<TMP>/"
+              }
+            },
+            "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+          },
+          "version": {
+            "SemVer": "0.5.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "soname",
+          "name": "m",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 3
+    }
+  ],
+  "invocations": [],
+  "metadata": {
+    "configuration": {
+      "arches": [
+        {
+          "Ubuntu": "amd64"
+        },
+        {
+          "Ubuntu": "amd64v3"
+        },
+        {
+          "Ubuntu": "arm64"
+        },
+        {
+          "Ubuntu": "armhf"
+        },
+        {
+          "Ubuntu": "ppc64el"
+        },
+        {
+          "Ubuntu": "riscv64"
+        },
+        {
+          "Ubuntu": "s390x"
+        }
+      ],
+      "build_profiles": [],
+      "env": {},
+      "features": {},
+      "platform": "linux",
+      "series": null,
+      "target_cfg": {
+        "target_env": "gnu",
+        "target_family": "unix",
+        "target_os": "linux",
+        "target_vendor": "unknown"
+      }
+    },
+    "created_at": "<TIME>",
+    "network_mode": "offline",
+    "options": {
+      "jobs": 1
+    },
+    "project_name": "git-dep-consumer",
+    "project_version": "0.1.0",
+    "robigus_version": "<VER>",
+    "sandbox_mode": "offline",
+    "source_digest": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138",
+    "source_kind": "path",
+    "source_uri": "<TMP>",
+    "toolchain": {},
+    "updated_at": "<TIME>"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "node": {
+        "active_features": [],
+        "conflicts": [],
+        "id": {
+          "ecosystem": "rust",
+          "name": "git-dep-consumer",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "path": ".",
+        "provides": [],
+        "status": "Complete",
+        "targets": [
+          {
+            "kind": {
+              "RustLib": {
+                "proc_macro": false
+              }
+            },
+            "name": "git_dep_consumer",
+            "path": "src/lib.rs"
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "node": {
+        "active_features": [],
+        "conflicts": [],
+        "id": {
+          "ecosystem": "rust",
+          "name": "git-helper",
+          "source_id": {
+            "kind": {
+              "Git": {
+                "reference": {
+                  "Tag": "v0.5.0"
+                },
+                "url": "<TMP>/"
+              }
+            },
+            "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+          },
+          "version": {
+            "SemVer": "0.5.0"
+          }
+        },
+        "path": null,
+        "provides": [],
+        "status": "Complete",
+        "targets": [
+          {
+            "kind": {
+              "RustLib": {
+                "proc_macro": false
+              }
+            },
+            "name": "git_helper",
+            "path": "crates/git_helper/src/lib.rs"
+          }
+        ]
+      }
+    }
+  ],
+  "plans": [
+    {
+      "id": 1,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "root": ""
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 2,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "git-dep-consumer",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 3,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": "resolved against pinned local git fixture",
+        "error": null,
+        "status": "Complete",
+        "strategy": "tool_introspection",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "git-dep-consumer",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 4,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "git-helper",
+            "source_id": {
+              "kind": {
+                "Git": {
+                  "reference": {
+                    "Tag": "v0.5.0"
+                  },
+                  "url": "<TMP>/"
+                }
+              },
+              "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+            },
+            "version": {
+              "SemVer": "0.5.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 5,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": "build_script",
+        "detail": "scanned 'crates/git_helper/build.rs' (1 finding(s))",
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "git-helper",
+            "source_id": {
+              "kind": {
+                "Git": {
+                  "reference": {
+                    "Tag": "v0.5.0"
+                  },
+                  "url": "<TMP>/"
+                }
+              },
+              "precise": "cee60897fd144984e2035787ea1ea9f511cf100a"
+            },
+            "version": {
+              "SemVer": "0.5.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    }
+  ],
+  "roots": [
+    {
+      "ecosystem": "rust",
+      "name": "git-dep-consumer",
+      "source_id": {
+        "kind": {
+          "Path": {
+            "path": "<TMP>"
+          }
+        },
+        "precise": "b0058deffdf462dc48275c98bbe43c42423e5f671a557d6d7c1f41a88d63e138"
+      },
+      "version": {
+        "SemVer": "0.1.0"
+      }
+    }
+  ]
+}

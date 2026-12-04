@@ -1,0 +1,5 @@
+[package]
+name = "git-helper"
+version.workspace = true
+edition = "2021"
+links = "m"

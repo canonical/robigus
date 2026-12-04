@@ -1,0 +1,10 @@
+[package]
+name = "vendored-consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mini-sys = "0.1.0"
+
+[patch.crates-io]
+mini-sys = { path = "vendor/mini_sys" }

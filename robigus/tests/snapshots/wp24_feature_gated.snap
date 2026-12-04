@@ -1,0 +1,457 @@
+---
+source: robigus/tests/fixtures_snapshots.rs
+expression: redacted
+---
+{
+  "edges": [
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved)",
+            "location": {
+              "end_line": 16,
+              "path": "Cargo.toml",
+              "start_line": 16
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "feature-gated-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "always-on",
+          "version_req": {
+            "SemVer": "^0.2.0"
+          }
+        },
+        "to": null
+      },
+      "id": 1
+    },
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved)",
+            "location": {
+              "end_line": 13,
+              "path": "Cargo.toml",
+              "start_line": 13
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "feature-gated-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Or": [
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "default",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "full",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "json",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "std",
+                  "package": null
+                }
+              }
+            }
+          ]
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "itoa",
+          "version_req": {
+            "SemVer": "^1.0"
+          }
+        },
+        "to": null
+      },
+      "id": 2
+    },
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved)",
+            "location": {
+              "end_line": 15,
+              "path": "Cargo.toml",
+              "start_line": 15
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "feature-gated-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Or": [
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "full",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "ryu",
+                  "package": null
+                }
+              }
+            }
+          ]
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "ryu",
+          "version_req": {
+            "SemVer": "^1.0"
+          }
+        },
+        "to": null
+      },
+      "id": 3
+    },
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved); feature forwarding: json -> serde/derive, std -> serde?/std",
+            "location": {
+              "end_line": 14,
+              "path": "Cargo.toml",
+              "start_line": 14
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "feature-gated-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Or": [
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "full",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "json",
+                  "package": null
+                }
+              }
+            },
+            {
+              "Atom": {
+                "Feature": {
+                  "name": "serde",
+                  "package": null
+                }
+              }
+            }
+          ]
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "serde",
+          "version_req": {
+            "SemVer": "^1.0"
+          }
+        },
+        "to": null
+      },
+      "id": 4
+    }
+  ],
+  "invocations": [],
+  "metadata": {
+    "configuration": {
+      "arches": [
+        {
+          "Ubuntu": "amd64"
+        },
+        {
+          "Ubuntu": "amd64v3"
+        },
+        {
+          "Ubuntu": "arm64"
+        },
+        {
+          "Ubuntu": "armhf"
+        },
+        {
+          "Ubuntu": "ppc64el"
+        },
+        {
+          "Ubuntu": "riscv64"
+        },
+        {
+          "Ubuntu": "s390x"
+        }
+      ],
+      "build_profiles": [],
+      "env": {},
+      "features": {},
+      "platform": "linux",
+      "series": null,
+      "target_cfg": {
+        "target_env": "gnu",
+        "target_family": "unix",
+        "target_os": "linux",
+        "target_vendor": "unknown"
+      }
+    },
+    "created_at": "<TIME>",
+    "network_mode": "offline",
+    "options": {
+      "jobs": 1
+    },
+    "project_name": "feature-gated-demo",
+    "project_version": "0.1.0",
+    "robigus_version": "<VER>",
+    "sandbox_mode": "offline",
+    "source_digest": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9",
+    "source_kind": "path",
+    "source_uri": "<TMP>",
+    "toolchain": {},
+    "updated_at": "<TIME>"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "node": {
+        "active_features": [],
+        "conflicts": [],
+        "id": {
+          "ecosystem": "rust",
+          "name": "feature-gated-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "path": ".",
+        "provides": [],
+        "status": "Complete",
+        "targets": [
+          {
+            "kind": {
+              "RustLib": {
+                "proc_macro": false
+              }
+            },
+            "name": "feature_gated_demo",
+            "path": "src/lib.rs"
+          }
+        ]
+      }
+    }
+  ],
+  "plans": [
+    {
+      "id": 1,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "root": ""
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 2,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "feature-gated-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 3,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 0,
+        "build_system": null,
+        "detail": "offline mode (--offline): cargo metadata skipped",
+        "error": null,
+        "status": "Skipped",
+        "strategy": "tool_introspection",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "feature-gated-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    }
+  ],
+  "roots": [
+    {
+      "ecosystem": "rust",
+      "name": "feature-gated-demo",
+      "source_id": {
+        "kind": {
+          "Path": {
+            "path": "<TMP>"
+          }
+        },
+        "precise": "3870dafa539ef4df0ff3ae2483d647bd81fd33b32f375b9672e8d49e6ac75be9"
+      },
+      "version": {
+        "SemVer": "0.1.0"
+      }
+    }
+  ]
+}
