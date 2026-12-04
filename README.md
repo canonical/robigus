@@ -28,7 +28,7 @@ flowchart TD
 
 robigus analyzes a target software project, discovers and expands its full transitive dependency graph, and persists that graph so it can later be mapped onto the Ubuntu archive. The normative specification is [`robigus/AGENTS.md`](robigus/AGENTS.md); progress is tracked in [`robigus/plans/phase_1_plan.md`](robigus/plans/phase_1_plan.md).
 
-### What is implemented (Milestone M1 and Milestone M2 WP-2.1–2.3, WP-2.6)
+### What is implemented (Milestones M1 and M2)
 
 - **Acquisition** (`fetch`): git repositories (pinned commits, recursive submodules), source tarballs (gzip, xz, zstd), local paths, and published crates from crates.io or any compatible sparse registry, stored in a content-addressed cache. Crates are verified against the registry index checksum. Extraction is hardened against path traversal, escaping links, device nodes, setuid entries, and decompression bombs. Downloads follow at most 5 redirects and never downgrade from HTTPS to HTTP.
 - **Registry authentication** (`credentials`): private registries that require a token are supported through an environment variable, a Cargo-protocol credential process, or a `0600` token file. robigus never stores tokens or reads Cargo's credentials; tokens go only to their registry's hosts over HTTPS and never appear in logs, errors or records (see `robigus/SECURITY.md`).
@@ -83,8 +83,10 @@ Exported JSON includes recorded tool arguments and environments; treat it as pot
 ```rust,no_run
 use std::path::Path;
 
+use robigus::fetch::SourceInput;
 use robigus::{
-    Configuration, DetectionLimits, Evaluator, MachineArch, Predicate, ProjectTree, Store, detect,
+    AnalysisOptions, Configuration, DetectionLimits, Evaluator, MachineArch, NetworkPolicy,
+    Predicate, ProjectTree, Store, analyze, detect,
 };
 use ubuntu_info_rust::Architecture;
 
@@ -96,6 +98,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for root in &report.roots {
         println!("{}: {:?}", root.path.display(), root.analyzers);
     }
+
+    // Run an offline analysis against `./path/to/project` and persist/resume
+    // into an outside database (`analysis.db`).
+    let mut opts = AnalysisOptions::new("analysis.db");
+    opts.network = NetworkPolicy::Offline;
+    let analysis = analyze(
+        SourceInput::Path {
+            path: "./path/to/project".into(),
+        },
+        opts,
+    )
+    .await?;
+    println!("discovered {} nodes", analysis.graph.node_count());
 
     // Parse, canonicalize, and evaluate a dependency predicate.
     let predicate = Predicate::parse(r#"feature("asm") && arch("arm64")"#)?;

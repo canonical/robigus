@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. M2 is nearly complete: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), and WP-2.4 (fixtures and redacted `insta` snapshots) are implemented and verified locally. E2E integration (WP-2.5) and M3 remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates; remote CI on M2 and Milestone M3 remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -563,15 +563,17 @@ Acceptance: snapshots identical across CI and local runs.
 
 **Spec refs:** §14, §16.
 
-Files: `robigus/tests/integration/analyze.rs`.
+Files: `robigus/tests/integration.rs`, `robigus/tests/integration/analyze.rs`.
 
 Tasks:
 
-- [ ] E2E: `analyze` fixture → `check` → `print` → `export`.
-- [ ] E2E resume; E2E limits (exit 5); E2E identity mismatch (exit 3).
-- [ ] E2E offline (`--offline` → `toml_edit` fallback, `network_mode = "offline"`).
+- [x] E2E: `analyze` fixture → `check` → `print` → `export`.
+- [x] E2E resume; E2E limits (exit 5); E2E identity mismatch (exit 3).
+- [x] E2E offline (`--offline` → `toml_edit` fallback, `network_mode = "offline"`).
 
 Acceptance: §16 integration bullets green.
+
+**Status: met locally.** Tests: 11 end-to-end CLI and library integration tests in `robigus/tests/integration/analyze.rs` (wired via `robigus/tests/integration.rs` and added to the `ROB_REQUIRE_BWRAP=1` sandbox CI job in `.github/workflows/build-and-test.yml`), covering `analyze → check → print (filters + --why) → export (lossless JSON + DOT)`, cached tarball & registry crate offline analysis, `--max-nodes`/`--max-depth`/`[limits.expansion]` truncation (exit 5 + queryable `Not_Started` nodes) followed by clean resume (exit 0), genuine wall-clock mid-run interruption leaving `Started` + `Not_Started` nodes followed by CLI resume to `Complete`, per-node status transitions (`Complete` skipped, `Started` root re-analyzed, `Error` retried after fixing cause), rejection of `--db` inside the analyzed source tree (exit 2), source URI/digest/configuration/schema mismatches (exit 3), offline `toml_edit` fallback with empty `PATH` and zero network sockets, fail-closed sandbox (exit 4) and empty/unsupported trees, `robigus::analyze` / `analyze_with_report` library contracts, and sandboxed `bwrap` online E2E (with persistent `<db>.logs/<log_path>/{stdout,stderr}.log` and secret-canary scrubbing checks; requires unprivileged `ROB_REQUIRE_BWRAP=1` verification). Not yet run in CI.
 
 ---
 

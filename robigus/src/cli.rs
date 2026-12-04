@@ -624,6 +624,9 @@ impl From<robigus::RobigusError> for CliError {
             robigus::RobigusError::Sandbox(error) => Self::Sandbox(error),
             robigus::RobigusError::Incomplete(error) => Self::Incomplete(error.to_string()),
             robigus::RobigusError::Predicate(error) => Self::Usage(error.to_string()),
+            robigus::RobigusError::Analyzer(
+                error @ robigus::AnalyzerError::InvalidDatabasePath(_),
+            ) => Self::Usage(error.to_string()),
             robigus::RobigusError::Fetch(
                 error @ (robigus::FetchError::InvalidDigest(_)
                 | robigus::FetchError::InvalidCacheKey(_)

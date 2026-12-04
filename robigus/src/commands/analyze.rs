@@ -95,7 +95,7 @@ fn render_summary(report: &ExpansionReport, json: bool) -> Result<String, CliErr
     let graph = &report.analysis.graph;
     let roots: Vec<String> = graph.roots().iter().map(ToString::to_string).collect();
     let node_count = graph.node_count();
-    let edge_count = graph.edge_count();
+    let edge_count = graph.raw_graph().edge_count();
     let unresolved_count = graph.unresolved().len();
     let cycle_count = report.cycles.len();
 
