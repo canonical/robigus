@@ -1,0 +1,15 @@
+---
+source: robigus/tests/fixtures_snapshots.rs
+expression: text
+---
+Why "itoa":
+  Chain 1 (root feature-gated-demo 0.1.0 (rust/path)):
+    feature-gated-demo 0.1.0 (rust/path) -> unresolved crate:itoa kinds=[normal] predicate=feature("feature-gated-demo/default") || feature("feature-gated-demo/full") || feature("feature-gated-demo/json") || feature("feature-gated-demo/std")
+    condition: feature("feature-gated-demo/default") || feature("feature-gated-demo/full") || feature("feature-gated-demo/json") || feature("feature-gated-demo/std")
+    expanded clauses:
+      - feature("feature-gated-demo/default")
+      - feature("feature-gated-demo/full")
+      - feature("feature-gated-demo/json")
+      - feature("feature-gated-demo/std")
+    root features: feature-gated-demo/default, feature-gated-demo/full, feature-gated-demo/json, feature-gated-demo/std
+    feature activations: feature-gated-demo/default, feature-gated-demo/full, feature-gated-demo/json, feature-gated-demo/std

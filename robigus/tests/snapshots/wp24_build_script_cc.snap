@@ -1,0 +1,562 @@
+---
+source: robigus/tests/fixtures_snapshots.rs
+expression: redacted
+---
+{
+  "edges": [
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved)",
+            "location": {
+              "end_line": 8,
+              "path": "Cargo.toml",
+              "start_line": 8
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "cc",
+          "version_req": {
+            "SemVer": "^1.0"
+          }
+        },
+        "to": null
+      },
+      "id": 1
+    },
+    {
+      "edge": {
+        "confidence": 65,
+        "evidence": [
+          {
+            "confidence": 65,
+            "detail": "offline manifest-only declaration (unresolved)",
+            "location": {
+              "end_line": 9,
+              "path": "Cargo.toml",
+              "start_line": 9
+            },
+            "method": "manifest"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "crate",
+          "name": "pkg-config",
+          "version_req": {
+            "SemVer": "^0.3"
+          }
+        },
+        "to": null
+      },
+      "id": 2
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "Cargo.toml package.links = \"z\"",
+            "location": {
+              "end_line": 5,
+              "path": "Cargo.toml",
+              "start_line": 5
+            },
+            "method": "build_script"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "generic",
+          "name": "z",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 3
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "pkg_config Config::probe(\"libssl\") in build.rs",
+            "location": {
+              "end_line": 10,
+              "path": "build.rs",
+              "start_line": 10
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "pkg_config",
+          "name": "libssl",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 4
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "pkg_config::probe_library(\"zlib\") in build.rs",
+            "location": {
+              "end_line": 7,
+              "path": "build.rs",
+              "start_line": 7
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "pkg_config",
+          "name": "zlib",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 5
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "cargo:rustc-link-lib directive (shared library 'z')",
+            "location": {
+              "end_line": 13,
+              "path": "build.rs",
+              "start_line": 13
+            },
+            "method": "build_script"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "soname",
+          "name": "z",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 6
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "cc::Build::new() (cc) in build.rs",
+            "location": {
+              "end_line": 12,
+              "path": "build.rs",
+              "start_line": 12
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "tool",
+          "name": "cc",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 7
+    }
+  ],
+  "invocations": [],
+  "metadata": {
+    "configuration": {
+      "arches": [
+        {
+          "Ubuntu": "amd64"
+        },
+        {
+          "Ubuntu": "amd64v3"
+        },
+        {
+          "Ubuntu": "arm64"
+        },
+        {
+          "Ubuntu": "armhf"
+        },
+        {
+          "Ubuntu": "ppc64el"
+        },
+        {
+          "Ubuntu": "riscv64"
+        },
+        {
+          "Ubuntu": "s390x"
+        }
+      ],
+      "build_profiles": [],
+      "env": {},
+      "features": {},
+      "platform": "linux",
+      "series": null,
+      "target_cfg": {
+        "target_env": "gnu",
+        "target_family": "unix",
+        "target_os": "linux",
+        "target_vendor": "unknown"
+      }
+    },
+    "created_at": "<TIME>",
+    "network_mode": "offline",
+    "options": {
+      "jobs": 1
+    },
+    "project_name": "build-script-cc-demo",
+    "project_version": "0.3.0",
+    "robigus_version": "<VER>",
+    "sandbox_mode": "offline",
+    "source_digest": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a",
+    "source_kind": "path",
+    "source_uri": "<TMP>",
+    "toolchain": {},
+    "updated_at": "<TIME>"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "node": {
+        "active_features": [],
+        "conflicts": [],
+        "id": {
+          "ecosystem": "rust",
+          "name": "build-script-cc-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+          },
+          "version": {
+            "SemVer": "0.3.0"
+          }
+        },
+        "path": ".",
+        "provides": [],
+        "status": "Complete",
+        "targets": [
+          {
+            "kind": {
+              "RustLib": {
+                "proc_macro": false
+              }
+            },
+            "name": "build_script_cc_demo",
+            "path": "src/lib.rs"
+          }
+        ]
+      }
+    }
+  ],
+  "plans": [
+    {
+      "id": 1,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "root": ""
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 2,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": "build_script",
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "root": ""
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 3,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "build-script-cc-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+            },
+            "version": {
+              "SemVer": "0.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 4,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 1,
+        "build_system": "build_script",
+        "detail": "scanned 'build.rs' (4 finding(s))",
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "build-script-cc-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+            },
+            "version": {
+              "SemVer": "0.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 5,
+      "row": {
+        "analyzer": "cargo",
+        "attempts": 0,
+        "build_system": null,
+        "detail": "offline mode (--offline): cargo metadata skipped",
+        "error": null,
+        "status": "Skipped",
+        "strategy": "tool_introspection",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "build-script-cc-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+            },
+            "version": {
+              "SemVer": "0.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    }
+  ],
+  "roots": [
+    {
+      "ecosystem": "rust",
+      "name": "build-script-cc-demo",
+      "source_id": {
+        "kind": {
+          "Path": {
+            "path": "<TMP>"
+          }
+        },
+        "precise": "7d84db33ca9ccded7fec826c4de73942f47d59c5cae2cac9ae1e9a9df78d081a"
+      },
+      "version": {
+        "SemVer": "0.3.0"
+      }
+    }
+  ]
+}

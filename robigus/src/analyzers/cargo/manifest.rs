@@ -53,10 +53,19 @@ pub(super) fn resolve_contained_path(
     base_rel: &Path,
     raw: &Path,
 ) -> Result<PathBuf, String> {
+    resolve_contained_path_with_display(canonical_tree_root, base_rel, raw, raw)
+}
+
+fn resolve_contained_path_with_display(
+    canonical_tree_root: &Path,
+    base_rel: &Path,
+    raw: &Path,
+    display_raw: &Path,
+) -> Result<PathBuf, String> {
     if raw.is_absolute() || base_rel.is_absolute() {
         return Err(format!(
             "path '{}' is absolute and escapes the source tree",
-            bounded(&raw.to_string_lossy())
+            bounded(&display_raw.to_string_lossy())
         ));
     }
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
@@ -68,14 +77,14 @@ pub(super) fn resolve_contained_path(
             Component::RootDir | Component::Prefix(_) => {
                 return Err(format!(
                     "path '{}' escapes the source tree",
-                    bounded(&raw.to_string_lossy())
+                    bounded(&display_raw.to_string_lossy())
                 ));
             }
             Component::ParentDir => {
                 if parts.pop().is_none() {
                     return Err(format!(
                         "path '{}' escapes the source tree",
-                        bounded(&raw.to_string_lossy())
+                        bounded(&display_raw.to_string_lossy())
                     ));
                 }
                 nonexistent_tail = nonexistent_tail.saturating_sub(1);
@@ -100,20 +109,20 @@ pub(super) fn resolve_contained_path(
                     Err(error) => {
                         return Err(format!(
                             "path '{}' cannot be inspected inside the source tree: {error}",
-                            bounded(&raw.to_string_lossy())
+                            bounded(&display_raw.to_string_lossy())
                         ));
                     }
                     Ok(meta) if meta.file_type().is_symlink() => {
                         let resolved = std::fs::canonicalize(&probe).map_err(|error| {
                             format!(
                                 "path '{}' traverses invalid symlink: {error}",
-                                bounded(&raw.to_string_lossy())
+                                bounded(&display_raw.to_string_lossy())
                             )
                         })?;
                         let Ok(rel_inside) = resolved.strip_prefix(canonical_tree_root) else {
                             return Err(format!(
                                 "path '{}' resolves outside the source tree via symlink",
-                                bounded(&raw.to_string_lossy())
+                                bounded(&display_raw.to_string_lossy())
                             ));
                         };
                         parts = rel_inside
@@ -174,7 +183,8 @@ pub(super) fn resolve_contained_file_path(
             ));
         }
     };
-    let dir_rel = resolve_contained_path(canonical_tree_root, base_rel, parent_raw)?;
+    let dir_rel =
+        resolve_contained_path_with_display(canonical_tree_root, base_rel, parent_raw, raw_rel)?;
     Ok(dir_rel.join(leaf_name))
 }
 
@@ -2226,6 +2236,19 @@ mod tests {
         let ok = resolve_contained_path(&canonical, Path::new("crates/member"), Path::new(".."))
             .unwrap();
         assert_eq!(ok, Path::new("crates"));
+
+        // Regression: `resolve_contained_file_path` must quote the full file
+        // path (`../../outside_build.rs`), not just its parent directory (`../..`).
+        let file_err = resolve_contained_file_path(
+            &canonical,
+            Path::new(""),
+            Path::new("../../outside_build.rs"),
+        )
+        .unwrap_err();
+        assert!(
+            file_err.contains("'../../outside_build.rs'"),
+            "expected full file path in error, got: {file_err}"
+        );
     }
 
     #[cfg(unix)]

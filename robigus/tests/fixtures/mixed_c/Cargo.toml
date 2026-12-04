@@ -1,0 +1,9 @@
+[package]
+name = "mixed-c-demo"
+version = "0.1.0"
+edition = "2021"
+links = "z"
+
+[build-dependencies]
+cc = "1.0"
+cmake = "0.1"

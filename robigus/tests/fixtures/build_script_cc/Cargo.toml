@@ -1,0 +1,9 @@
+[package]
+name = "build-script-cc-demo"
+version = "0.3.0"
+edition = "2021"
+links = "z"
+
+[build-dependencies]
+cc = "1.0"
+pkg-config = "0.3"

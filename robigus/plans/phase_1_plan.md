@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. M2 is nearly complete: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), and WP-2.3 (expansion engine, `analyze`, and `print --why`) are implemented and verified locally. Fixtures/snapshots (WP-2.4), E2E integration (WP-2.5), and M3 remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. M2 is nearly complete: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), and WP-2.4 (fixtures and redacted `insta` snapshots) are implemented and verified locally. E2E integration (WP-2.5) and M3 remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -547,17 +547,17 @@ Acceptance: §7.7 semantics verified end-to-end; `analyze` command complete.
 
 **Spec refs:** §16.
 
-Files: `robigus/tests/fixtures/**`, `robigus/tests/snapshots/**`, `robigus/tests/README.md`.
-
-Existing detection, store, CLI, and export tests use temporary/synthetic fixtures; the planned analyzer fixture tree, `insta` snapshots, and review checklist do not exist yet. `insta` is declared in the workspace but is not a `robigus` dev-dependency.
+Files: `robigus/tests/fixtures/**`, `robigus/tests/common/mod.rs`, `robigus/tests/fixtures_snapshots.rs`, `robigus/tests/snapshots/*.snap`, `robigus/tests/README.md`.
 
 Tasks:
 
-- [ ] Fixture projects: feature-gated deps; target-specific deps (`cfg` os/family/arch); `build.rs` using `cc` + `pkg-config`; workspace with members; git dependency (local git fixture repo); path dependency; path-escape attempt; vendored crate; mixed C.
-- [ ] insta redactions: absolute paths → `<TMP>`, tool versions → `<VER>`, timestamps → `<TIME>`.
-- [ ] Snapshot review checklist in `tests/README.md`.
+- [x] Fixture projects: feature-gated deps; target-specific deps (`cfg` os/family/arch); `build.rs` using `cc` + `pkg-config`; workspace with members; git dependency (local git fixture repo); path dependency; path-escape attempt; vendored crate; mixed C.
+- [x] insta redactions: absolute paths → `<TMP>`, tool versions → `<VER>`, timestamps → `<TIME>`.
+- [x] Snapshot review checklist in `tests/README.md`.
 
 Acceptance: snapshots identical across CI and local runs.
+
+**Status: met locally.** Tests: 16 integration, snapshot, and regression tests in `robigus/tests/fixtures_snapshots.rs` (producing 10 redacted `insta` snapshots in `robigus/tests/snapshots/wp24_*.snap`, including CLI `print --why` text output, isolated deterministic git fixture materialization resistant to poisoned configs/hooks, negative `path_escape` + symlink-escape containment checks against materialized outside canary files, unreferenced-vendor exclusion, polyglot CMake/C detection with zero stranded `Pending` plan rows, and cross-directory/version/timestamp/port/offset redaction & invariant tests), shared redaction/invariant helpers in `robigus/tests/common/mod.rs`, `.gitattributes` LF normalization, and the fixture catalog + Snapshot Review Checklist in `robigus/tests/README.md`. Not yet run in CI.
 
 ### WP-2.5 — `analyze` end-to-end integration (M, ~2d)
 

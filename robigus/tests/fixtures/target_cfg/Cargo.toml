@@ -1,0 +1,19 @@
+[package]
+name = "target-cfg-demo"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+portable = "1.0.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "^0.2"
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+linux-fast = "0.3.0"
+
+[target.'cfg(not(target_family = "unix"))'.dependencies]
+win-fallback = "0.1.0"
+
+[target.x86_64-unknown-linux-gnu.build-dependencies]
+nasm-rs = "0.2.4"

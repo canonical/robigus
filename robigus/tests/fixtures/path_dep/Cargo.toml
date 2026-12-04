@@ -1,0 +1,10 @@
+[package]
+name = "path-dep-root"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+path-subcrate = { path = "subcrate" }
+
+[build-dependencies]
+path-subcrate = { path = "subcrate", version = "^0.2" }
