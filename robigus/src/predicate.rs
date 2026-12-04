@@ -268,8 +268,10 @@ fn write_escaped(f: &mut fmt::Formatter<'_>, value: &str) -> fmt::Result {
 
 /// Operator precedence for parenthesization (spec §4.2: `!` binds tighter
 /// than `&&`, which binds tighter than `||`). A child is parenthesized when
-/// its precedence is lower than its parent's; `Not` and `Atom` children
-/// never need parens.
+/// its precedence is less than or equal to its parent's so nested
+/// same-operator groupings (such as `true || (true || true)`) round-trip
+/// structurally through `Display` and `Predicate::parse`; `Not` and `Atom`
+/// children never need outer parens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Precedence {
     Top = 0,
@@ -305,7 +307,7 @@ fn write_joined(
     parent: Precedence,
     f: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
-    let parens = self_precedence < parent;
+    let parens = self_precedence <= parent;
     if parens {
         f.write_str("(")?;
     }
@@ -356,6 +358,7 @@ impl Predicate {
             tokens: &tokens,
             position: 0,
             input_len: input.len(),
+            depth: 0,
         };
         if parser.peek().is_none() {
             return Ok(Self::TRUE);
@@ -608,10 +611,18 @@ fn lex_unicode_escape(
     Ok(end + 1)
 }
 
+/// Maximum unary/parenthesis nesting depth accepted by [`Predicate::parse`].
+/// Guards recursive parsing, formatting, and canonicalization against stack
+/// exhaustion on hostile or fuzzed inputs while staying above `serde_json`'s
+/// default 128-level decoder limit so store snapshot boundary checks remain
+/// authoritative.
+const MAX_PARSE_DEPTH: usize = 256;
+
 struct Parser<'input> {
     tokens: &'input [TokenSpanned],
     position: usize,
     input_len: usize,
+    depth: usize,
 }
 
 impl<'input> Parser<'input> {
@@ -669,18 +680,35 @@ impl<'input> Parser<'input> {
     }
 
     fn parse_unary(&mut self) -> Result<Predicate, PredicateError> {
-        let Some(token) = self.peek() else {
+        let Some(token) = self.peek().cloned() else {
             return Err(self.error(None, "unexpected end of input"));
         };
         match &token.token {
             Token::Not => {
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return Err(self.error(
+                        Some(&token),
+                        format!("predicate exceeds maximum nesting depth of {MAX_PARSE_DEPTH}"),
+                    ));
+                }
                 self.next();
-                let inner = self.parse_unary()?;
-                Ok(Predicate::Not(Box::new(inner)))
+                self.depth += 1;
+                let inner = self.parse_unary();
+                self.depth -= 1;
+                Ok(Predicate::Not(Box::new(inner?)))
             }
             Token::LParen => {
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return Err(self.error(
+                        Some(&token),
+                        format!("predicate exceeds maximum nesting depth of {MAX_PARSE_DEPTH}"),
+                    ));
+                }
                 self.next();
-                let inner = self.parse_disjunction()?;
+                self.depth += 1;
+                let inner = self.parse_disjunction();
+                self.depth -= 1;
+                let inner = inner?;
                 self.expect_rparen()?;
                 Ok(inner)
             }
@@ -1396,6 +1424,84 @@ mod tests {
     }
 
     #[test]
+    fn nested_same_operator_groups_round_trip_structurally() {
+        for (input, expected_display) in [
+            ("true || (true || true)", "true || (true || true)"),
+            ("(true || true) || true", "(true || true) || true"),
+            ("true && (true && true)", "true && (true && true)"),
+            ("(true && true) && true", "(true && true) && true"),
+            (
+                "feature(\"a\") || (feature(\"b\") || feature(\"c\"))",
+                "feature(\"a\") || (feature(\"b\") || feature(\"c\"))",
+            ),
+            (
+                "(feature(\"a\") && feature(\"b\")) && feature(\"c\")",
+                "(feature(\"a\") && feature(\"b\")) && feature(\"c\")",
+            ),
+            // Flat chains stay unparenthesized, and higher-precedence `&&`
+            // inside `||` stays unparenthesized.
+            ("true || true || true", "true || true || true"),
+            ("true && true && true", "true && true && true"),
+            (
+                "feature(\"a\") || feature(\"b\") && feature(\"c\")",
+                "feature(\"a\") || feature(\"b\") && feature(\"c\")",
+            ),
+        ] {
+            let parsed = Predicate::parse(input).unwrap();
+            let displayed = parsed.to_string();
+            assert_eq!(displayed, expected_display, "input: {input}");
+            let reparsed = Predicate::parse(&displayed).unwrap();
+            assert_eq!(reparsed, parsed, "round-trip AST mismatch for {input}");
+        }
+
+        // Canonicalization still flattens nested same-operator groupings without
+        // emitting redundant parentheses.
+        let nested =
+            Predicate::parse("feature(\"c\") || (feature(\"b\") || feature(\"a\"))").unwrap();
+        assert_eq!(
+            nested.canonical_text(),
+            "feature(\"a\") || feature(\"b\") || feature(\"c\")"
+        );
+    }
+
+    #[test]
+    fn parser_rejects_excessive_nesting_depth() {
+        // Exactly `MAX_PARSE_DEPTH` levels of `!` or `(...)` succeed and round-trip.
+        let exact_not = format!("{}true", "!".repeat(MAX_PARSE_DEPTH));
+        let parsed_not = Predicate::parse(&exact_not).unwrap();
+        assert_eq!(
+            Predicate::parse(&parsed_not.to_string()).unwrap(),
+            parsed_not
+        );
+
+        let exact_parens = format!(
+            "{}true{}",
+            "(".repeat(MAX_PARSE_DEPTH),
+            ")".repeat(MAX_PARSE_DEPTH)
+        );
+        assert_eq!(Predicate::parse(&exact_parens).unwrap(), Predicate::TRUE);
+
+        // One level past `MAX_PARSE_DEPTH` (and deep fuzz-like runs) must fail
+        // cleanly with a typed `PredicateError` instead of overflowing the stack.
+        for bad in [
+            format!("{}true", "!".repeat(MAX_PARSE_DEPTH + 1)),
+            format!(
+                "{}true{}",
+                "(".repeat(MAX_PARSE_DEPTH + 1),
+                ")".repeat(MAX_PARSE_DEPTH + 1)
+            ),
+            "(".repeat(4096),
+            format!("{}true", "!".repeat(4096)),
+        ] {
+            let err = Predicate::parse(&bad).unwrap_err();
+            assert!(
+                err.message.contains("maximum nesting depth"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_qualified_features_and_rejects_malformed() {
         let parsed = Predicate::parse("feature(\"serde/derive\")").unwrap();
         assert_eq!(parsed, Predicate::qualified_feature("serde", "derive"));
@@ -1834,6 +1940,19 @@ mod tests {
         })
     }
 
+    /// Generates non-canonical `Predicate` ASTs matching the shape `Predicate::parse`
+    /// can produce (`And`/`Or` always have `>= 2` operands), including nested
+    /// same-operator groupings.
+    fn parseable_predicate_strategy() -> impl Strategy<Value = Predicate> {
+        atom_strategy().prop_recursive(4, 24, 3, |inner| {
+            prop_oneof![
+                2 => prop::collection::vec(inner.clone(), 2..=3).prop_map(Predicate::and),
+                2 => prop::collection::vec(inner.clone(), 2..=3).prop_map(Predicate::or),
+                1 => inner.prop_map(|p| !p),
+            ]
+        })
+    }
+
     fn configuration_strategy() -> impl Strategy<Value = Configuration> {
         let arches = {
             let mut all: Vec<MachineArch> = Architecture::ALL
@@ -1929,6 +2048,16 @@ mod tests {
                 evaluator.evaluate(&reparsed, Some("pkg")),
                 evaluator.evaluate(&predicate, Some("pkg"))
             );
+        }
+
+        #[test]
+        fn parseable_display_round_trips_structurally(
+            predicate in parseable_predicate_strategy(),
+        ) {
+            let text = predicate.to_string();
+            let reparsed = Predicate::parse(&text)
+                .unwrap_or_else(|error| panic!("display output must parse: {error}; text: {text}"));
+            prop_assert_eq!(reparsed, predicate);
         }
 
         #[test]
