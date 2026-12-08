@@ -22,9 +22,9 @@ expression: redacted
             "confidence": 50,
             "detail": "AC_CHECK_HEADERS(curl/curl.h) in configure.ac",
             "location": {
-              "end_line": 5,
+              "end_line": 9,
               "path": "configure.ac",
-              "start_line": 5
+              "start_line": 9
             },
             "method": "source_scan"
           }
@@ -38,7 +38,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -67,9 +67,9 @@ expression: redacted
             "confidence": 50,
             "detail": "AC_CHECK_HEADERS(zlib.h) in configure.ac",
             "location": {
-              "end_line": 5,
+              "end_line": 9,
               "path": "configure.ac",
-              "start_line": 5
+              "start_line": 9
             },
             "method": "source_scan"
           }
@@ -83,7 +83,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -112,9 +112,9 @@ expression: redacted
             "confidence": 50,
             "detail": "PKG_CHECK_MODULES(libcurl) in configure.ac",
             "location": {
-              "end_line": 3,
+              "end_line": 4,
               "path": "configure.ac",
-              "start_line": 3
+              "start_line": 4
             },
             "method": "source_scan"
           }
@@ -128,7 +128,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -163,9 +163,9 @@ expression: redacted
             "confidence": 50,
             "detail": "PKG_CHECK_MODULES(zlib) in configure.ac",
             "location": {
-              "end_line": 3,
+              "end_line": 4,
               "path": "configure.ac",
-              "start_line": 3
+              "start_line": 4
             },
             "method": "source_scan"
           }
@@ -179,7 +179,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -209,9 +209,9 @@ expression: redacted
             "confidence": 50,
             "detail": "AC_CHECK_LIB(m) in configure.ac",
             "location": {
-              "end_line": 4,
+              "end_line": 7,
               "path": "configure.ac",
-              "start_line": 4
+              "start_line": 7
             },
             "method": "source_scan"
           }
@@ -225,7 +225,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -254,9 +254,9 @@ expression: redacted
             "confidence": 50,
             "detail": "PKG_CHECK_MODULES in configure.ac",
             "location": {
-              "end_line": 3,
+              "end_line": 4,
               "path": "configure.ac",
-              "start_line": 3
+              "start_line": 4
             },
             "method": "source_scan"
           }
@@ -270,7 +270,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -339,7 +339,7 @@ expression: redacted
     "project_version": "2.1.0",
     "robigus_version": "<VER>",
     "sandbox_mode": "offline",
-    "source_digest": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc",
+    "source_digest": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc",
     "source_kind": "path",
     "source_uri": "<TMP>",
     "toolchain": {},
@@ -360,7 +360,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+            "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
           },
           "version": {
             "Opaque": "2.1.0"
@@ -410,7 +410,7 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+              "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
             },
             "version": {
               "Opaque": "2.1.0"
@@ -440,7 +440,7 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+              "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
             },
             "version": {
               "Opaque": "2.1.0"
@@ -470,7 +470,7 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+              "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
             },
             "version": {
               "Opaque": "2.1.0"
@@ -491,7 +491,7 @@ expression: redacted
             "path": "<TMP>"
           }
         },
-        "precise": "2777ade563c04fe9a6feeab9f9b5a4c4fb131c4179d62dd3985a2f87f8dba4fc"
+        "precise": "9d07a50be4d914ee02848b2e1bab3b01f13f92752ffd69ffe7f9f39ec03e1fdc"
       },
       "version": {
         "Opaque": "2.1.0"

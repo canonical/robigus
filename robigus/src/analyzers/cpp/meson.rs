@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    DeclaredProject, MAX_FINDINGS_PER_FILE, RawFinding, is_valid_dep_token, is_valid_header_path,
+    DeclaredProject, MAX_FINDINGS_PER_FILE, RawFinding, is_clean_project_name,
+    is_clean_project_version, is_valid_dep_token, is_valid_header_path, is_valid_pkg_config_module,
     line_at, line_offsets, split_pkg_spec,
 };
 use crate::model::{DependencyKind, RequirementKind, VersionConstraint};
+
+const MAX_EXPR_DEPTH: usize = 4;
 
 #[derive(Debug, Clone)]
 enum MesonExpr {
@@ -34,13 +37,13 @@ pub(super) fn extract_project(source: &str) -> DeclaredProject {
         if !call.has_receiver && call.name == "project" {
             if let Some(MesonExpr::Str(name)) = call.positional.first() {
                 let trimmed = name.trim();
-                if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                if is_clean_project_name(trimmed) {
                     proj.name = Some(trimmed.to_string());
                 }
             }
             if let Some(MesonExpr::Str(ver)) = call.kwargs.get("version") {
                 let trimmed = ver.trim();
-                if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                if is_clean_project_version(trimmed) {
                     proj.version = Some(trimmed.to_string());
                 }
             }
@@ -89,8 +92,6 @@ fn handle_dependency(call: &MesonCall, findings: &mut Vec<RawFinding>) {
     );
     let version_req = call.kwargs.get("version").and_then(parse_meson_version);
 
-    // Meson 0.60+ allows `dependency('foo', 'bar')` fallback lists; the primary
-    // candidate is the first non-empty string argument.
     let Some(MesonExpr::Str(raw_name)) = call.positional.first() else {
         return;
     };
@@ -115,7 +116,11 @@ fn handle_dependency(call: &MesonCall, findings: &mut Vec<RawFinding>) {
         return;
     }
 
-    if !is_valid_dep_token(name) {
+    if is_cmake_method {
+        if !is_valid_dep_token(name) {
+            return;
+        }
+    } else if !is_valid_pkg_config_module(name) {
         return;
     }
 
@@ -250,7 +255,6 @@ fn parse_meson_version(expr: &MesonExpr) -> Option<VersionConstraint> {
         return None;
     }
 
-    // Multiple bounds (e.g. `['>= 1.2.0', '< 2.0.0']`): try lossless SemVer `VersionReq` first.
     if raw_specs.len() > 1 {
         let joined: String = raw_specs
             .iter()
@@ -270,7 +274,6 @@ fn parse_meson_version(expr: &MesonExpr) -> Option<VersionConstraint> {
         }
     }
 
-    // Single constraint (or fallback to first bound): parse `>= 1.2`, `= 1.0`, etc.
     parse_single_meson_constraint(raw_specs[0])
 }
 
@@ -293,7 +296,7 @@ fn push_bounded(findings: &mut Vec<RawFinding>, item: RawFinding) {
     }
 }
 
-// --- Lightweight Meson call scanner ---
+// --- Linear-time Meson call scanner ---
 
 #[derive(Debug, Clone)]
 enum TokenKind {
@@ -336,9 +339,6 @@ fn tokenize_meson(source: &str) -> Vec<Token> {
             }
             continue;
         }
-        // Meson format strings `f'...'` / `f'''...'''` contain interpolations:
-        // treat them as `Other` so interpolated variables are never mistaken for
-        // literal package names.
         if b == b'f' && bytes.get(i + 1).copied() == Some(b'\'') {
             let start = i;
             i += 1;
@@ -466,33 +466,88 @@ fn read_meson_string(source: &str, i: &mut usize) -> String {
     out
 }
 
+/// Precomputes matching closing delimiter indices in one `O(N)` stack pass so
+/// deeply nested or unterminated `a(a(a(...` inputs never rescan the token
+/// stream quadratically.
+fn precompute_matching_delims(tokens: &[Token]) -> Vec<Option<usize>> {
+    let mut matching = vec![None; tokens.len()];
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen => stack.push((b')', idx)),
+            TokenKind::LBracket => stack.push((b']', idx)),
+            TokenKind::LBrace => stack.push((b'}', idx)),
+            TokenKind::RParen => {
+                if let Some(&(_, open_idx)) = stack.last().filter(|(exp, _)| *exp == b')') {
+                    let _ = stack.pop();
+                    matching[open_idx] = Some(idx);
+                }
+            }
+            TokenKind::RBracket => {
+                if let Some(&(_, open_idx)) = stack.last().filter(|(exp, _)| *exp == b']') {
+                    let _ = stack.pop();
+                    matching[open_idx] = Some(idx);
+                }
+            }
+            TokenKind::RBrace => {
+                if let Some(&(_, open_idx)) = stack.last().filter(|(exp, _)| *exp == b'}') {
+                    let _ = stack.pop();
+                    matching[open_idx] = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    matching
+}
+
+fn is_tracked_meson_call(name: &str) -> bool {
+    matches!(
+        name,
+        "project"
+            | "dependency"
+            | "find_library"
+            | "find_program"
+            | "check_header"
+            | "has_header"
+            | "check_headers"
+    )
+}
+
 fn parse_meson_calls(source: &str) -> Vec<MesonCall> {
     let offsets = line_offsets(source);
     let tokens = tokenize_meson(source);
+    let matching = precompute_matching_delims(&tokens);
     let mut calls = Vec::new();
 
     for idx in 0..tokens.len() {
         let TokenKind::Ident(ref fn_name) = tokens[idx].kind else {
             continue;
         };
+        if !is_tracked_meson_call(fn_name) {
+            continue;
+        }
         let Some(next_tok) = tokens.get(idx + 1) else {
             continue;
         };
         if !matches!(next_tok.kind, TokenKind::LParen) {
             continue;
         }
+        let Some(close_idx) = matching[idx + 1] else {
+            continue;
+        };
+
         let has_receiver = idx > 0 && matches!(tokens[idx - 1].kind, TokenKind::Dot);
         let call_start = if has_receiver && idx >= 2 {
             tokens[idx - 2].start
         } else {
             tokens[idx].start
         };
-
-        let Some(close_idx) = find_matching_rparen(&tokens, idx + 1) else {
-            continue;
-        };
         let call_end = tokens[close_idx].end.saturating_sub(1).max(call_start);
-        let (positional, kwargs) = parse_call_arguments(&tokens[idx + 2..close_idx]);
+
+        let (positional, kwargs) = parse_call_arguments(&tokens, &matching, idx + 2, close_idx);
         calls.push(MesonCall {
             has_receiver,
             name: fn_name.clone(),
@@ -506,66 +561,81 @@ fn parse_meson_calls(source: &str) -> Vec<MesonCall> {
     calls
 }
 
-fn find_matching_rparen(tokens: &[Token], lparen_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (offset, tok) in tokens[lparen_idx..].iter().enumerate() {
-        match tok.kind {
-            TokenKind::LParen => depth += 1,
-            TokenKind::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(lparen_idx + offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn parse_call_arguments(slice: &[Token]) -> (Vec<MesonExpr>, BTreeMap<String, MesonExpr>) {
+fn parse_call_arguments(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    start_idx: usize,
+    end_idx: usize,
+) -> (Vec<MesonExpr>, BTreeMap<String, MesonExpr>) {
     let mut positional = Vec::new();
     let mut kwargs = BTreeMap::new();
 
-    for seg in split_top_level_commas(slice) {
-        if seg.is_empty() {
+    for (seg_start, seg_end) in split_top_level_ranges(tokens, matching, start_idx, end_idx) {
+        if seg_start >= seg_end {
             continue;
         }
-        if seg.len() >= 2
-            && let TokenKind::Ident(ref key) = seg[0].kind
-            && matches!(seg[1].kind, TokenKind::Colon)
+        if seg_end - seg_start >= 2
+            && let TokenKind::Ident(ref key) = tokens[seg_start].kind
+            && matches!(tokens[seg_start + 1].kind, TokenKind::Colon)
         {
-            kwargs.insert(key.clone(), parse_expr(&seg[2..]));
+            kwargs.insert(
+                key.clone(),
+                parse_expr(tokens, matching, seg_start + 2, seg_end, 0),
+            );
         } else {
-            positional.push(parse_expr(seg));
+            positional.push(parse_expr(tokens, matching, seg_start, seg_end, 0));
         }
     }
 
     (positional, kwargs)
 }
 
-fn split_top_level_commas(slice: &[Token]) -> Vec<&[Token]> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, tok) in slice.iter().enumerate() {
-        match tok.kind {
-            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                depth = depth.saturating_sub(1);
+/// Splits `tokens[start_idx..end_idx]` on top-level commas, jumping over nested
+/// `(…)`, `[…]`, and `{…}` blocks in `O(1)` via `matching`.
+fn split_top_level_ranges(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    start_idx: usize,
+    end_idx: usize,
+) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut seg_start = start_idx;
+    let mut idx = start_idx;
+
+    while idx < end_idx {
+        match tokens[idx].kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                if let Some(close) = matching[idx]
+                    && close < end_idx
+                {
+                    idx = close + 1;
+                    continue;
+                }
+                idx += 1;
             }
-            TokenKind::Comma if depth == 0 => {
-                parts.push(&slice[start..idx]);
-                start = idx + 1;
+            TokenKind::Comma => {
+                ranges.push((seg_start, idx));
+                seg_start = idx + 1;
+                idx += 1;
             }
-            _ => {}
+            _ => idx += 1,
         }
     }
-    parts.push(&slice[start..]);
-    parts
+    ranges.push((seg_start, end_idx));
+    ranges
 }
 
-fn parse_expr(slice: &[Token]) -> MesonExpr {
+fn parse_expr(
+    tokens: &[Token],
+    matching: &[Option<usize>],
+    start_idx: usize,
+    end_idx: usize,
+    depth: usize,
+) -> MesonExpr {
+    if depth > MAX_EXPR_DEPTH || start_idx >= end_idx {
+        return MesonExpr::Other;
+    }
+    let slice = &tokens[start_idx..end_idx];
     match slice {
         [
             Token {
@@ -585,21 +655,13 @@ fn parse_expr(slice: &[Token]) -> MesonExpr {
                 ..
             },
         ] if id == "false" => MesonExpr::Bool(false),
-        [
-            Token {
-                kind: TokenKind::LBracket,
-                ..
-            },
-            inner @ ..,
-            Token {
-                kind: TokenKind::RBracket,
-                ..
-            },
-        ] => {
-            let items = split_top_level_commas(inner)
+        _ if matches!(tokens[start_idx].kind, TokenKind::LBracket)
+            && matching[start_idx] == Some(end_idx - 1) =>
+        {
+            let items = split_top_level_ranges(tokens, matching, start_idx + 1, end_idx - 1)
                 .into_iter()
-                .filter(|seg| !seg.is_empty())
-                .map(parse_expr)
+                .filter(|(s, e)| s < e)
+                .map(|(s, e)| parse_expr(tokens, matching, s, e, depth + 1))
                 .collect();
             MesonExpr::List(items)
         }
@@ -622,6 +684,7 @@ zlib_dep = dependency('zlib', version : '>= 1.2.8', required : true)
 glib_dep = dependency('glib-2.0', version : ['>= 2.56.0', '< 3.0.0'])
 cmake_dep = dependency('fmt', method : 'cmake')
 threads_dep = dependency('threads')
+bogus_pc = dependency('evil.pc')
 math_lib = cc.find_library('m', has_headers : ['math.h'])
 py = find_program('python3', native : true)
 cc.check_header('sys/epoll.h')
@@ -631,7 +694,11 @@ cc.check_header('sys/epoll.h')
         assert_eq!(proj.version.as_deref(), Some("0.9.2"));
 
         let findings = scan_meson(meson);
-        assert!(!findings.iter().any(|f| f.name == "commented_out"));
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.name == "commented_out" || f.name == "evil.pc")
+        );
         assert!(findings.iter().any(|f| {
             f.kind == RequirementKind::PkgConfig
                 && f.name == "zlib"
@@ -679,6 +746,19 @@ cc.check_header('sys/epoll.h')
             findings
                 .iter()
                 .any(|f| f.kind == RequirementKind::Tool && f.name == "python3")
+        );
+    }
+
+    #[test]
+    fn deeply_nested_unterminated_calls_finish_in_linear_time() {
+        let start = std::time::Instant::now();
+        let nested = format!("{}dependency('zlib')", "a(".repeat(60_000));
+        let findings = scan_meson(&nested);
+        assert!(findings.iter().any(|f| f.name == "zlib"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "expected O(N) Meson scan, took {:?}",
+            start.elapsed()
         );
     }
 }

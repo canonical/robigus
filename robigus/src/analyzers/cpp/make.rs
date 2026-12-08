@@ -7,7 +7,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{
-    MAX_FINDINGS_PER_FILE, RawFinding, is_valid_dep_token, parse_version_spec, split_pkg_spec,
+    MAX_FINDINGS_PER_FILE, RawFinding, is_valid_dep_token, is_valid_pkg_config_module,
+    parse_version_spec, split_pkg_spec,
 };
 use crate::model::{DependencyKind, RequirementKind, VersionConstraint};
 
@@ -27,6 +28,20 @@ static PKG_CONFIG_CMD_RE: LazyLock<Regex> = LazyLock::new(|| {
 static LOCAL_LIB_TARGET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:[\w./-]+/)?lib([A-Za-z0-9_+.-]+)\.(?:a|so(?:\.[0-9]+)*)\s*:")
         .expect("static regex is valid")
+});
+
+static LINKER_VAR_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:export\s+|override\s+)*(?:[A-Za-z0-9_]*_)?(?:LDLIBS|LDFLAGS|LIBS|LDADD|LIBADD)\s*(?:\+|:|\?|!)?=",
+    )
+    .expect("static regex is valid")
+});
+
+static COMPILER_DRIVER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[\s;|&`(])(?:\$\((?:CC|CXX|LD|LINK|FC)\)|\$\{(?:CC|CXX|LD|LINK|FC)\}|(?:[A-Za-z0-9_.-]+-)?(?:gcc|g\+\+|clang|clang\+\+|cc|c\+\+|ld|lld|libtool)\b)",
+    )
+    .expect("static regex is valid")
 });
 
 /// Scans a `Makefile` / `GNUmakefile` / `makefile` for `-l` link flags and
@@ -85,51 +100,130 @@ pub(super) fn scan_shell_or_make_lines(source: &str, label: &str) -> Vec<RawFind
             }
         }
 
-        for cap in LINK_FLAG_RE.captures_iter(&line) {
-            let Some(lib_match) = cap.get(1) else {
-                continue;
-            };
-            // Ensure the match isn't immediately followed by `$(...)` or `${...}`
-            // (e.g. `-l$(FOO)` or `-lfoo$(SUFFIX)`).
-            let after = &line[lib_match.end()..];
-            if after.starts_with('$') {
-                continue;
+        // Only scan `-l<lib>` / `-pthread` on linker variable assignments or
+        // compiler/linker command segments so shell utilities like `ls -la`,
+        // `grep -lr`, or `wc -l` never produce false-positive sonames.
+        for segment in link_candidate_segments(&line) {
+            for cap in LINK_FLAG_RE.captures_iter(segment) {
+                let Some(lib_match) = cap.get(1) else {
+                    continue;
+                };
+                let after = &segment[lib_match.end()..];
+                if after.starts_with('$') {
+                    continue;
+                }
+                let raw_lib = lib_match.as_str();
+                // Autoconf's own generic boilerplate tests `-lc`; ignore bare `c`
+                // inside standalone `configure` scripts unless explicitly linked in Make.
+                if label == "configure" && raw_lib == "c" {
+                    continue;
+                }
+                let lib = strip_lib_filename(raw_lib).unwrap_or(raw_lib);
+                if is_valid_dep_token(lib) && !local_libs.contains(lib) {
+                    push_bounded(
+                        &mut findings,
+                        RawFinding {
+                            start_line,
+                            end_line,
+                            kind: RequirementKind::Soname,
+                            name: lib.to_string(),
+                            version_req: None,
+                            dep_kinds: BTreeSet::from([DependencyKind::Normal]),
+                            detail: format!("-l{raw_lib} link flag in {label}"),
+                        },
+                    );
+                }
             }
-            let raw_lib = lib_match.as_str();
-            let lib = strip_lib_filename(raw_lib).unwrap_or(raw_lib);
-            if is_valid_dep_token(lib) && !local_libs.contains(lib) {
+
+            if PTHREAD_FLAG_RE.is_match(segment) {
                 push_bounded(
                     &mut findings,
                     RawFinding {
                         start_line,
                         end_line,
                         kind: RequirementKind::Soname,
-                        name: lib.to_string(),
+                        name: "pthread".to_string(),
                         version_req: None,
                         dep_kinds: BTreeSet::from([DependencyKind::Normal]),
-                        detail: format!("-l{raw_lib} link flag in {label}"),
+                        detail: format!("-pthread flag in {label}"),
                     },
                 );
             }
         }
-
-        if PTHREAD_FLAG_RE.is_match(&line) {
-            push_bounded(
-                &mut findings,
-                RawFinding {
-                    start_line,
-                    end_line,
-                    kind: RequirementKind::Soname,
-                    name: "pthread".to_string(),
-                    version_req: None,
-                    dep_kinds: BTreeSet::from([DependencyKind::Normal]),
-                    detail: format!("-pthread flag in {label}"),
-                },
-            );
-        }
     }
 
     findings
+}
+
+/// Returns slices of `line` that occur in a linker variable assignment or a
+/// compiler/linker command invocation, excluding non-linker shell utilities
+/// (`ls -la`, `grep -lr`, `wc -l`, `ulimit -l`, etc.).
+fn link_candidate_segments(line: &str) -> Vec<&str> {
+    if LINKER_VAR_ASSIGN_RE.is_match(line) {
+        return vec![line];
+    }
+
+    let mut out = Vec::new();
+    for seg in line.split([';', '|']) {
+        for sub in seg.split("&&") {
+            let trimmed = sub.trim_start_matches(['\t', ' ', '@', '-']);
+            if trimmed.is_empty() || starts_with_non_linker_utility(trimmed) {
+                continue;
+            }
+            if COMPILER_DRIVER_RE.is_match(trimmed)
+                || LINKER_VAR_ASSIGN_RE.is_match(trimmed)
+                || trimmed.contains("-Wl,")
+                || trimmed.contains("-shared")
+            {
+                out.push(trimmed);
+            }
+        }
+    }
+    out
+}
+
+fn starts_with_non_linker_utility(cmd: &str) -> bool {
+    let Some(first) = cmd.split_whitespace().next() else {
+        return false;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    matches!(
+        base,
+        "ls" | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "find"
+            | "sed"
+            | "awk"
+            | "wc"
+            | "head"
+            | "tail"
+            | "sort"
+            | "cut"
+            | "tr"
+            | "chmod"
+            | "chown"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "ln"
+            | "mkdir"
+            | "rmdir"
+            | "install"
+            | "tar"
+            | "gzip"
+            | "xz"
+            | "git"
+            | "echo"
+            | "printf"
+            | "test"
+            | "ulimit"
+            | "uname"
+            | "date"
+            | "cat"
+            | "touch"
+    )
 }
 
 fn strip_lib_filename(item: &str) -> Option<&str> {
@@ -140,7 +234,6 @@ fn strip_lib_filename(item: &str) -> Option<&str> {
 }
 
 fn parse_pkg_config_cli_args(raw_args: &str) -> Vec<(String, Option<VersionConstraint>)> {
-    // Stop at shell command separators (`;`, `|`, `&&`, `||`, `2>`).
     let truncated = raw_args
         .split([';', '|'])
         .next()
@@ -208,13 +301,12 @@ fn parse_pkg_config_cli_args(raw_args: &str) -> Vec<(String, Option<VersionConst
             continue;
         }
 
-        // Handle split `zlib >= 1.2` across unquoted/quoted tokens.
         if i + 2 < tokens.len()
             && matches!(
                 tokens[i + 1].as_str(),
                 ">=" | "<=" | "=" | "==" | ">" | "<" | ">>" | "<<"
             )
-            && is_valid_dep_token(tok)
+            && is_valid_pkg_config_module(tok)
         {
             let req = parse_version_spec(&tokens[i + 1], &tokens[i + 2]);
             out.push((tok.to_string(), req));
@@ -223,14 +315,13 @@ fn parse_pkg_config_cli_args(raw_args: &str) -> Vec<(String, Option<VersionConst
             continue;
         }
 
-        // Quoted `'zlib >= 1.2 libpng'` may hold multiple specs in one token.
         let sub_tokens: Vec<&str> = tok.split_whitespace().collect();
         if sub_tokens.len() >= 3
             && matches!(
                 sub_tokens[1],
                 ">=" | "<=" | "=" | "==" | ">" | "<" | ">>" | "<<"
             )
-            && is_valid_dep_token(sub_tokens[0])
+            && is_valid_pkg_config_module(sub_tokens[0])
         {
             let req = parse_version_spec(sub_tokens[1], sub_tokens[2]);
             out.push((sub_tokens[0].to_string(), req));
@@ -240,7 +331,9 @@ fn parse_pkg_config_cli_args(raw_args: &str) -> Vec<(String, Option<VersionConst
         }
 
         for piece in sub_tokens {
-            if let Some((module, inline_req)) = split_pkg_spec(piece) {
+            if let Some((module, inline_req)) = split_pkg_spec(piece)
+                && is_valid_pkg_config_module(&module)
+            {
                 let req = inline_req.or_else(|| {
                     pending_version
                         .take()
@@ -387,11 +480,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_make_link_flags_continuations_and_pkg_config_invocations() {
+    fn parses_make_link_flags_ignores_shell_utilities_and_parses_pkg_config() {
         let makefile = r#"
 # LDLIBS = -lcommented
 PKG_CONFIG ?= pkg-config
-CFLAGS := $(shell $(PKG_CONFIG) --cflags 'zlib >= 1.2' libpng16)
+CFLAGS := $(shell $(PKG_CONFIG) --cflags 'zlib >= 1.2' libpng16 evil.pc)
 LDFLAGS := `pkg-config --atleast-version=3.0 --libs openssl`
 LDLIBS = -lm \
          -ldl \
@@ -401,15 +494,20 @@ LDLIBS = -lm \
 libinternal_util.a: util.o
 	ar rcs $@ $^
 
+check-files:
+	ls -la src/
+	grep -lr "TODO" src/ | wc -l
+
 app: main.o libinternal_util.a
-	$(CC) $(CFLAGS) -o $@ main.o $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ main.o $(LDFLAGS) $(LDLIBS) -llzma
 "#;
         let findings = scan_makefile(makefile, "Makefile");
-        assert!(
-            !findings.iter().any(|f| f.name == "commented"
-                || f.name == "internal_util"
-                || f.name.contains('$'))
-        );
+        assert!(!findings.iter().any(|f| {
+            matches!(
+                f.name.as_str(),
+                "commented" | "internal_util" | "a" | "r" | "evil.pc"
+            ) || f.name.contains('$')
+        }));
         assert!(
             findings
                 .iter()
@@ -447,6 +545,11 @@ app: main.o libinternal_util.a
             findings
                 .iter()
                 .any(|f| f.kind == RequirementKind::Soname && f.name == "dl")
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == RequirementKind::Soname && f.name == "lzma")
         );
         assert!(
             findings

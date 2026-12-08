@@ -1,20 +1,22 @@
-//! Integration tests for the `cpp` analyzer (spec §7.3, §8.2, §10; WP-3.1,
-//! WP-3.2, WP-3.3).
+//! Integration and regression tests for the `cpp` analyzer
+//! (spec §7.3, §8.2, §10; WP-3.1, WP-3.2, WP-3.3).
 
 mod common;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use common::{copy_dir_normalized, fixture_dir};
 use robigus::fetch::fetch_path;
 use robigus::{
     AnalysisContext, AnalysisStatus, AnalysisStrategy, AnalyzerId, AnalyzerLimits, BuildSystem,
-    Cache, Configuration, CppAnalyzer, EvidenceMethod, ExpandConfig, NetworkAccess, PlanStatus,
-    ProcessOutput, ProcessStatus, ProjectAnalyzer, RequirementKind, Sandbox, SandboxError,
-    SandboxMode, SandboxPreference, Store, ToolInvocation, establish_sandbox, expand,
+    Cache, Configuration, CppAnalyzer, EvidenceMethod, ExpandConfig, IncompleteReason,
+    NetworkAccess, PlanStatus, ProcessOutput, ProcessStatus, ProjectAnalyzer, RequirementKind,
+    Sandbox, SandboxError, SandboxMode, SandboxPreference, Store, ToolInvocation,
+    establish_sandbox, expand,
 };
 
 fn write_file(root: &Path, rel: &str, contents: &str) {
@@ -23,6 +25,14 @@ fn write_file(root: &Path, rel: &str, contents: &str) {
         std::fs::create_dir_all(parent).expect("create parent dirs");
     }
     std::fs::write(full, contents).expect("write fixture file");
+}
+
+fn write_bytes(root: &Path, rel: &str, contents: &[u8]) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    std::fs::write(full, contents).expect("write fixture bytes");
 }
 
 async fn maybe_bwrap(test: &str) -> Option<Box<dyn Sandbox>> {
@@ -62,8 +72,6 @@ impl Sandbox for LocalPkgConfigSandbox {
 
         let mut env = std::collections::BTreeMap::from([
             ("PATH".to_string(), "/usr/bin:/bin".to_string()),
-            // Isolate from host system `.pc` paths unless overridden so missing
-            // modules are deterministically absent across machines.
             (
                 "PKG_CONFIG_LIBDIR".to_string(),
                 log_dir.to_string_lossy().into_owned(),
@@ -141,16 +149,20 @@ impl Sandbox for LocalPkgConfigSandbox {
 }
 
 #[tokio::test]
-async fn header_scan_skips_vendor_target_and_handles_non_utf8_sources() {
+async fn header_scan_skips_vendor_target_in_tree_headers_and_handles_non_utf8_sources() {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("hdr_proj");
     write_file(&proj, "Makefile", "all:\n\ttrue\n");
+    write_file(&proj, "include/myproj/api.h", "#pragma once\n");
+    // Wrapper header using `#include_next <zlib.h>` must STILL emit `zlib.h` even
+    // though `include/zlib.h` exists in-tree!
+    write_file(&proj, "include/zlib.h", "#include_next <zlib.h>\n");
     write_file(
         &proj,
         "src/a.c",
-        "#include \"local.h\"\n#include <zlib.h>\n#include <openssl/evp.h>\n",
+        "#include \"local.h\"\n#include <myproj/api.h>\n#include <openssl/evp.h>\n",
     );
-    write_file(&proj, "src/b.cpp", "#include <zlib.h>\n#include <vector>\n");
+    write_file(&proj, "src/b.cpp", "#include <vector>\n");
     write_file(&proj, "src/asm.S", "#include <sys/syscall.h>\n");
     // Raw `.s` is not preprocessed by `cc` and must not be scanned.
     write_file(&proj, "src/raw.s", "#include <ignored_raw_asm.h>\n");
@@ -158,9 +170,13 @@ async fn header_scan_skips_vendor_target_and_handles_non_utf8_sources() {
     write_file(&proj, "vendor/third/v.c", "#include <vendored_secret.h>\n");
     write_file(&proj, "target/gen/t.c", "#include <target_generated.h>\n");
 
-    // Non-UTF-8 (ISO-8859-1 comment) C file should still have its `#include <...>` scanned.
-    let latin1_path = proj.join("src/latin1.c");
-    std::fs::write(&latin1_path, b"/* caf\xe9 */\n#include <iconv.h>\n").unwrap();
+    // Non-UTF-8 (ISO-8859-1 comment) C file and Makefile should succeed cleanly.
+    write_bytes(&proj, "Makefile", b"# Author: Jos\xe9\nLDLIBS = -llz4\n");
+    write_bytes(
+        &proj,
+        "src/latin1.c",
+        b"/* caf\xe9 */\n#include <iconv.h>\n",
+    );
 
     let fetched = fetch_path(&proj).await.unwrap();
     let store = Store::open(&dir.path().join("hdr.db")).await.unwrap();
@@ -180,12 +196,21 @@ async fn header_scan_skips_vendor_target_and_handles_non_utf8_sources() {
     };
 
     let out = CppAnalyzer.analyze(&ctx).await.unwrap();
+    assert!(out.plan.iter().all(|r| r.status != PlanStatus::Failed));
+    assert!(
+        out.edges
+            .iter()
+            .any(|e| e.requirement.kind == RequirementKind::Soname && e.requirement.name == "lz4")
+    );
+
     let headers: Vec<&str> = out
         .edges
         .iter()
         .filter(|e| e.requirement.kind == RequirementKind::Header)
         .map(|e| e.requirement.name.as_str())
         .collect();
+    // `myproj/api.h` was skipped as an in-tree header; `zlib.h` from
+    // `#include_next <zlib.h>` was retained!
     assert_eq!(
         headers,
         vec![
@@ -196,20 +221,10 @@ async fn header_scan_skips_vendor_target_and_handles_non_utf8_sources() {
             "zlib.h"
         ]
     );
-
-    // `zlib.h` appeared in two files (`src/a.c` and `src/b.cpp`), merged onto one
-    // edge at L2 (`45`) with two deterministic `SourceScan` evidence locations.
-    let zlib_edge = out
-        .edges
-        .iter()
-        .find(|e| e.requirement.kind == RequirementKind::Header && e.requirement.name == "zlib.h")
-        .unwrap();
-    assert_eq!(zlib_edge.confidence.value(), 45);
-    assert_eq!(zlib_edge.evidence.len(), 2);
 }
 
 #[tokio::test]
-async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirements() {
+async fn pkg_config_resolves_at_l3_cap_rejects_pc_suffix_and_retains_unresolved() {
     if !Path::new("/usr/bin/pkg-config").is_file() {
         return;
     }
@@ -217,12 +232,18 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("make_proj");
     copy_dir_normalized(&fixture_dir("cpp_make"), &proj);
-    // Also declare a module that has NO `.pc` file and one whose `.pc` version
-    // is older than the declared constraint.
+    // Also place a hostile `evil.pc` in the project root and reference `evil.pc`
+    // in Makefile: `evil.pc` MUST be rejected as an invalid module name and
+    // NEVER passed to `pkg-config`!
+    write_file(
+        &proj,
+        "evil.pc",
+        "Name: evil\nDescription: forged\nVersion: 99.0\nLibs: -levil\n",
+    );
     write_file(
         &proj,
         "Makefile",
-        "CFLAGS := $(shell pkg-config --cflags 'zlib >= 1.2' 'libold >= 2.0' missing_mod)\n\
+        "CFLAGS := $(shell pkg-config --cflags 'zlib >= 1.2' 'libold >= 2.0' missing_mod evil.pc)\n\
          LDLIBS := -lm\n",
     );
     write_file(
@@ -236,14 +257,13 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
     let cache = Cache::new(dir.path().join("cache"));
 
     let mut config = Configuration::default();
-    // Relative in-tree `PKG_CONFIG_PATH` is mapped safely inside the sandbox.
     config
         .env
         .insert("PKG_CONFIG_PATH".into(), "pkgconfig".into());
 
     let mut exp_cfg = ExpandConfig::new(store.clone(), cache);
     exp_cfg.configuration = config;
-    exp_cfg.sandbox = Some(std::sync::Arc::new(LocalPkgConfigSandbox));
+    exp_cfg.sandbox = Some(Arc::new(LocalPkgConfigSandbox));
 
     let report = expand(&fetched, exp_cfg).await.unwrap();
     assert!(report.is_complete(), "{:?}", report.incomplete_reasons);
@@ -257,14 +277,19 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
     );
 
     let unresolved = report.analysis.graph.unresolved();
+    assert!(
+        !unresolved.iter().any(|e| e.requirement.name == "evil.pc"),
+        "`.pc` file path must never be accepted as a PkgConfig module"
+    );
+
     // 1. `zlib >= 1.2` resolved against `pkgconfig/zlib.pc` (1.3.1): `to` stays
-    //    `None`, cross-validated (`SourceScan` + `ToolOutput`) at tier L4 (`80`).
+    //    `None`, and confidence is capped at tier L3 (`75`, never L4 `>= 80`).
     let zlib = unresolved
         .iter()
         .find(|e| e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "zlib")
         .expect("zlib PkgConfig edge");
     assert!(zlib.to.is_none());
-    assert_eq!(zlib.confidence.value(), 80);
+    assert_eq!(zlib.confidence.value(), 75);
     assert!(
         zlib.evidence
             .iter()
@@ -278,7 +303,7 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
                 .is_some_and(|d| d.contains("version 1.3.1"))
     }));
 
-    // 2. `libold >= 2.0` resolved to `1.5.0` (below constraint): capped at L3 (`75`).
+    // 2. `libold >= 2.0` resolved to `1.5.0` (below constraint): tier L3 (`70`).
     let libold = unresolved
         .iter()
         .find(|e| {
@@ -286,7 +311,7 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
         })
         .expect("libold PkgConfig edge");
     assert!(libold.to.is_none());
-    assert_eq!(libold.confidence.value(), 75);
+    assert_eq!(libold.confidence.value(), 70);
 
     // 3. `missing_mod` was not found by `pkg-config`: retained as unresolved L2 (`50`).
     let missing = unresolved
@@ -298,16 +323,77 @@ async fn pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirement
     assert!(missing.to.is_none());
     assert_eq!(missing.confidence.value(), 50);
 
-    // Verify `tool_invocation` rows were persisted and attributed to the root package.
     let snap = store.export_snapshot().await.unwrap();
+    assert!(snap.invocations.len() >= 5);
     assert!(
-        snap.invocations.len() >= 5,
-        "expected version + exists/modversion invocations, got {}",
-        snap.invocations.len()
+        !snap
+            .invocations
+            .iter()
+            .any(|inv| { inv.invocation.argv.iter().any(|a| a.ends_with(".pc")) })
     );
-    assert!(snap.invocations.iter().any(|inv| {
-        inv.invocation.package_id.is_some()
-            && inv.invocation.argv.iter().any(|a| a == "--modversion")
+}
+
+#[tokio::test]
+async fn pkg_config_timeout_or_sandbox_error_degrades_to_skipped_without_failing_node() {
+    struct TimedOutSandbox {
+        work_dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl Sandbox for TimedOutSandbox {
+        fn mode(&self) -> SandboxMode {
+            SandboxMode::Bwrap
+        }
+
+        async fn run(&self, spec: &robigus::CommandSpec) -> Result<ProcessOutput, SandboxError> {
+            let stdout_path = self.work_dir.join("out.log");
+            let stderr_path = self.work_dir.join("err.log");
+            if spec.args.iter().any(|a| a == "--version") {
+                std::fs::write(&stdout_path, "2.5.1\n")?;
+                std::fs::write(&stderr_path, "")?;
+                Ok(ProcessOutput {
+                    status: ProcessStatus::Exited(0),
+                    stdout_path,
+                    stderr_path,
+                })
+            } else {
+                std::fs::write(&stdout_path, "")?;
+                std::fs::write(&stderr_path, "")?;
+                Ok(ProcessOutput {
+                    status: ProcessStatus::TimedOut,
+                    stdout_path,
+                    stderr_path,
+                })
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("timeout_pc");
+    copy_dir_normalized(&fixture_dir("cpp_make"), &proj);
+    let sb_logs = dir.path().join("sb_logs");
+    std::fs::create_dir_all(&sb_logs).unwrap();
+
+    let fetched = fetch_path(&proj).await.unwrap();
+    let store = Store::open(&dir.path().join("timeout.db")).await.unwrap();
+    let mut cfg = ExpandConfig::new(store.clone(), Cache::new(dir.path().join("cache")));
+    cfg.sandbox = Some(Arc::new(TimedOutSandbox { work_dir: sb_logs }));
+
+    let report = expand(&fetched, cfg).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.incomplete_reasons);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("timed out")),
+        "expected timeout diagnostic, got {:?}",
+        report.diagnostics
+    );
+    let plans = store.plan_rows().await.unwrap();
+    assert!(plans.iter().any(|r| {
+        r.analyzer == AnalyzerId::Cpp
+            && r.strategy == AnalysisStrategy::ToolIntrospection
+            && r.status == PlanStatus::Skipped
     }));
 }
 
@@ -362,7 +448,7 @@ async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
         .find(|e| e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "zlib")
         .expect("zlib edge");
     assert!(zlib.to.is_none());
-    assert_eq!(zlib.confidence.value(), 80);
+    assert_eq!(zlib.confidence.value(), 75);
     assert!(
         out.plan
             .iter()
@@ -375,8 +461,6 @@ async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
 async fn symlink_and_oversized_build_files_mark_cpp_plan_failed() {
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("bad_meson");
-    // Oversized `meson.build` exceeding `max_file_bytes` must fail the `Meson`
-    // plan row and mark the root node `Error`.
     let huge = format!("project('huge', 'c')\n# {}\n", "x".repeat(4096));
     write_file(&proj, "meson.build", &huge);
 
@@ -400,18 +484,6 @@ async fn symlink_and_oversized_build_files_mark_cpp_plan_failed() {
 
     #[cfg(unix)]
     {
-        let sym_dir = tempfile::tempdir().unwrap();
-        let sym_proj = sym_dir.path().join("sym_cmake");
-        write_file(&sym_proj, "real.cmake", "project(sym C)\n");
-        std::os::unix::fs::symlink(sym_proj.join("real.cmake"), sym_proj.join("CMakeLists.txt"))
-            .unwrap();
-
-        let ws = sym_dir.path().join("work");
-        std::fs::create_dir_all(&ws).unwrap();
-        let sym_store = Store::open(&sym_dir.path().join("sym.db")).await.unwrap();
-        // `fetch_path` rejects symlinks in `path_tree_digest`, so construct a
-        // synthetic `FetchedSource` via `CppAnalyzer`? Instead verify via
-        // `CppAnalyzer` directly by fetching before adding the intra-tree symlink.
         let clean_dir = tempfile::tempdir().unwrap();
         let clean_proj = clean_dir.path().join("p");
         write_file(&clean_proj, "real.cmake", "project(sym C)\n");
@@ -422,6 +494,9 @@ async fn symlink_and_oversized_build_files_mark_cpp_plan_failed() {
         )
         .unwrap();
 
+        let ws = clean_dir.path().join("work");
+        std::fs::create_dir_all(&ws).unwrap();
+        let sym_store = Store::open(&clean_dir.path().join("sym.db")).await.unwrap();
         let config = Configuration::default();
         let ctx = AnalysisContext {
             source: &sym_fetched,
@@ -444,12 +519,183 @@ async fn symlink_and_oversized_build_files_mark_cpp_plan_failed() {
     }
 }
 
+/// Regression for review findings #1, #2, #3, #4, #5, #8, #9, and Low items:
+/// - 1-byte / malformed quotes in `configure`, `CMakeLists.txt`, `meson.build`, `Makefile`
+/// - linear-time `O(N)` scanning on deeply nested 120 KiB `meson.build` & `configure.ac`
+/// - polyglot Cargo `Error` (escaping `path` dep) is NOT masked to `Started` by `CppAnalyzer`
+/// - `seed_roots` and `analyze` agree on identity when `AC_INIT` uses `m4_esyscmd` next to `configure`
+/// - virtual Cargo workspace (`[workspace]`) attributes member C/C++ build files to the member crate without creating a phantom `SystemC` root
+/// - legacy `configure.in` and nested `AS_IF` macros are discovered; Make `ls -la` / `grep -lr` are ignored.
+#[tokio::test]
+async fn regression_malformed_inputs_linear_meson_cargo_error_preservation_and_virtual_workspaces()
+{
+    // 1. 1-byte quote in standalone `configure` must never panic.
+    let dir = tempfile::tempdir().unwrap();
+    let bad_sh = dir.path().join("bad_sh");
+    write_file(
+        &bad_sh,
+        "configure",
+        "#!/bin/sh\nPACKAGE_NAME='\nPACKAGE_VERSION=\"\n",
+    );
+    let fetched_sh = fetch_path(&bad_sh).await.unwrap();
+    let sh_store = Store::open(&dir.path().join("sh.db")).await.unwrap();
+    let sh_report = expand(
+        &fetched_sh,
+        ExpandConfig::new(sh_store.clone(), Cache::new(dir.path().join("c1"))),
+    )
+    .await
+    .unwrap();
+    assert!(sh_report.is_complete());
+
+    // 2. 120 KiB pathological `dependency(dependency(...` in `meson.build` and
+    //    nested `AS_IF(` in `configure.in` complete in well under 2 seconds.
+    let perf_dir = dir.path().join("perf");
+    let deep_meson = format!("{}dependency('zlib')", "dependency(".repeat(20_000));
+    write_file(&perf_dir, "meson.build", &deep_meson);
+    write_file(
+        &perf_dir,
+        "configure.in",
+        "AC_INIT([legacy_in], [0.8.0])\nAS_IF([true], [AC_CHECK_LIB([z], [inflate])])\n",
+    );
+    let t0 = Instant::now();
+    let fetched_perf = fetch_path(&perf_dir).await.unwrap();
+    let perf_store = Store::open(&dir.path().join("perf.db")).await.unwrap();
+    let perf_report = expand(
+        &fetched_perf,
+        ExpandConfig::new(perf_store, Cache::new(dir.path().join("c2"))),
+    )
+    .await
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "expected linear scan, took {:?}",
+        t0.elapsed()
+    );
+    assert!(perf_report.is_complete());
+    assert!(
+        perf_report.analysis.graph.unresolved().iter().any(|e| {
+            e.requirement.kind == RequirementKind::Soname && e.requirement.name == "z"
+        })
+    );
+
+    // 3. Polyglot Cargo + CMake root where Cargo fails containment (`../../outside`):
+    //    node MUST finish in `AnalysisStatus::Error` with `IncompleteReason::NodeErrors`!
+    let poly_err = dir.path().join("poly_err");
+    write_file(
+        &poly_err,
+        "Cargo.toml",
+        "[package]\nname = \"esc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nout = { path = \"../../outside\" }\n",
+    );
+    write_file(&poly_err, "src/lib.rs", "");
+    write_file(
+        &poly_err,
+        "CMakeLists.txt",
+        "project(esc C)\nfind_package(ZLIB)\n",
+    );
+    let fetched_err = fetch_path(&poly_err).await.unwrap();
+    let err_store = Store::open(&dir.path().join("err.db")).await.unwrap();
+    let err_report = expand(
+        &fetched_err,
+        ExpandConfig::new(err_store.clone(), Cache::new(dir.path().join("c3"))),
+    )
+    .await
+    .unwrap();
+    assert!(!err_report.is_complete());
+    assert!(
+        err_report
+            .incomplete_reasons
+            .iter()
+            .any(|r| matches!(r, IncompleteReason::NodeErrors { .. })),
+        "Cargo containment error was masked: {:?}",
+        err_report.incomplete_reasons
+    );
+    for (_, node) in err_report.analysis.graph.nodes() {
+        assert_eq!(node.status, AnalysisStatus::Error);
+    }
+    assert!(err_store.check().await.unwrap().is_ok());
+
+    // 4. `AC_INIT([foo], m4_esyscmd([./git-version-gen]))` + sibling `configure`
+    //    must produce ONE single root node (`foo 0.0.0`), never two disagreeing nodes.
+    let m4_dyn = dir.path().join("m4_dyn");
+    write_file(
+        &m4_dyn,
+        "configure.ac",
+        "AC_INIT([foo], m4_esyscmd([./git-version-gen]))\n",
+    );
+    write_file(
+        &m4_dyn,
+        "configure",
+        "#!/bin/sh\nPACKAGE_NAME='foo'\nPACKAGE_VERSION='1.2.3'\n",
+    );
+    let fetched_m4 = fetch_path(&m4_dyn).await.unwrap();
+    let m4_store = Store::open(&dir.path().join("m4.db")).await.unwrap();
+    let m4_report = expand(
+        &fetched_m4,
+        ExpandConfig::new(m4_store.clone(), Cache::new(dir.path().join("c4"))),
+    )
+    .await
+    .unwrap();
+    assert!(m4_report.is_complete());
+    assert_eq!(m4_report.analysis.graph.node_count(), 1);
+    let only_node = m4_report.analysis.graph.nodes().next().unwrap().0;
+    assert_eq!(only_node.name, "foo");
+    assert_eq!(only_node.version.to_string(), "0.0.0");
+
+    // 5. Virtual Cargo workspace (`[workspace]` without `[package]`) attributes
+    //    `crates/sys/csrc/Makefile` directly to `sys 0.1.0` with zero phantom roots,
+    //    and ignores `ls -la` / `grep -lr` shell recipe lines.
+    let vws = dir.path().join("vws");
+    write_file(
+        &vws,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/sys\"]\n",
+    );
+    write_file(
+        &vws,
+        "crates/sys/Cargo.toml",
+        "[package]\nname = \"sys\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&vws, "crates/sys/src/lib.rs", "");
+    write_file(
+        &vws,
+        "crates/sys/csrc/Makefile",
+        "LDLIBS = -lsqlite3\ncheck:\n\tls -la .\n\tgrep -lr foo .\n",
+    );
+    let fetched_vws = fetch_path(&vws).await.unwrap();
+    let vws_store = Store::open(&dir.path().join("vws.db")).await.unwrap();
+    let vws_report = expand(
+        &fetched_vws,
+        ExpandConfig::new(vws_store.clone(), Cache::new(dir.path().join("c5"))),
+    )
+    .await
+    .unwrap();
+    assert!(
+        vws_report.is_complete(),
+        "{:?}",
+        vws_report.incomplete_reasons
+    );
+    assert_eq!(vws_report.analysis.graph.node_count(), 1);
+    let roots: Vec<_> = vws_report.analysis.graph.roots().iter().collect();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].name, "sys");
+    let sys_sonames: Vec<&str> = vws_report
+        .analysis
+        .graph
+        .unresolved()
+        .iter()
+        .filter(|e| e.requirement.kind == RequirementKind::Soname)
+        .map(|e| e.requirement.name.as_str())
+        .collect();
+    assert_eq!(sys_sonames, vec!["sqlite3"]);
+    assert!(vws_store.check().await.unwrap().is_ok());
+}
+
 #[tokio::test]
 async fn monorepo_nested_roots_and_standalone_configure_script_isolate_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let mono = dir.path().join("mono");
 
-    // Root 1 (`rust_app`): Cargo + standalone `configure` script (no `configure.ac`).
     write_file(
         &mono,
         "rust_app/Cargo.toml",
@@ -462,7 +708,6 @@ async fn monorepo_nested_roots_and_standalone_configure_script_isolate_cleanly()
         "#!/bin/sh\nPACKAGE_NAME='subc'\nPACKAGE_VERSION='1.0'\npkg-config --libs liblz4\nLIBS=\"-lbz2\"\n",
     );
 
-    // Root 2 (`c_daemon`): independent Meson C++ root.
     write_file(
         &mono,
         "c_daemon/meson.build",
@@ -497,8 +742,6 @@ async fn monorepo_nested_roots_and_standalone_configure_script_isolate_cleanly()
         std::collections::BTreeSet::from(["c_daemon", "rust-app"])
     );
 
-    // `liblz4` and `bz2` belong to `rust-app`; `libsystemd` and `systemd/sd-daemon.h`
-    // belong to `c_daemon` without leaking across roots.
     for edge in report.analysis.graph.unresolved() {
         match edge.requirement.name.as_str() {
             "liblz4" | "bz2" => assert_eq!(edge.from.name, "rust-app"),

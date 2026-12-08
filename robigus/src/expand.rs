@@ -2077,17 +2077,27 @@ async fn persist_output_with_limits(
             store.upsert_plan_rows(&[fallback]).await?;
         }
 
-        store
-            .update_status(&pkg_id, AnalysisStatus::Started)
-            .await?;
-
         let has_failed = output.plan.iter().any(|r| {
             matches!(&r.subject, PlanSubject::Package(id) if id == &pkg_id)
                 && r.status == PlanStatus::Failed
                 && r.error.is_some()
         });
+
+        // If an earlier analyzer on the same polyglot root already marked
+        // `pkg_id` as `Error`, preserve that `Error` state rather than
+        // resetting it to `Started` when a subsequent analyzer succeeds.
+        if error_nodes.contains(&pkg_id) {
+            locally_analyzed_ok.remove(&pkg_id);
+            continue;
+        }
+
+        store
+            .update_status(&pkg_id, AnalysisStatus::Started)
+            .await?;
+
         if has_failed {
             store.update_status(&pkg_id, AnalysisStatus::Error).await?;
+            locally_analyzed_ok.remove(&pkg_id);
             error_nodes.insert(pkg_id);
         } else {
             locally_analyzed_ok.insert(pkg_id);

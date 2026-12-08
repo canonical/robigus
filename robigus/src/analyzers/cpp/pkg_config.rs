@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 use crate::analyzers::cargo::resolve_contained_path;
-use crate::analyzers::{AnalysisContext, AnalyzerOutput};
+use crate::analyzers::{AnalysisContext, AnalyzerDiagnostic, AnalyzerOutput};
 use crate::credentials::bounded;
 use crate::dpkg::DpkgVersion;
 use crate::error::AnalyzerError;
@@ -19,58 +19,69 @@ use crate::model::{
 use crate::sandbox::{CommandSpec, NetworkAccess, ProcessStatus, Sandbox, SourceMount};
 
 const PKG_CONFIG_BIN: &str = "/usr/bin/pkg-config";
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PKG_CONFIG_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const OUTPUT_LIMIT: u64 = 4_096;
 
-/// Tier L4 confidence when `pkg-config` confirms a `SourceScan`-discovered module
-/// (two independent methods agree: `SourceScan` + `ToolOutput`; spec §5.3).
-const CROSS_VALIDATED_TOOL_CONFIDENCE: Confidence = Confidence::new(80);
+/// Maximum number of distinct `PkgConfig` modules probed per package so a
+/// hostile build file declaring hundreds of modules cannot spawn unbounded
+/// sandbox processes.
+pub(super) const MAX_PKG_CONFIG_PROBES: usize = 64;
 
-/// Tier L3 confidence when `pkg-config` resolves a module whose installed
-/// version does not satisfy the declared version constraint (single-tool finding
-/// without constraint agreement).
-const UNVERIFIED_TOOL_CONFIDENCE: Confidence = Confidence::new(75);
+/// Tier L3 confidence when sandbox `pkg-config` resolves a module and its
+/// installed version satisfies any declared constraint (spec §5.3: sandboxed
+/// tool output is capped at L3 `<= 79` so untrusted in-tree `.pc` files or host
+/// environment differences never self-certify L4).
+const SATISFIED_TOOL_CONFIDENCE: Confidence = Confidence::new(75);
 
-/// Resolves discovered `PkgConfig` modules inside `ctx.sandbox` using
-/// `/usr/bin/pkg-config --exists` and `--modversion`, attaching
-/// [`EvidenceMethod::ToolOutput`] to matching unresolved [`RequirementKind::PkgConfig`]
-/// edges while retaining `to = None` (spec §8.2; WP-3.3).
+/// Tier L3 confidence when sandbox `pkg-config` resolves a module whose
+/// installed version differs from the declared version constraint.
+const UNSATISFIED_TOOL_CONFIDENCE: Confidence = Confidence::new(70);
+
+/// Resolves discovered `PkgConfig` modules for `pkg_ids` inside `ctx.sandbox`
+/// using `/usr/bin/pkg-config --exists` and `--modversion`, attaching tier-L3
+/// [`EvidenceMethod::ToolOutput`] to matching unresolved
+/// [`RequirementKind::PkgConfig`] edges while retaining `to = None`
+/// (spec §8.2; WP-3.3).
 pub(super) async fn resolve_pkg_config_modules(
-    pkg_id: &PackageId,
+    pkg_ids: &BTreeSet<PackageId>,
     canonical_tree_root: &Path,
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
 ) -> Result<(), AnalyzerError> {
-    let modules: BTreeSet<String> = output
-        .edges
-        .iter()
-        .filter(|e| {
-            e.from == *pkg_id
-                && e.to.is_none()
-                && e.requirement.kind == RequirementKind::PkgConfig
-                && super::is_valid_dep_token(&e.requirement.name)
-        })
-        .map(|e| e.requirement.name.clone())
-        .collect();
+    let mut modules_by_pkg: BTreeMap<PackageId, BTreeSet<String>> = BTreeMap::new();
+    for edge in &output.edges {
+        if pkg_ids.contains(&edge.from)
+            && edge.to.is_none()
+            && edge.requirement.kind == RequirementKind::PkgConfig
+            && super::is_valid_pkg_config_module(&edge.requirement.name)
+        {
+            modules_by_pkg
+                .entry(edge.from.clone())
+                .or_default()
+                .insert(edge.requirement.name.clone());
+        }
+    }
 
-    if modules.is_empty() {
+    if modules_by_pkg.is_empty() {
         return Ok(());
     }
 
     let Some(sandbox) = ctx.sandbox else {
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            AnalyzerId::Cpp,
-            AnalysisStrategy::ToolIntrospection,
-            None,
-            PlanStatus::Skipped,
-        );
-        row.detail = Some("offline mode: pkg-config introspection skipped".to_string());
-        output.plan.push(row);
+        for pkg_id in modules_by_pkg.keys() {
+            let mut row = PlanRow::new(
+                PlanSubject::Package(pkg_id.clone()),
+                AnalyzerId::Cpp,
+                AnalysisStrategy::ToolIntrospection,
+                None,
+                PlanStatus::Skipped,
+            );
+            row.detail = Some("offline mode: pkg-config introspection skipped".to_string());
+            output.plan.push(row);
+        }
         return Ok(());
     };
 
-    let probe_timeout = ctx.limits.tool_timeout.min(VERSION_PROBE_TIMEOUT);
+    let probe_timeout = ctx.limits.tool_timeout.min(PKG_CONFIG_PROBE_TIMEOUT);
     let version_spec = CommandSpec {
         program: PathBuf::from(PKG_CONFIG_BIN),
         args: vec!["--version".to_string()],
@@ -87,7 +98,33 @@ pub(super) async fn resolve_pkg_config_modules(
         tool_version: None,
     };
 
-    let version_out = sandbox.run(&version_spec).await?;
+    let version_out = match sandbox.run(&version_spec).await {
+        Ok(out) => out,
+        Err(sandbox_err) => {
+            let reason = format!(
+                "pkg-config introspection skipped ({})",
+                bounded(&sandbox_err.to_string())
+            );
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: ctx.root.to_path_buf(),
+                message: reason.clone(),
+            });
+            for pkg_id in modules_by_pkg.keys() {
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(pkg_id.clone()),
+                    AnalyzerId::Cpp,
+                    AnalysisStrategy::ToolIntrospection,
+                    None,
+                    PlanStatus::Skipped,
+                );
+                row.attempts = 1;
+                row.detail = Some(reason.clone());
+                output.plan.push(row);
+            }
+            return Ok(());
+        }
+    };
+
     let tool_version = match version_out.status {
         ProcessStatus::Exited(0) => {
             let ver = read_trimmed_capped(&version_out.stdout_path, OUTPUT_LIMIT).await;
@@ -101,160 +138,199 @@ pub(super) async fn resolve_pkg_config_modules(
                 None
             }
         }
-        // Exit 127 from the sandbox shell indicates `/usr/bin/pkg-config` is
-        // not installed on the host runtime; skip cleanly rather than failing.
         ProcessStatus::Exited(127) => {
+            for pkg_id in modules_by_pkg.keys() {
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(pkg_id.clone()),
+                    AnalyzerId::Cpp,
+                    AnalysisStrategy::ToolIntrospection,
+                    None,
+                    PlanStatus::Skipped,
+                );
+                row.attempts = 1;
+                row.detail = Some(format!(
+                    "{PKG_CONFIG_BIN} is not installed in the sandbox runtime"
+                ));
+                output.plan.push(row);
+            }
+            return Ok(());
+        }
+        other => {
+            let stderr = read_trimmed_capped(&version_out.stderr_path, OUTPUT_LIMIT).await;
+            let reason =
+                format_status_failure("pkg-config --version", other, probe_timeout, &stderr);
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: ctx.root.to_path_buf(),
+                message: reason.clone(),
+            });
+            for pkg_id in modules_by_pkg.keys() {
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(pkg_id.clone()),
+                    AnalyzerId::Cpp,
+                    AnalysisStrategy::ToolIntrospection,
+                    None,
+                    PlanStatus::Skipped,
+                );
+                row.attempts = 1;
+                row.detail = Some(reason.clone());
+                output.plan.push(row);
+            }
+            return Ok(());
+        }
+    };
+
+    let env = build_pkg_config_env(sandbox, canonical_tree_root, &ctx.source.tree, ctx);
+
+    for (pkg_id, all_modules) in modules_by_pkg {
+        let attributed_pkg = match ctx.store.contains_package(&pkg_id).await {
+            Ok(true) => Some(pkg_id.clone()),
+            Ok(false) => None,
+            Err(error) => return Err(crate::sandbox::SandboxError::Store(error).into()),
+        };
+
+        if all_modules.len() > MAX_PKG_CONFIG_PROBES {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: ctx.root.to_path_buf(),
+                message: format!(
+                    "package '{pkg_id}' declares {} pkg-config modules; probing capped at {MAX_PKG_CONFIG_PROBES}",
+                    all_modules.len()
+                ),
+            });
+        }
+
+        let capped_modules: Vec<&String> = all_modules.iter().take(MAX_PKG_CONFIG_PROBES).collect();
+        let mut resolved_count = 0usize;
+        let mut missing_count = 0usize;
+        let mut aborted_reason: Option<String> = None;
+
+        for module in &capped_modules {
+            let exists_spec = CommandSpec {
+                program: PathBuf::from(PKG_CONFIG_BIN),
+                args: vec!["--exists".to_string(), "--".to_string(), (*module).clone()],
+                source: ctx.source.tree.clone(),
+                source_mount: SourceMount::ReadOnly,
+                source_subdir: PathBuf::new(),
+                env: env.clone(),
+                timeout: probe_timeout,
+                network: NetworkAccess::Offline,
+                workspace: ctx.workspace.to_path_buf(),
+                log_dir: PathBuf::from("cpp/pkg-config"),
+                store: ctx.store.clone(),
+                package_id: attributed_pkg.clone(),
+                tool_version: tool_version.clone(),
+            };
+            let exists_out = match sandbox.run(&exists_spec).await {
+                Ok(out) => out,
+                Err(err) => {
+                    aborted_reason = Some(format!(
+                        "pkg-config --exists {module} failed ({})",
+                        bounded(&err.to_string())
+                    ));
+                    break;
+                }
+            };
+            match exists_out.status {
+                ProcessStatus::Exited(0) => {}
+                ProcessStatus::Exited(_) => {
+                    missing_count += 1;
+                    continue;
+                }
+                other => {
+                    let stderr = read_trimmed_capped(&exists_out.stderr_path, OUTPUT_LIMIT).await;
+                    aborted_reason = Some(format_status_failure(
+                        &format!("pkg-config --exists {module}"),
+                        other,
+                        probe_timeout,
+                        &stderr,
+                    ));
+                    break;
+                }
+            }
+
+            let modver_spec = CommandSpec {
+                program: PathBuf::from(PKG_CONFIG_BIN),
+                args: vec![
+                    "--modversion".to_string(),
+                    "--".to_string(),
+                    (*module).clone(),
+                ],
+                source: ctx.source.tree.clone(),
+                source_mount: SourceMount::ReadOnly,
+                source_subdir: PathBuf::new(),
+                env: env.clone(),
+                timeout: probe_timeout,
+                network: NetworkAccess::Offline,
+                workspace: ctx.workspace.to_path_buf(),
+                log_dir: PathBuf::from("cpp/pkg-config"),
+                store: ctx.store.clone(),
+                package_id: attributed_pkg.clone(),
+                tool_version: tool_version.clone(),
+            };
+            let modver_out = match sandbox.run(&modver_spec).await {
+                Ok(out) => out,
+                Err(err) => {
+                    aborted_reason = Some(format!(
+                        "pkg-config --modversion {module} failed ({})",
+                        bounded(&err.to_string())
+                    ));
+                    break;
+                }
+            };
+            match modver_out.status {
+                ProcessStatus::Exited(0) => {
+                    let raw_ver = read_trimmed_capped(&modver_out.stdout_path, OUTPUT_LIMIT).await;
+                    let ver = bounded(raw_ver.lines().next().unwrap_or_default().trim());
+                    resolved_count += 1;
+                    attach_pkg_config_evidence(&pkg_id, module, &ver, output);
+                }
+                ProcessStatus::Exited(_) => {
+                    missing_count += 1;
+                }
+                other => {
+                    let stderr = read_trimmed_capped(&modver_out.stderr_path, OUTPUT_LIMIT).await;
+                    aborted_reason = Some(format_status_failure(
+                        &format!("pkg-config --modversion {module}"),
+                        other,
+                        probe_timeout,
+                        &stderr,
+                    ));
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = aborted_reason {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: ctx.root.to_path_buf(),
+                message: reason.clone(),
+            });
             let mut row = PlanRow::new(
-                PlanSubject::Package(pkg_id.clone()),
+                PlanSubject::Package(pkg_id),
                 AnalyzerId::Cpp,
                 AnalysisStrategy::ToolIntrospection,
                 None,
                 PlanStatus::Skipped,
             );
             row.attempts = 1;
-            row.detail = Some(format!(
-                "{PKG_CONFIG_BIN} is not installed in the sandbox runtime"
-            ));
+            row.detail = Some(format!("pkg-config introspection incomplete: {reason}"));
             output.plan.push(row);
-            return Ok(());
-        }
-        other => {
-            let stderr = read_trimmed_capped(&version_out.stderr_path, OUTPUT_LIMIT).await;
+        } else {
             let mut row = PlanRow::new(
-                PlanSubject::Package(pkg_id.clone()),
+                PlanSubject::Package(pkg_id),
                 AnalyzerId::Cpp,
                 AnalysisStrategy::ToolIntrospection,
                 None,
-                PlanStatus::Failed,
+                PlanStatus::Complete,
             );
             row.attempts = 1;
-            row.error = Some(format_status_failure(
-                "pkg-config --version",
-                other,
-                ctx.limits.tool_timeout,
-                &stderr,
+            row.detail = Some(format!(
+                "pkg-config probed {} module(s): {resolved_count} resolved, {missing_count} not in sandbox",
+                capped_modules.len()
             ));
             output.plan.push(row);
-            return Ok(());
-        }
-    };
-
-    let attributed_pkg = match ctx.store.contains_package(pkg_id).await {
-        Ok(true) => Some(pkg_id.clone()),
-        Ok(false) => None,
-        Err(error) => return Err(crate::sandbox::SandboxError::Store(error).into()),
-    };
-
-    let env = build_pkg_config_env(sandbox, canonical_tree_root, &ctx.source.tree, ctx);
-
-    let mut resolved_count = 0usize;
-    let mut missing_count = 0usize;
-
-    for module in &modules {
-        let exists_spec = CommandSpec {
-            program: PathBuf::from(PKG_CONFIG_BIN),
-            args: vec!["--exists".to_string(), "--".to_string(), module.clone()],
-            source: ctx.source.tree.clone(),
-            source_mount: SourceMount::ReadOnly,
-            source_subdir: PathBuf::new(),
-            env: env.clone(),
-            timeout: ctx.limits.tool_timeout,
-            network: NetworkAccess::Offline,
-            workspace: ctx.workspace.to_path_buf(),
-            log_dir: PathBuf::from("cpp/pkg-config"),
-            store: ctx.store.clone(),
-            package_id: attributed_pkg.clone(),
-            tool_version: tool_version.clone(),
-        };
-        let exists_out = sandbox.run(&exists_spec).await?;
-        match exists_out.status {
-            ProcessStatus::Exited(0) => {}
-            ProcessStatus::Exited(_) => {
-                missing_count += 1;
-                continue;
-            }
-            other => {
-                let stderr = read_trimmed_capped(&exists_out.stderr_path, OUTPUT_LIMIT).await;
-                let mut row = PlanRow::new(
-                    PlanSubject::Package(pkg_id.clone()),
-                    AnalyzerId::Cpp,
-                    AnalysisStrategy::ToolIntrospection,
-                    None,
-                    PlanStatus::Failed,
-                );
-                row.attempts = 1;
-                row.error = Some(format_status_failure(
-                    &format!("pkg-config --exists {module}"),
-                    other,
-                    ctx.limits.tool_timeout,
-                    &stderr,
-                ));
-                output.plan.push(row);
-                return Ok(());
-            }
-        }
-
-        let modver_spec = CommandSpec {
-            program: PathBuf::from(PKG_CONFIG_BIN),
-            args: vec!["--modversion".to_string(), "--".to_string(), module.clone()],
-            source: ctx.source.tree.clone(),
-            source_mount: SourceMount::ReadOnly,
-            source_subdir: PathBuf::new(),
-            env: env.clone(),
-            timeout: ctx.limits.tool_timeout,
-            network: NetworkAccess::Offline,
-            workspace: ctx.workspace.to_path_buf(),
-            log_dir: PathBuf::from("cpp/pkg-config"),
-            store: ctx.store.clone(),
-            package_id: attributed_pkg.clone(),
-            tool_version: tool_version.clone(),
-        };
-        let modver_out = sandbox.run(&modver_spec).await?;
-        match modver_out.status {
-            ProcessStatus::Exited(0) => {
-                let raw_ver = read_trimmed_capped(&modver_out.stdout_path, OUTPUT_LIMIT).await;
-                let ver = bounded(raw_ver.lines().next().unwrap_or_default().trim());
-                resolved_count += 1;
-                attach_pkg_config_evidence(pkg_id, module, &ver, output);
-            }
-            ProcessStatus::Exited(_) => {
-                missing_count += 1;
-            }
-            other => {
-                let stderr = read_trimmed_capped(&modver_out.stderr_path, OUTPUT_LIMIT).await;
-                let mut row = PlanRow::new(
-                    PlanSubject::Package(pkg_id.clone()),
-                    AnalyzerId::Cpp,
-                    AnalysisStrategy::ToolIntrospection,
-                    None,
-                    PlanStatus::Failed,
-                );
-                row.attempts = 1;
-                row.error = Some(format_status_failure(
-                    &format!("pkg-config --modversion {module}"),
-                    other,
-                    ctx.limits.tool_timeout,
-                    &stderr,
-                ));
-                output.plan.push(row);
-                return Ok(());
-            }
         }
     }
 
-    let mut row = PlanRow::new(
-        PlanSubject::Package(pkg_id.clone()),
-        AnalyzerId::Cpp,
-        AnalysisStrategy::ToolIntrospection,
-        None,
-        PlanStatus::Complete,
-    );
-    row.attempts = 1;
-    row.detail = Some(format!(
-        "pkg-config probed {} module(s): {resolved_count} resolved, {missing_count} not in sandbox",
-        modules.len()
-    ));
-    output.plan.push(row);
     Ok(())
 }
 
@@ -272,10 +348,6 @@ fn attach_pkg_config_evidence(
         {
             continue;
         }
-        let has_prior_method = edge
-            .evidence
-            .iter()
-            .any(|ev| ev.method != EvidenceMethod::ToolOutput);
         let satisfies = edge
             .requirement
             .version_req
@@ -283,21 +355,16 @@ fn attach_pkg_config_evidence(
             .is_none_or(|req| version_satisfies(resolved_version, req));
 
         let (confidence, detail) = if resolved_version.is_empty() {
-            let conf = if has_prior_method {
-                CROSS_VALIDATED_TOOL_CONFIDENCE
-            } else {
-                UNVERIFIED_TOOL_CONFIDENCE
-            };
-            (conf, format!("pkg-config resolved module '{module}'"))
-        } else if satisfies {
-            let conf = if has_prior_method {
-                CROSS_VALIDATED_TOOL_CONFIDENCE
-            } else {
-                UNVERIFIED_TOOL_CONFIDENCE
-            };
             (
-                conf,
-                format!("pkg-config resolved module '{module}' (version {resolved_version})"),
+                SATISFIED_TOOL_CONFIDENCE,
+                format!("sandbox pkg-config resolved module '{module}'"),
+            )
+        } else if satisfies {
+            (
+                SATISFIED_TOOL_CONFIDENCE,
+                format!(
+                    "sandbox pkg-config resolved module '{module}' (version {resolved_version})"
+                ),
             )
         } else {
             let req_str = edge
@@ -307,9 +374,9 @@ fn attach_pkg_config_evidence(
                 .map(VersionConstraint::requirement_text)
                 .unwrap_or_default();
             (
-                UNVERIFIED_TOOL_CONFIDENCE,
+                UNSATISFIED_TOOL_CONFIDENCE,
                 format!(
-                    "pkg-config resolved module '{module}' (version {resolved_version}; declared {req_str})"
+                    "sandbox pkg-config resolved module '{module}' (version {resolved_version}; declared {req_str})"
                 ),
             )
         };
@@ -333,7 +400,6 @@ fn version_satisfies(actual: &str, req: &VersionConstraint) -> bool {
             if let Ok(ver) = actual.parse::<semver::Version>() {
                 return semver_req.matches(&ver);
             }
-            // Many `.pc` versions are two-component (`1.2`); pad `.0` for SemVer matching.
             let mut parts = actual.split('.');
             if let (Some(maj), Some(min), None) = (parts.next(), parts.next(), parts.next())
                 && let Ok(ver) = format!("{maj}.{min}.0").parse::<semver::Version>()
@@ -360,9 +426,6 @@ fn version_satisfies(actual: &str, req: &VersionConstraint) -> bool {
     }
 }
 
-/// Translates `PKG_CONFIG_PATH` / `PKG_CONFIG_LIBDIR` from `ctx.configuration.env`
-/// into sandbox-visible paths (mapping relative in-tree directories and host
-/// `source_tree` prefixes onto `sandbox.sandbox_source_root()`).
 fn build_pkg_config_env(
     sandbox: &dyn Sandbox,
     canonical_tree_root: &Path,

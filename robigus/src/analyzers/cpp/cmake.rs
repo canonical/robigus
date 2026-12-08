@@ -3,10 +3,24 @@
 use std::collections::BTreeSet;
 
 use super::{
-    DeclaredProject, MAX_FINDINGS_PER_FILE, RawFinding, is_valid_dep_token, is_valid_header_path,
+    DeclaredProject, MAX_FINDINGS_PER_FILE, RawFinding, is_clean_project_name,
+    is_clean_project_version, is_valid_dep_token, is_valid_header_path, is_valid_pkg_config_module,
     line_at, line_offsets, parse_version_spec, split_pkg_spec,
 };
 use crate::model::{DependencyKind, RequirementKind, VersionConstraint};
+
+/// Workspace-wide CMake context collected across all `CMakeLists.txt` files in
+/// a root before scanning link directives.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CmakeContext {
+    /// Target names defined via `add_library` / `add_executable` (excluding
+    /// `IMPORTED` and `ALIAS` targets).
+    pub(super) in_tree_targets: BTreeSet<String>,
+    /// Lowercased package names already declared via `find_package(<Pkg> ...)`
+    /// so `target_link_libraries(... <Pkg>::<Target>)` does not emit a
+    /// duplicate unversioned `Generic(<Pkg>)` edge.
+    pub(super) declared_packages_lower: BTreeSet<String>,
+}
 
 /// A single argument inside a `CMakeLists.txt` command invocation.
 #[derive(Debug, Clone)]
@@ -23,12 +37,10 @@ struct CmakeCall {
     end_line: u64,
 }
 
-/// Collects project identity (`project(...)`) and in-tree build target names
-/// (`add_library` / `add_executable`) from one `CMakeLists.txt` file.
-pub(super) fn collect_targets_and_project(
-    source: &str,
-    in_tree_targets: &mut BTreeSet<String>,
-) -> DeclaredProject {
+/// Collects project identity (`project(...)`), in-tree build target names
+/// (`add_library` / `add_executable`), and declared `find_package` names from
+/// one `CMakeLists.txt` file.
+pub(super) fn collect_targets_and_project(source: &str, ctx: &mut CmakeContext) -> DeclaredProject {
     let calls = parse_cmake_calls(source);
     let mut project = DeclaredProject::default();
 
@@ -36,14 +48,14 @@ pub(super) fn collect_targets_and_project(
         match call.name_lower.as_str() {
             "project" if project.name.is_none() => {
                 if let Some(first) = call.args.first()
-                    && is_clean_project_ident(&first.text)
+                    && is_clean_project_name(&first.text)
                 {
                     project.name = Some(first.text.clone());
                     let mut idx = 1;
                     while idx < call.args.len() {
                         if call.args[idx].text.eq_ignore_ascii_case("VERSION")
                             && let Some(ver) = call.args.get(idx + 1)
-                            && is_clean_version_token(&ver.text)
+                            && is_clean_project_version(&ver.text)
                         {
                             project.version = Some(ver.text.clone());
                             break;
@@ -59,7 +71,19 @@ pub(super) fn collect_targets_and_project(
                             || arg.text.eq_ignore_ascii_case("ALIAS")
                     });
                     if !is_imported_or_alias && !contains_expansion(&target.text) {
-                        in_tree_targets.insert(target.text.clone());
+                        ctx.in_tree_targets.insert(target.text.clone());
+                    }
+                }
+            }
+            "find_package" => {
+                if let Some(pkg_arg) = call.args.first() {
+                    let pkg = pkg_arg.text.trim();
+                    if !contains_expansion(pkg)
+                        && !pkg.eq_ignore_ascii_case("PkgConfig")
+                        && !pkg.eq_ignore_ascii_case("Threads")
+                        && is_valid_dep_token(pkg)
+                    {
+                        ctx.declared_packages_lower.insert(pkg.to_ascii_lowercase());
                     }
                 }
             }
@@ -73,7 +97,7 @@ pub(super) fn collect_targets_and_project(
 /// Scans one `CMakeLists.txt` source text for `find_package`,
 /// `pkg_check_modules`, `target_link_libraries`, `link_libraries`,
 /// `find_library`, `find_program`, and `check_include_file*` calls.
-pub(super) fn scan_cmake(source: &str, in_tree_targets: &BTreeSet<String>) -> Vec<RawFinding> {
+pub(super) fn scan_cmake(source: &str, ctx: &CmakeContext) -> Vec<RawFinding> {
     let calls = parse_cmake_calls(source);
     let mut findings = Vec::new();
 
@@ -86,10 +110,10 @@ pub(super) fn scan_cmake(source: &str, in_tree_targets: &BTreeSet<String>) -> Ve
             "pkg_check_modules" => handle_pkg_check_modules(&call, false, &mut findings),
             "pkg_search_module" => handle_pkg_check_modules(&call, true, &mut findings),
             "target_link_libraries" => {
-                handle_link_libraries(&call, 1, in_tree_targets, &mut findings);
+                handle_link_libraries(&call, 1, ctx, &mut findings);
             }
             "link_libraries" => {
-                handle_link_libraries(&call, 0, in_tree_targets, &mut findings);
+                handle_link_libraries(&call, 0, ctx, &mut findings);
             }
             "find_library" => handle_find_item(
                 &call,
@@ -251,13 +275,12 @@ fn parse_pkg_module_tokens(tokens: &[&str]) -> Vec<(String, Option<VersionConstr
             i += 1;
             continue;
         }
-        // Handle split form: `zlib >= 1.2`
         if i + 2 < tokens.len()
             && matches!(
                 tokens[i + 1],
                 ">=" | "<=" | "=" | "==" | ">" | "<" | ">>" | "<<"
             )
-            && is_valid_dep_token(tok)
+            && is_valid_pkg_config_module(tok)
         {
             let ver = if contains_expansion(tokens[i + 2]) {
                 None
@@ -268,10 +291,11 @@ fn parse_pkg_module_tokens(tokens: &[&str]) -> Vec<(String, Option<VersionConstr
             i += 3;
             continue;
         }
-        // Combined or bare form: `zlib>=1.2` or `zlib` (also handles whitespace inside quotes)
         for piece in tok.split_whitespace() {
-            if let Some(parsed) = split_pkg_spec(piece) {
-                out.push(parsed);
+            if let Some((module, req)) = split_pkg_spec(piece)
+                && is_valid_pkg_config_module(&module)
+            {
+                out.push((module, req));
             }
         }
         i += 1;
@@ -282,7 +306,7 @@ fn parse_pkg_module_tokens(tokens: &[&str]) -> Vec<(String, Option<VersionConstr
 fn handle_link_libraries(
     call: &CmakeCall,
     start_idx: usize,
-    in_tree_targets: &BTreeSet<String>,
+    ctx: &CmakeContext,
     findings: &mut Vec<RawFinding>,
 ) {
     const KEYWORDS: &[&str] = &[
@@ -302,7 +326,7 @@ fn handle_link_libraries(
         if item.is_empty()
             || contains_expansion(item)
             || KEYWORDS.iter().any(|kw| item.eq_ignore_ascii_case(kw))
-            || in_tree_targets.contains(item)
+            || ctx.in_tree_targets.contains(item)
         {
             continue;
         }
@@ -327,7 +351,12 @@ fn handle_link_libraries(
         }
 
         if let Some((ns, _target)) = item.split_once("::") {
-            if ns.eq_ignore_ascii_case("PkgConfig") || in_tree_targets.contains(ns) {
+            if ns.eq_ignore_ascii_case("PkgConfig")
+                || ctx.in_tree_targets.contains(ns)
+                || ctx
+                    .declared_packages_lower
+                    .contains(&ns.to_ascii_lowercase())
+            {
                 continue;
             }
             if is_valid_dep_token(ns) {
@@ -352,7 +381,7 @@ fn handle_link_libraries(
 
         if let Some(lib) = item.strip_prefix("-l") {
             let lib = lib.strip_prefix(':').unwrap_or(lib);
-            if is_valid_dep_token(lib) && !in_tree_targets.contains(lib) {
+            if is_valid_dep_token(lib) && !ctx.in_tree_targets.contains(lib) {
                 push_bounded(
                     findings,
                     RawFinding {
@@ -374,7 +403,7 @@ fn handle_link_libraries(
         }
 
         let normalized = strip_lib_filename(item).unwrap_or(item);
-        if is_valid_dep_token(normalized) && !in_tree_targets.contains(normalized) {
+        if is_valid_dep_token(normalized) && !ctx.in_tree_targets.contains(normalized) {
             push_bounded(
                 findings,
                 RawFinding {
@@ -493,25 +522,6 @@ fn contains_expansion(text: &str) -> bool {
     text.contains("${") || text.contains("$<") || text.contains("$ENV{") || text.contains('@')
 }
 
-fn is_clean_project_ident(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 256
-        && !contains_expansion(text)
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
-}
-
-fn is_clean_version_token(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 128
-        && !contains_expansion(text)
-        && text.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '~'))
-}
-
 fn push_bounded(findings: &mut Vec<RawFinding>, item: RawFinding) {
     if findings.len() < MAX_FINDINGS_PER_FILE {
         findings.push(item);
@@ -556,7 +566,6 @@ fn parse_cmake_calls(source: &str) -> Vec<CmakeCall> {
                 continue;
             }
         } else {
-            // Advance one UTF-8 scalar cleanly.
             i += source[i..].chars().next().map_or(1, char::len_utf8);
         }
     }
@@ -730,7 +739,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_find_package_pkg_check_modules_and_filters_internal_targets() {
+    fn parses_find_package_pkg_check_modules_and_filters_internal_and_duplicate_targets() {
         let cmake = r#"
 #[[
   find_package(BogusInBracketComment REQUIRED)
@@ -752,38 +761,48 @@ target_link_libraries(
     internal_helper
     PkgConfig::ZLIB
     OpenSSL::SSL
+    UnfoundsPkg::Lib
     Threads::Threads
     m
     -ldl
 )
 "#;
-        let mut targets = BTreeSet::new();
-        let proj = collect_targets_and_project(cmake, &mut targets);
+        let mut ctx = CmakeContext::default();
+        let proj = collect_targets_and_project(cmake, &mut ctx);
         assert_eq!(proj.name.as_deref(), Some("demo_cmake"));
         assert_eq!(proj.version.as_deref(), Some("2.4.1"));
-        assert!(targets.contains("internal_helper"));
-        assert!(targets.contains("app"));
+        assert!(ctx.in_tree_targets.contains("internal_helper"));
+        assert!(ctx.in_tree_targets.contains("app"));
 
-        let findings = scan_cmake(cmake, &targets);
+        let findings = scan_cmake(cmake, &ctx);
         assert!(
             !findings
                 .iter()
                 .any(|f| f.name.contains("Comment") || f.name == "internal_helper")
+        );
+        // `OpenSSL` was declared by `find_package(OpenSSL 3.0)` so `OpenSSL::SSL`
+        // does not emit a duplicate unversioned `OpenSSL` finding.
+        let openssl_findings: Vec<_> = findings.iter().filter(|f| f.name == "OpenSSL").collect();
+        assert_eq!(openssl_findings.len(), 1);
+        assert_eq!(
+            openssl_findings[0]
+                .version_req
+                .as_ref()
+                .map(VersionConstraint::requirement_text)
+                .as_deref(),
+            Some(">= 3.0")
+        );
+        // `UnfoundsPkg::Lib` had no `find_package`, so its namespace is emitted.
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == RequirementKind::Generic && f.name == "UnfoundsPkg")
         );
         assert!(
             findings
                 .iter()
                 .any(|f| f.kind == RequirementKind::Tool && f.name == "pkg-config")
         );
-        assert!(findings.iter().any(|f| {
-            f.kind == RequirementKind::Generic
-                && f.name == "OpenSSL"
-                && f.version_req
-                    .as_ref()
-                    .map(VersionConstraint::requirement_text)
-                    .as_deref()
-                    == Some(">= 3.0")
-        }));
         assert!(findings.iter().any(|f| {
             f.kind == RequirementKind::PkgConfig
                 && f.name == "zlib"

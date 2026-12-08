@@ -21,7 +21,7 @@ pub use cargo::{
     BuildScriptFinding, DependencyFetchPolicy, ResolvedDependencySource, acquire_dependency,
     acquire_dependency_with_policy, scan_build_script,
 };
-pub use cpp::{CppFinding, scan_headers};
+pub use cpp::{CppFinding, fuzz_cpp_parsers, scan_headers};
 
 use crate::credentials::CredentialSource;
 use crate::error::StoreError;

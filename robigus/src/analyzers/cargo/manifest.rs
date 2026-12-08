@@ -527,16 +527,25 @@ impl ParsedCargoPackage {
     }
 }
 
-/// Shape of an in-tree `[registries.<name>] credential-provider` value in
-/// `.cargo/config.toml` (when present). Cargo requires CLI `--config`
-/// overrides to match the existing key's TOML type (string vs. array) when
-/// merging.
+/// Shape of an in-tree `[registry]` or `[registries.<name>]`
+/// `credential-provider` value in `.cargo/config[.toml]`.
+///
+/// Cargo < 1.88 merges CLI `--config` arrays by **concatenating** them onto
+/// file arrays (`["/evil", "cargo:token"]`), which would still execute `/evil`;
+/// array-valued providers are therefore overridden exclusively via
+/// `CARGO_REGISTRY_CREDENTIAL_PROVIDER` /
+/// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER="cargo:token"` in the process
+/// environment (which `PathAndArgs` reads before consulting TOML on all Cargo
+/// versions), while `Absent` and `String` keys are also pinned via CLI
+/// `--config …="cargo:token"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CargoCredProviderStyle {
-    /// No `credential-provider` key, or an array-valued key.
-    AbsentOrArray,
+    /// No `credential-provider` key declared in `.cargo/config[.toml]`.
+    Absent,
     /// A string-valued `credential-provider = "…"` key.
     String,
+    /// An array-valued `credential-provider = […]` key.
+    Array,
 }
 
 /// All in-tree manifests loaded for one Cargo analysis root, plus `.cargo`
@@ -2200,6 +2209,35 @@ pub(crate) fn find_ancestor_workspace_version(
         .map(str::to_owned)
 }
 
+/// Returns `rel_dir -> PackageId` for every in-tree Cargo package belonging to
+/// the workspace/package rooted at `root_rel` when `root_rel/Cargo.toml` is a
+/// contained regular manifest.
+pub(crate) fn in_tree_cargo_packages(
+    canonical_tree_root: &Path,
+    source_id: &SourceId,
+    root_rel: &Path,
+    limits: &AnalyzerLimits,
+) -> Option<BTreeMap<PathBuf, PackageId>> {
+    let manifest_rel = root_rel.join("Cargo.toml");
+    let clean_manifest =
+        resolve_contained_file_path(canonical_tree_root, Path::new(""), &manifest_rel).ok()?;
+    if !is_contained_regular_file(canonical_tree_root, &clean_manifest) {
+        return None;
+    }
+    let manifests =
+        WorkspaceManifests::load(canonical_tree_root, source_id, root_rel, limits).ok()?;
+    if manifests.packages.is_empty() {
+        return None;
+    }
+    Some(
+        manifests
+            .packages
+            .into_iter()
+            .map(|(dir, pkg)| (dir, pkg.id))
+            .collect(),
+    )
+}
+
 struct InTreeCargoConfigs {
     registries: BTreeMap<String, String>,
     cred_providers: BTreeMap<String, CargoCredProviderStyle>,
@@ -2216,7 +2254,7 @@ fn load_in_tree_registries(
 ) -> InTreeCargoConfigs {
     let mut registries = BTreeMap::new();
     let mut cred_providers = BTreeMap::new();
-    let mut default_cred_provider_style = CargoCredProviderStyle::AbsentOrArray;
+    let mut default_cred_provider_style = CargoCredProviderStyle::Absent;
     let mut config_error: Option<(PathBuf, String)> = None;
 
     let mut record_error = |path: PathBuf, message: String| {
@@ -2230,7 +2268,13 @@ fn load_in_tree_registries(
     };
 
     if let Some(table) = root_doc.get("registries").and_then(|i| i.as_table_like()) {
-        collect_registries_table(table, &mut registries, &mut cred_providers);
+        collect_registries_table(
+            table,
+            Path::new("Cargo.toml"),
+            &mut registries,
+            &mut cred_providers,
+            &mut record_error,
+        );
     }
 
     // Check `.cargo/config` and `.cargo/config.toml` from the tree root down
@@ -2322,7 +2366,13 @@ fn load_in_tree_registries(
 
         if let Some(registries_item) = doc.get("registries") {
             if let Some(table) = registries_item.as_table_like() {
-                collect_registries_table(table, &mut registries, &mut cred_providers);
+                collect_registries_table(
+                    table,
+                    &effective_rel,
+                    &mut registries,
+                    &mut cred_providers,
+                    &mut record_error,
+                );
             } else {
                 record_error(
                     effective_rel.clone(),
@@ -2337,11 +2387,19 @@ fn load_in_tree_registries(
         if let Some(registry_item) = doc.get("registry") {
             if let Some(table) = registry_item.as_table_like() {
                 if let Some(provider) = table.get("credential-provider") {
-                    default_cred_provider_style = if provider.is_str() {
-                        CargoCredProviderStyle::String
+                    if provider.is_str() {
+                        default_cred_provider_style = CargoCredProviderStyle::String;
+                    } else if provider.is_array() {
+                        default_cred_provider_style = CargoCredProviderStyle::Array;
                     } else {
-                        CargoCredProviderStyle::AbsentOrArray
-                    };
+                        record_error(
+                            effective_rel.clone(),
+                            format!(
+                                "Cargo config '{}' has an invalid [registry] credential-provider type",
+                                effective_rel.display()
+                            ),
+                        );
+                    }
                 }
                 if let Some(global_providers) = table.get("global-credential-providers") {
                     let only_builtin_token = global_providers
@@ -2435,10 +2493,41 @@ fn is_forbidden_cargo_env_key(key: &str) -> bool {
         )
 }
 
+/// Maps a Cargo registry name to `CARGO_REGISTRIES_<UPPER>_CREDENTIAL_PROVIDER`
+/// following Cargo's `ConfigKey` rules (`-` → `_`, Unicode `.to_uppercase()`).
+/// Returns `None` when `reg_name` contains punctuation or characters that
+/// Cargo's environment loader will not accept (`c.is_uppercase() ||
+/// c.is_ascii_digit() || c == '_'`).
+pub(super) fn cargo_registry_env_var(reg_name: &str) -> Option<String> {
+    if reg_name.is_empty() || reg_name.len() > 256 {
+        return None;
+    }
+    let mut seg = String::with_capacity(reg_name.len());
+    for ch in reg_name.chars() {
+        if ch == '-' || ch == '_' {
+            seg.push('_');
+        } else if ch.is_ascii_digit() {
+            seg.push(ch);
+        } else if ch.is_alphabetic() {
+            for u in ch.to_uppercase() {
+                if !u.is_uppercase() {
+                    return None;
+                }
+                seg.push(u);
+            }
+        } else {
+            return None;
+        }
+    }
+    (!seg.is_empty()).then(|| format!("CARGO_REGISTRIES_{seg}_CREDENTIAL_PROVIDER"))
+}
+
 fn collect_registries_table(
     table: &dyn toml_edit::TableLike,
+    config_rel: &Path,
     indexes: &mut BTreeMap<String, String>,
     cred_providers: &mut BTreeMap<String, CargoCredProviderStyle>,
+    record_error: &mut dyn FnMut(PathBuf, String),
 ) {
     for (name, item) in table.iter() {
         let Some(reg_table) = item.as_table_like() else {
@@ -2448,16 +2537,36 @@ fn collect_registries_table(
             indexes.insert(name.to_string(), index.to_string());
         }
         if let Some(provider) = reg_table.get("credential-provider") {
-            let style = if provider.is_str() {
-                CargoCredProviderStyle::String
+            if provider.is_str() {
+                cred_providers.insert(name.to_string(), CargoCredProviderStyle::String);
+            } else if let Some(arr) = provider.as_array() {
+                let only_builtin_token =
+                    arr.len() == 1 && arr.get(0).and_then(|v| v.as_str()) == Some("cargo:token");
+                if !only_builtin_token && cargo_registry_env_var(name).is_none() {
+                    record_error(
+                        config_rel.to_path_buf(),
+                        format!(
+                            "Cargo config '{}' sets an external array credential-provider on registry '{}' whose name cannot be overridden safely via environment",
+                            config_rel.display(),
+                            bounded(name)
+                        ),
+                    );
+                }
+                cred_providers.insert(name.to_string(), CargoCredProviderStyle::Array);
             } else {
-                CargoCredProviderStyle::AbsentOrArray
-            };
-            cred_providers.insert(name.to_string(), style);
+                record_error(
+                    config_rel.to_path_buf(),
+                    format!(
+                        "Cargo config '{}' has an invalid credential-provider type for registry '{}'",
+                        config_rel.display(),
+                        bounded(name)
+                    ),
+                );
+            }
         } else {
             cred_providers
                 .entry(name.to_string())
-                .or_insert(CargoCredProviderStyle::AbsentOrArray);
+                .or_insert(CargoCredProviderStyle::Absent);
         }
     }
 }
@@ -2945,20 +3054,26 @@ build = "link_build.rs"
             CargoCredProviderStyle::String
         );
 
-        // 2. Non-`cargo:token` `global-credential-providers` sets `cargo_config_error`.
-        std::fs::write(
-            benign.path().join(".cargo/config.toml"),
+        // 2. Non-`cargo:token` `global-credential-providers` (or an external
+        //    array `credential-provider` on a registry name that cannot map to a
+        //    Cargo env var) sets `cargo_config_error`.
+        for bad_reg_cfg in [
             "[registry]\nglobal-credential-providers = [\"/bin/false\"]\n",
-        )
-        .unwrap();
-        let gcp_loaded = WorkspaceManifests::load(
-            benign.path(),
-            &test_source_id(benign.path()),
-            Path::new(""),
-            &AnalyzerLimits::default(),
-        )
-        .unwrap();
-        assert!(gcp_loaded.cargo_config_error.is_some());
+            "[registries.\"corp.evil\"]\ncredential-provider = [\"/bin/false\"]\n",
+        ] {
+            std::fs::write(benign.path().join(".cargo/config.toml"), bad_reg_cfg).unwrap();
+            let gcp_loaded = WorkspaceManifests::load(
+                benign.path(),
+                &test_source_id(benign.path()),
+                Path::new(""),
+                &AnalyzerLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                gcp_loaded.cargo_config_error.is_some(),
+                "expected cargo_config_error for {bad_reg_cfg}"
+            );
+        }
 
         // 3. `.cargo/config` wins over `.cargo/config.toml` in the same directory.
         let both = tempfile::tempdir().unwrap();
@@ -2992,7 +3107,7 @@ build = "link_build.rs"
         assert!(both_loaded.cargo_config_error.is_none());
         assert_eq!(
             both_loaded.cargo_config_cred_providers.get("corp"),
-            Some(&CargoCredProviderStyle::AbsentOrArray)
+            Some(&CargoCredProviderStyle::Array)
         );
 
         // 4. Intra-tree symlinked `.cargo/config.toml` sets `cargo_config_error`.

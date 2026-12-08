@@ -197,6 +197,12 @@ const MARKERS: &[(&str, AnalyzerId, Option<BuildSystem>, u8)] = &[
         90,
     ),
     (
+        "configure.in",
+        AnalyzerId::Cpp,
+        Some(BuildSystem::Autotools),
+        90,
+    ),
+    (
         "configure",
         AnalyzerId::Cpp,
         Some(BuildSystem::Autotools),

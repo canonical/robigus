@@ -1,17 +1,17 @@
 //! C/C++/assembly project analyzer and build-system strategies
 //! (spec §7.3, §8.2; WP-3.1, WP-3.2, WP-3.3).
 //!
-//! CMake (`CMakeLists.txt`), Meson (`meson.build`), Autotools (`configure.ac` /
-//! `configure`), and Make (`GNUmakefile`, `makefile`, `Makefile`) are executed
-//! as static strategies inside this analyzer, paired with `#include <...>`
-//! system-header scanning over C/C++/preprocessed-assembly sources and optional
-//! sandboxed `pkg-config --exists` / `--modversion` introspection when a
-//! [`crate::Sandbox`] is provided.
+//! CMake (`CMakeLists.txt`), Meson (`meson.build`), Autotools (`configure.ac`,
+//! `configure.in`, `configure`), and Make (`GNUmakefile`, `makefile`,
+//! `Makefile`) are executed as static strategies inside this analyzer, paired
+//! with `#include <...>` system-header scanning over C/C++/preprocessed-assembly
+//! sources and optional sandboxed `pkg-config --exists` / `--modversion`
+//! introspection when a [`crate::Sandbox`] is provided.
 //!
 //! Discovered native dependencies are emitted as unresolved [`Edge`]s
 //! (`to = None`) carrying [`EvidenceMethod::SourceScan`] at tier L2 (and
-//! cross-validated [`EvidenceMethod::ToolOutput`] when `pkg-config` resolves a
-//! module inside the sandbox) for Phase 2 Ubuntu archive mapping.
+//! tier-L3 [`EvidenceMethod::ToolOutput`] when `pkg-config` resolves a module
+//! inside the sandbox) for Phase 2 Ubuntu archive mapping.
 
 mod autotools;
 mod cmake;
@@ -24,25 +24,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
-use semver::Version;
 use serde::Serialize;
 
-use self::headers::{MAX_LOCATIONS_PER_HEADER, is_header_scannable_source, scan_system_includes};
+use self::cmake::CmakeContext;
+use self::headers::{
+    MAX_LOCATIONS_PER_HEADER, collect_in_tree_header_spellings, is_header_file_extension,
+    is_header_scannable_source, scan_system_includes, scan_system_includes_filtered,
+};
 use crate::analyzers::cargo::{
-    find_ancestor_workspace_version, is_contained_regular_file, node_rel_path,
-    read_contained_bytes, read_contained_utf8, resolve_contained_file_path, resolve_contained_path,
+    in_tree_cargo_packages, is_contained_regular_file, node_rel_path, read_contained_bytes,
+    resolve_contained_path,
 };
 use crate::analyzers::{
     AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, NetworkMode,
 };
 use crate::detect::{DetectionLimits, ProjectTree, detect};
-use crate::error::AnalyzerError;
+use crate::error::{AnalyzerError, DetectError};
 use crate::fetch::FetchedSource;
 use crate::model::{
     AnalysisStrategy, AnalyzerId, BuildSystem, Confidence, DebianOperator, DependencyKind,
     Ecosystem, Edge, Evidence, EvidenceMethod, Node, PackageId, PackageVersion, PlanRow,
-    PlanStatus, PlanSubject, Requirement, RequirementKind, SourceId, SourceLocation,
-    VersionConstraint,
+    PlanStatus, PlanSubject, Requirement, RequirementKind, SourceLocation, VersionConstraint,
 };
 use crate::predicate::Predicate;
 use crate::sandbox::NetworkAccess;
@@ -51,11 +53,15 @@ use crate::sandbox::NetworkAccess;
 /// the graph.
 pub(super) const MAX_FINDINGS_PER_FILE: usize = 2_000;
 
+/// Per-package cap on findings emitted across all build and source files so a
+/// `-sys` crate vendoring a large C tree stays bounded.
+const MAX_FINDINGS_PER_PACKAGE: usize = 5_000;
+
 /// Maximum number of source/header files scanned per root for `#include <...>`.
 const MAX_SOURCE_FILES_SCANNED: usize = 50_000;
 
 /// Tier L2 confidence for declarations in `CMakeLists.txt`, `meson.build`,
-/// `configure.ac`, and `Makefile` (spec §5.3).
+/// `configure.ac` / `configure.in`, and `Makefile` (spec §5.3).
 const BUILD_FILE_CONFIDENCE: Confidence = Confidence::new(50);
 
 /// Tier L2 confidence for `#include <...>` preprocessor scans (spec §5.3).
@@ -138,9 +144,76 @@ pub fn scan_headers(source: &str, relative_path: &Path) -> Vec<CppFinding> {
         .collect()
 }
 
-/// Pre-discovers the standalone C/C++ root [`Node`] at `ctx.root` when no Cargo
-/// `[package]` already owns `ctx.root`, allowing [`crate::expand`] to persist
-/// `Started` status before tool introspection runs (spec §7.7, §22.23).
+/// Fuzz-target entry point exercising every `cpp` static parser (`CMake`,
+/// `Meson`, `Autotools` `configure.ac` + `configure`, `Make`, and `#include`
+/// header scanning) on arbitrary untrusted bytes, asserting structural and
+/// round-trip invariants without panicking.
+#[doc(hidden)]
+pub fn fuzz_cpp_parsers(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+
+    let mut cmake_ctx = CmakeContext::default();
+    let cmake_proj = cmake::collect_targets_and_project(&text, &mut cmake_ctx);
+    let cmake_findings = cmake::scan_cmake(&text, &cmake_ctx);
+
+    let meson_proj = meson::extract_project(&text);
+    let meson_findings = meson::scan_meson(&text);
+
+    let ac_proj = autotools::extract_configure_ac_project(&text);
+    let ac_findings = autotools::scan_configure_ac(&text, "configure.ac");
+
+    let sh_proj = autotools::extract_configure_script_project(&text);
+    let sh_findings = autotools::scan_configure_script(&text);
+
+    let make_findings = make::scan_makefile(&text, "Makefile");
+    let hdr_findings = scan_system_includes(&text);
+
+    for proj in [&cmake_proj, &meson_proj, &ac_proj, &sh_proj] {
+        if let Some(name) = &proj.name {
+            assert!(is_clean_project_name(name), "dirty project name: {name:?}");
+        }
+        if let Some(ver) = &proj.version {
+            assert!(
+                is_clean_project_version(ver),
+                "dirty project version: {ver:?}"
+            );
+        }
+    }
+
+    for finding in cmake_findings
+        .iter()
+        .chain(&meson_findings)
+        .chain(&ac_findings)
+        .chain(&sh_findings)
+        .chain(&make_findings)
+        .chain(&hdr_findings)
+    {
+        assert!(finding.start_line >= 1);
+        assert!(finding.end_line >= finding.start_line);
+        if finding.kind == RequirementKind::PkgConfig {
+            assert!(
+                is_valid_pkg_config_module(&finding.name),
+                "invalid pkg-config module: {:?}",
+                finding.name
+            );
+        }
+        if let Some(req) = &finding.version_req {
+            let encoded = req.requirement_text();
+            assert_eq!(
+                VersionConstraint::from_requirement_text(&encoded)
+                    .ok()
+                    .as_ref(),
+                Some(req),
+                "version constraint did not round-trip: {req:?}"
+            );
+        }
+    }
+}
+
+/// Pre-discovers the standalone C/C++ root [`Node`] at `ctx.root` when C/C++
+/// files at `ctx.root` are not already owned by Cargo packages, allowing
+/// [`crate::expand`] to persist `Started` status before tool introspection runs
+/// (spec §7.7, §22.23).
 pub(crate) async fn seed_roots(ctx: &AnalysisContext<'_>) -> Result<Vec<Node>, AnalyzerError> {
     let source = ctx.source.clone();
     let root_rel = ctx.root.to_path_buf();
@@ -152,21 +225,32 @@ pub(crate) async fn seed_roots(ctx: &AnalysisContext<'_>) -> Result<Vec<Node>, A
         let clean_root = resolve_contained_path(&canonical_tree_root, Path::new(""), &root_rel)
             .map_err(AnalyzerError::Project)?;
 
-        // If `Cargo.toml` defines a Cargo `[package]` at `clean_root`,
-        // `CargoAnalyzer::seed_roots` already owns root seeding for that package.
-        if try_load_cargo_root_package_id(
+        let cargo_pkgs = in_tree_cargo_packages(
             &canonical_tree_root,
-            &clean_root,
             &source.source_id(),
-            limits.max_file_bytes,
-        )
-        .is_some()
-        {
-            return Ok(Vec::new());
+            &clean_root,
+            &limits,
+        );
+        let walked = walk_cpp_files(&canonical_tree_root, &clean_root, true, &limits)?;
+        let effective_build_files = filter_effective_build_files(&walked.build_files);
+
+        if let Some(ref pkgs) = cargo_pkgs {
+            let any_unowned = effective_build_files
+                .values()
+                .flatten()
+                .chain(walked.source_files.iter())
+                .any(|rel| nearest_cargo_package(pkgs, rel).is_none());
+            if !any_unowned {
+                return Ok(Vec::new());
+            }
         }
 
-        let walked = walk_cpp_files(&canonical_tree_root, &clean_root, true, &limits)?;
-        let declared = probe_declared_project(&canonical_tree_root, &walked, limits.max_file_bytes);
+        let declared = probe_declared_project(
+            &canonical_tree_root,
+            &effective_build_files,
+            cargo_pkgs.as_ref(),
+            limits.max_file_bytes,
+        );
         let pkg_id = build_system_c_package_id(&source, &clean_root, &declared);
         let mut node = Node::new(pkg_id);
         node.path = Some(node_rel_path(&clean_root));
@@ -256,7 +340,7 @@ async fn analyze_impl(
         NetworkMode::Allowlist
     };
 
-    let (pkg_id, canonical_tree_root, mut output) = tokio::task::spawn_blocking(move || {
+    let (touched_pkgs, canonical_tree_root, mut output) = tokio::task::spawn_blocking(move || {
         analyze_static_blocking(
             explicit_package,
             is_root,
@@ -269,7 +353,8 @@ async fn analyze_impl(
     .await
     .map_err(|error| AnalyzerError::Task(error.to_string()))??;
 
-    pkg_config::resolve_pkg_config_modules(&pkg_id, &canonical_tree_root, ctx, &mut output).await?;
+    pkg_config::resolve_pkg_config_modules(&touched_pkgs, &canonical_tree_root, ctx, &mut output)
+        .await?;
     output.normalize();
     Ok(output)
 }
@@ -288,7 +373,7 @@ fn analyze_static_blocking(
     root_rel: &Path,
     limits: &AnalyzerLimits,
     network_mode: NetworkMode,
-) -> Result<(PackageId, PathBuf, AnalyzerOutput), AnalyzerError> {
+) -> Result<(BTreeSet<PackageId>, PathBuf, AnalyzerOutput), AnalyzerError> {
     let canonical_tree_root = std::fs::canonicalize(&source.tree).map_err(|error| {
         AnalyzerError::Project(format!("cannot resolve source tree root: {error}"))
     })?;
@@ -296,94 +381,130 @@ fn analyze_static_blocking(
         .map_err(AnalyzerError::Project)?;
 
     let walked = walk_cpp_files(&canonical_tree_root, &clean_root, is_root, limits)?;
+    let effective_build_files = filter_effective_build_files(&walked.build_files);
 
-    // Pass 1: read all readable build-system files once so we can both infer
-    // standalone project identity (`project(...)` / `AC_INIT(...)`) and collect
-    // workspace-wide CMake in-tree target names before scanning link edges.
+    let cargo_pkgs = if explicit_package.is_none() {
+        in_tree_cargo_packages(
+            &canonical_tree_root,
+            &source.source_id(),
+            &clean_root,
+            limits,
+        )
+    } else {
+        None
+    };
+
+    // Pass 1: read all build-system files (using lossy UTF-8 so legacy Latin-1
+    // comments in `Makefile` or `configure.ac` do not fail the package).
     let mut loaded_build_files: BTreeMap<BuildSystem, Vec<(PathBuf, String)>> = BTreeMap::new();
-    let mut build_system_errors: BTreeMap<BuildSystem, Vec<String>> = BTreeMap::new();
+    let mut build_system_errors: BTreeMap<(PackageId, BuildSystem), Vec<String>> = BTreeMap::new();
+    let mut failed_unowned_files: Vec<(BuildSystem, String)> = Vec::new();
     let mut diagnostics = walked.diagnostics;
 
-    // Directories that contain `configure.ac` so a sibling generated `configure`
-    // shell script is not redundantly scanned.
-    let configure_ac_dirs: BTreeSet<PathBuf> = walked
-        .build_files
-        .get(&BuildSystem::Autotools)
-        .into_iter()
-        .flatten()
-        .filter(|rel| rel.file_name().and_then(|n| n.to_str()) == Some("configure.ac"))
-        .map(|rel| rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf())
-        .collect();
-
-    for (bs, files) in &walked.build_files {
+    for (bs, files) in &effective_build_files {
         let entry_list = loaded_build_files.entry(*bs).or_default();
         for rel in files {
-            if *bs == BuildSystem::Autotools
-                && rel.file_name().and_then(|n| n.to_str()) == Some("configure")
-            {
-                let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-                if configure_ac_dirs.contains(parent) {
-                    continue;
-                }
-            }
-            match read_contained_utf8(
+            match read_contained_bytes(
                 &canonical_tree_root,
                 Path::new(""),
                 rel,
                 limits.max_file_bytes,
             ) {
-                Ok(text) => entry_list.push((rel.clone(), text)),
+                Ok(bytes) => {
+                    entry_list.push((rel.clone(), String::from_utf8_lossy(&bytes).into_owned()));
+                }
                 Err(reason) => {
                     let msg = format!("could not read '{}': {reason}", rel.display());
                     diagnostics.push(AnalyzerDiagnostic {
                         path: rel.clone(),
                         message: msg.clone(),
                     });
-                    build_system_errors.entry(*bs).or_default().push(msg);
+                    if let Some(ref explicit) = explicit_package {
+                        build_system_errors
+                            .entry((explicit.clone(), *bs))
+                            .or_default()
+                            .push(msg);
+                    } else if let Some((_, cargo_id)) = cargo_pkgs
+                        .as_ref()
+                        .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+                    {
+                        build_system_errors
+                            .entry((cargo_id.clone(), *bs))
+                            .or_default()
+                            .push(msg);
+                    } else {
+                        failed_unowned_files.push((*bs, msg));
+                    }
                 }
             }
         }
     }
 
-    let mut cmake_in_tree_targets = BTreeSet::new();
-    let mut declared = DeclaredProject::default();
+    // Collect workspace-wide CMake context and standalone C/C++ project identity
+    // (using the exact same unowned-file filter as `seed_roots` so `seed_roots`
+    // and `analyze` always agree on root `PackageId`).
+    let mut cmake_ctx = CmakeContext::default();
+    let mut unowned_declared = DeclaredProject::default();
 
     if let Some(cmake_files) = loaded_build_files.get(&BuildSystem::Cmake) {
-        for (_, text) in cmake_files {
-            let proj = cmake::collect_targets_and_project(text, &mut cmake_in_tree_targets);
-            merge_declared_project(&mut declared, proj);
+        for (rel, text) in cmake_files {
+            let proj = cmake::collect_targets_and_project(text, &mut cmake_ctx);
+            if cargo_pkgs
+                .as_ref()
+                .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+                .is_none()
+            {
+                merge_declared_project(&mut unowned_declared, proj);
+            }
         }
     }
     if let Some(meson_files) = loaded_build_files.get(&BuildSystem::Meson) {
-        for (_, text) in meson_files {
-            merge_declared_project(&mut declared, meson::extract_project(text));
+        for (rel, text) in meson_files {
+            if cargo_pkgs
+                .as_ref()
+                .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+                .is_none()
+            {
+                merge_declared_project(&mut unowned_declared, meson::extract_project(text));
+            }
         }
     }
     if let Some(auto_files) = loaded_build_files.get(&BuildSystem::Autotools) {
         for (rel, text) in auto_files {
-            let proj = if rel.file_name().and_then(|n| n.to_str()) == Some("configure.ac") {
-                autotools::extract_configure_ac_project(text)
-            } else {
-                autotools::extract_configure_script_project(text)
-            };
-            merge_declared_project(&mut declared, proj);
+            if cargo_pkgs
+                .as_ref()
+                .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+                .is_none()
+            {
+                let proj = if is_configure_ac_like_path(rel) {
+                    autotools::extract_configure_ac_project(text)
+                } else {
+                    autotools::extract_configure_script_project(text)
+                };
+                merge_declared_project(&mut unowned_declared, proj);
+            }
         }
     }
 
-    let (pkg_id, should_set_root_path) = if let Some(explicit) = explicit_package {
-        (explicit, false)
-    } else if let Some(cargo_pkg) = try_load_cargo_root_package_id(
-        &canonical_tree_root,
-        &clean_root,
-        &source.source_id(),
-        limits.max_file_bytes,
-    ) {
-        (cargo_pkg, true)
-    } else {
-        (
-            build_system_c_package_id(source, &clean_root, &declared),
-            true,
-        )
+    let fallback_system_c_id = build_system_c_package_id(source, &clean_root, &unowned_declared);
+    for (bs, msg) in failed_unowned_files {
+        build_system_errors
+            .entry((fallback_system_c_id.clone(), bs))
+            .or_default()
+            .push(msg);
+    }
+
+    let resolve_owner = |rel: &Path| -> (PathBuf, PackageId, bool) {
+        if let Some(ref explicit) = explicit_package {
+            return (clean_root.clone(), explicit.clone(), false);
+        }
+        if let Some((pkg_dir, cargo_id)) = cargo_pkgs
+            .as_ref()
+            .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+        {
+            return (pkg_dir.clone(), cargo_id.clone(), true);
+        }
+        (clean_root.clone(), fallback_system_c_id.clone(), true)
     };
 
     let mut output = AnalyzerOutput {
@@ -392,68 +513,106 @@ fn analyze_static_blocking(
         ..AnalyzerOutput::default()
     };
 
-    let mut node = Node::new(pkg_id.clone());
-    if should_set_root_path {
-        node.path = Some(node_rel_path(&clean_root));
-        output.roots.insert(pkg_id.clone());
+    // Track `(pkg_id -> (pkg_rel_dir, is_root_member))` for every package that
+    // owns at least one C/C++ build description or source file.
+    let mut touched_packages: BTreeMap<PackageId, (PathBuf, bool)> = BTreeMap::new();
+    let mut pkg_build_systems: BTreeMap<PackageId, BTreeSet<BuildSystem>> = BTreeMap::new();
+
+    for (bs, files) in &walked.build_files {
+        for rel in files {
+            let (owner_dir, owner_id, as_root) = resolve_owner(rel);
+            touched_packages
+                .entry(owner_id.clone())
+                .or_insert((owner_dir, as_root));
+            pkg_build_systems.entry(owner_id).or_default().insert(*bs);
+        }
     }
-    output.nodes.push(node);
+    for rel in &walked.source_files {
+        let (owner_dir, owner_id, as_root) = resolve_owner(rel);
+        touched_packages
+            .entry(owner_id)
+            .or_insert((owner_dir, as_root));
+    }
 
-    // Pass 2: scan each build-system strategy (WP-3.1) and record its plan row.
-    for bs in walked.build_files.keys().copied() {
-        if let Some(files) = loaded_build_files.get(&bs) {
-            for (rel, text) in files {
-                let raw_findings = match bs {
-                    BuildSystem::Cmake => cmake::scan_cmake(text, &cmake_in_tree_targets),
-                    BuildSystem::Meson => meson::scan_meson(text),
-                    BuildSystem::Autotools => {
-                        if rel.file_name().and_then(|n| n.to_str()) == Some("configure.ac") {
-                            autotools::scan_configure_ac(text)
-                        } else {
-                            autotools::scan_configure_script(text)
-                        }
-                    }
-                    BuildSystem::Make => {
-                        let fname = rel
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("Makefile");
-                        make::scan_makefile(text, fname)
-                    }
-                    BuildSystem::BuildScript => Vec::new(),
-                };
-                append_findings_as_edges(
-                    &pkg_id,
-                    rel,
-                    &raw_findings,
-                    BUILD_FILE_CONFIDENCE,
-                    &mut output,
-                );
-            }
+    // Ensure at least one package node is emitted even when `CppAnalyzer` is
+    // called directly on an empty directory.
+    if touched_packages.is_empty() {
+        if let Some(explicit) = explicit_package.clone() {
+            touched_packages.insert(explicit, (clean_root.clone(), false));
+        } else if let Some(root_cargo_id) = cargo_pkgs
+            .as_ref()
+            .and_then(|pkgs| pkgs.get(&clean_root))
+            .cloned()
+        {
+            touched_packages.insert(root_cargo_id, (clean_root.clone(), true));
+        } else {
+            touched_packages.insert(fallback_system_c_id.clone(), (clean_root.clone(), true));
         }
+    }
 
-        let errors = build_system_errors.remove(&bs).unwrap_or_default();
-        let mut bs_row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            AnalyzerId::Cpp,
-            AnalysisStrategy::Manifest,
-            Some(bs),
-            if errors.is_empty() {
-                PlanStatus::Complete
-            } else {
-                PlanStatus::Failed
-            },
-        );
-        bs_row.attempts = 1;
-        if !errors.is_empty() {
-            bs_row.error = Some(errors.join("; "));
+    for (pkg_id, (pkg_dir, as_root)) in &touched_packages {
+        let mut node = Node::new(pkg_id.clone());
+        if *as_root {
+            node.path = Some(node_rel_path(pkg_dir));
+            output.roots.insert(pkg_id.clone());
         }
-        output.plan.push(bs_row);
+        output.nodes.push(node);
+    }
+
+    let mut findings_count_by_pkg: BTreeMap<PackageId, usize> = BTreeMap::new();
+    let mut capped_pkgs: BTreeSet<PackageId> = BTreeSet::new();
+
+    // Pass 2: scan each build-system strategy (WP-3.1).
+    for (bs, files) in &loaded_build_files {
+        for (rel, text) in files {
+            let (_, owner_id, _) = resolve_owner(rel);
+            let fname = rel.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let raw_findings = match bs {
+                BuildSystem::Cmake => cmake::scan_cmake(text, &cmake_ctx),
+                BuildSystem::Meson => meson::scan_meson(text),
+                BuildSystem::Autotools => {
+                    if is_configure_ac_like(fname) {
+                        autotools::scan_configure_ac(text, fname)
+                    } else {
+                        autotools::scan_configure_script(text)
+                    }
+                }
+                BuildSystem::Make => {
+                    let label = if fname.is_empty() { "Makefile" } else { fname };
+                    make::scan_makefile(text, label)
+                }
+                BuildSystem::BuildScript => Vec::new(),
+            };
+            append_findings_as_edges(
+                &owner_id,
+                rel,
+                &raw_findings,
+                BUILD_FILE_CONFIDENCE,
+                &mut findings_count_by_pkg,
+                &mut capped_pkgs,
+                &mut output,
+            );
+        }
+    }
+
+    // Collect in-tree header spellings per owning package so `#include <foo.h>`
+    // resolving to an in-tree header is not misreported as a system dependency.
+    let mut in_tree_headers_by_pkg: BTreeMap<PackageId, BTreeSet<String>> = BTreeMap::new();
+    for rel in &walked.source_files {
+        if is_header_file_extension(rel) {
+            let (owner_dir, owner_id, _) = resolve_owner(rel);
+            let rel_to_pkg = rel.strip_prefix(&owner_dir).unwrap_or(rel);
+            collect_in_tree_header_spellings(
+                rel_to_pkg,
+                in_tree_headers_by_pkg.entry(owner_id).or_default(),
+            );
+        }
     }
 
     // Pass 3: scan `#include <...>` across C/C++/preprocessed-assembly sources (WP-3.2).
-    let mut header_location_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut header_location_counts: BTreeMap<(PackageId, String), usize> = BTreeMap::new();
     for rel in &walked.source_files {
+        let (_, owner_id, _) = resolve_owner(rel);
         let bytes = match read_contained_bytes(
             &canonical_tree_root,
             Path::new(""),
@@ -473,34 +632,78 @@ fn analyze_static_blocking(
             }
         };
         let text = String::from_utf8_lossy(&bytes);
-        let findings = scan_system_includes(&text);
+        let empty_set = BTreeSet::new();
+        let in_tree_set = in_tree_headers_by_pkg.get(&owner_id).unwrap_or(&empty_set);
+        let findings = scan_system_includes_filtered(&text, in_tree_set);
         let mut capped = Vec::new();
         for finding in findings {
             let count = header_location_counts
-                .entry(finding.name.clone())
+                .entry((owner_id.clone(), finding.name.clone()))
                 .or_insert(0);
             if *count < MAX_LOCATIONS_PER_HEADER {
                 *count += 1;
                 capped.push(finding);
             }
         }
-        append_findings_as_edges(&pkg_id, rel, &capped, HEADER_SCAN_CONFIDENCE, &mut output);
+        append_findings_as_edges(
+            &owner_id,
+            rel,
+            &capped,
+            HEADER_SCAN_CONFIDENCE,
+            &mut findings_count_by_pkg,
+            &mut capped_pkgs,
+            &mut output,
+        );
     }
 
-    // Package-level `Manifest` (`build_system: None`) row covering the `cpp`
-    // source/header scan (and completing any pre-seeded `Running` row on resume
-    // or standalone `SystemC` roots).
-    let mut base_row = PlanRow::new(
-        PlanSubject::Package(pkg_id.clone()),
-        AnalyzerId::Cpp,
-        AnalysisStrategy::Manifest,
-        None,
-        PlanStatus::Complete,
-    );
-    base_row.attempts = 1;
-    output.plan.push(base_row);
+    // Emit per-package `Manifest` plan rows (both per-`BuildSystem` and base `None`).
+    for (pkg_id, (pkg_dir, _)) in &touched_packages {
+        if capped_pkgs.contains(pkg_id) {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: pkg_dir.clone(),
+                message: format!(
+                    "package '{pkg_id}' exceeded {MAX_FINDINGS_PER_PACKAGE}-finding cap; excess C/C++ findings omitted"
+                ),
+            });
+        }
 
-    Ok((pkg_id, canonical_tree_root, output))
+        if let Some(systems) = pkg_build_systems.get(pkg_id) {
+            for &bs in systems {
+                let errors = build_system_errors
+                    .remove(&(pkg_id.clone(), bs))
+                    .unwrap_or_default();
+                let mut bs_row = PlanRow::new(
+                    PlanSubject::Package(pkg_id.clone()),
+                    AnalyzerId::Cpp,
+                    AnalysisStrategy::Manifest,
+                    Some(bs),
+                    if errors.is_empty() {
+                        PlanStatus::Complete
+                    } else {
+                        PlanStatus::Failed
+                    },
+                );
+                bs_row.attempts = 1;
+                if !errors.is_empty() {
+                    bs_row.error = Some(errors.join("; "));
+                }
+                output.plan.push(bs_row);
+            }
+        }
+
+        let mut base_row = PlanRow::new(
+            PlanSubject::Package(pkg_id.clone()),
+            AnalyzerId::Cpp,
+            AnalysisStrategy::Manifest,
+            None,
+            PlanStatus::Complete,
+        );
+        base_row.attempts = 1;
+        output.plan.push(base_row);
+    }
+
+    let touched_set: BTreeSet<PackageId> = touched_packages.into_keys().collect();
+    Ok((touched_set, canonical_tree_root, output))
 }
 
 fn append_findings_as_edges(
@@ -508,10 +711,10 @@ fn append_findings_as_edges(
     rel_path: &Path,
     findings: &[RawFinding],
     confidence: Confidence,
+    findings_count_by_pkg: &mut BTreeMap<PackageId, usize>,
+    capped_pkgs: &mut BTreeSet<PackageId>,
     output: &mut AnalyzerOutput,
 ) {
-    // Deduplicate within a single file by `(kind, name, version_req_text)` while
-    // keeping the earliest source line and unioning `dep_kinds`.
     let mut deduped: BTreeMap<(RequirementKind, String, String), RawFinding> = BTreeMap::new();
     for finding in findings {
         let req_text = finding
@@ -533,7 +736,14 @@ fn append_findings_as_edges(
             .or_insert_with(|| finding.clone());
     }
 
+    let emitted = findings_count_by_pkg.entry(from.clone()).or_insert(0);
     for finding in deduped.into_values() {
+        if *emitted >= MAX_FINDINGS_PER_PACKAGE {
+            capped_pkgs.insert(from.clone());
+            break;
+        }
+        *emitted += 1;
+
         let kinds = if finding.dep_kinds.is_empty() {
             BTreeSet::from([DependencyKind::Normal])
         } else {
@@ -564,27 +774,58 @@ fn append_findings_as_edges(
     }
 }
 
+/// Filters out generated `configure` scripts when a sibling `configure.ac` or
+/// `configure.in` exists in the same directory. Used identically by both
+/// [`seed_roots`] and [`analyze_static_blocking`].
+fn filter_effective_build_files(
+    raw: &BTreeMap<BuildSystem, Vec<PathBuf>>,
+) -> BTreeMap<BuildSystem, Vec<PathBuf>> {
+    let configure_ac_dirs: BTreeSet<PathBuf> = raw
+        .get(&BuildSystem::Autotools)
+        .into_iter()
+        .flatten()
+        .filter(|rel| is_configure_ac_like_path(rel))
+        .map(|rel| rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf())
+        .collect();
+
+    let mut filtered = BTreeMap::new();
+    for (bs, files) in raw {
+        let kept: Vec<PathBuf> = files
+            .iter()
+            .filter(|rel| {
+                if *bs == BuildSystem::Autotools
+                    && rel.file_name().and_then(|n| n.to_str()) == Some("configure")
+                {
+                    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+                    return !configure_ac_dirs.contains(parent);
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            filtered.insert(*bs, kept);
+        }
+    }
+    filtered
+}
+
+fn nearest_cargo_package<'a>(
+    cargo_pkgs: &'a BTreeMap<PathBuf, PackageId>,
+    file_rel: &Path,
+) -> Option<(&'a PathBuf, &'a PackageId)> {
+    cargo_pkgs
+        .iter()
+        .filter(|(pkg_dir, _)| file_rel.starts_with(pkg_dir))
+        .max_by_key(|(pkg_dir, _)| pkg_dir.components().count())
+}
+
 fn walk_cpp_files(
     canonical_tree_root: &Path,
     clean_root: &Path,
     is_root: bool,
     limits: &AnalyzerLimits,
 ) -> Result<WalkedCppTree, AnalyzerError> {
-    let det_limits = DetectionLimits::default();
-    let nested_roots: BTreeSet<PathBuf> = if is_root {
-        match ProjectTree::discover_blocking(canonical_tree_root, &det_limits) {
-            Ok(tree) => detect(&tree)
-                .roots
-                .into_iter()
-                .map(|r| r.path)
-                .filter(|p| p != clean_root && p.starts_with(clean_root))
-                .collect(),
-            Err(_) => BTreeSet::new(),
-        }
-    } else {
-        BTreeSet::new()
-    };
-
     let scan_dir = canonical_tree_root.join(clean_root);
     if !scan_dir.is_dir() {
         return Err(AnalyzerError::Project(format!(
@@ -593,9 +834,41 @@ fn walk_cpp_files(
         )));
     }
 
+    let det_limits = DetectionLimits::default();
     let mut walked = WalkedCppTree::default();
+
+    // Exclude nested independent `ProjectRoot`s and unrooted `non_member_crates`
+    // (such as excluded sub-workspaces or unreferenced example crates) so root
+    // analysis never leaks across project boundaries.
+    let excluded_subdirs: BTreeSet<PathBuf> = if is_root {
+        match ProjectTree::discover_blocking(&scan_dir, &det_limits) {
+            Ok(sub_tree) => {
+                let det = detect(&sub_tree);
+                det.roots
+                    .into_iter()
+                    .map(|r| r.path)
+                    .chain(det.non_member_crates)
+                    .filter(|rel_to_scan| !rel_to_scan.as_os_str().is_empty())
+                    .map(|rel_to_scan| clean_root.join(rel_to_scan))
+                    .collect()
+            }
+            Err(DetectError::LimitExceeded(msg)) => {
+                return Err(AnalyzerError::Project(msg));
+            }
+            Err(other) => {
+                walked.diagnostics.push(AnalyzerDiagnostic {
+                    path: clean_root.to_path_buf(),
+                    message: format!("nested-root discovery warning: {other}"),
+                });
+                BTreeSet::new()
+            }
+        }
+    } else {
+        BTreeSet::new()
+    };
+
     let tree_root_for_filter = canonical_tree_root.to_path_buf();
-    let nested_for_filter = nested_roots.clone();
+    let excluded_for_filter = excluded_subdirs.clone();
 
     let mut builder = WalkBuilder::new(&scan_dir);
     builder
@@ -614,7 +887,7 @@ fn walk_cpp_files(
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir())
                 && let Ok(rel) = entry.path().strip_prefix(&tree_root_for_filter)
-                && nested_for_filter.contains(rel)
+                && excluded_for_filter.contains(rel)
             {
                 return false;
             }
@@ -720,39 +993,57 @@ fn cpp_marker_build_system(filename: &str) -> Option<BuildSystem> {
     match filename {
         "CMakeLists.txt" => Some(BuildSystem::Cmake),
         "meson.build" => Some(BuildSystem::Meson),
-        "configure.ac" | "configure" => Some(BuildSystem::Autotools),
+        "configure.ac" | "configure.in" | "configure" => Some(BuildSystem::Autotools),
         "GNUmakefile" | "makefile" | "Makefile" => Some(BuildSystem::Make),
         _ => None,
     }
 }
 
+fn is_configure_ac_like(filename: &str) -> bool {
+    matches!(filename, "configure.ac" | "configure.in")
+}
+
+fn is_configure_ac_like_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_configure_ac_like)
+}
+
 fn probe_declared_project(
     canonical_tree_root: &Path,
-    walked: &WalkedCppTree,
+    effective_build_files: &BTreeMap<BuildSystem, Vec<PathBuf>>,
+    cargo_pkgs: Option<&BTreeMap<PathBuf, PackageId>>,
     max_file_bytes: u64,
 ) -> DeclaredProject {
     let mut declared = DeclaredProject::default();
-    let mut dummy_targets = BTreeSet::new();
+    let mut dummy_ctx = CmakeContext::default();
 
     for bs in [
         BuildSystem::Cmake,
         BuildSystem::Meson,
         BuildSystem::Autotools,
     ] {
-        let Some(files) = walked.build_files.get(&bs) else {
+        let Some(files) = effective_build_files.get(&bs) else {
             continue;
         };
         for rel in files {
-            let Ok(text) =
-                read_contained_utf8(canonical_tree_root, Path::new(""), rel, max_file_bytes)
+            if cargo_pkgs
+                .and_then(|pkgs| nearest_cargo_package(pkgs, rel))
+                .is_some()
+            {
+                continue;
+            }
+            let Ok(bytes) =
+                read_contained_bytes(canonical_tree_root, Path::new(""), rel, max_file_bytes)
             else {
                 continue;
             };
+            let text = String::from_utf8_lossy(&bytes);
             let proj = match bs {
-                BuildSystem::Cmake => cmake::collect_targets_and_project(&text, &mut dummy_targets),
+                BuildSystem::Cmake => cmake::collect_targets_and_project(&text, &mut dummy_ctx),
                 BuildSystem::Meson => meson::extract_project(&text),
                 BuildSystem::Autotools => {
-                    if rel.file_name().and_then(|n| n.to_str()) == Some("configure.ac") {
+                    if is_configure_ac_like_path(rel) {
                         autotools::extract_configure_ac_project(&text)
                     } else {
                         autotools::extract_configure_script_project(&text)
@@ -779,67 +1070,6 @@ fn merge_declared_project(dst: &mut DeclaredProject, incoming: DeclaredProject) 
     }
 }
 
-fn try_load_cargo_root_package_id(
-    canonical_tree_root: &Path,
-    clean_root: &Path,
-    source_id: &SourceId,
-    max_file_bytes: u64,
-) -> Option<PackageId> {
-    let manifest_rel = clean_root.join("Cargo.toml");
-    let clean_manifest =
-        resolve_contained_file_path(canonical_tree_root, Path::new(""), &manifest_rel).ok()?;
-    if !is_contained_regular_file(canonical_tree_root, &clean_manifest) {
-        return None;
-    }
-    let text = read_contained_utf8(
-        canonical_tree_root,
-        Path::new(""),
-        &clean_manifest,
-        max_file_bytes,
-    )
-    .ok()?;
-    let doc = text.parse::<toml_edit::Document<String>>().ok()?;
-    let pkg = doc.get("package")?.as_table_like()?;
-    let name = pkg.get("name")?.as_str()?.trim();
-    if name.is_empty() {
-        return None;
-    }
-
-    let raw_version = match pkg.get("version") {
-        Some(v) if v.is_str() => v.as_str().map(str::to_owned),
-        Some(v)
-            if v.as_table_like()
-                .and_then(|t| t.get("workspace"))
-                .and_then(|b| b.as_bool())
-                == Some(true) =>
-        {
-            doc.get("workspace")
-                .and_then(|ws| ws.get("package"))
-                .and_then(|wp| wp.get("version"))
-                .and_then(|ver| ver.as_str())
-                .map(str::to_owned)
-                .or_else(|| {
-                    find_ancestor_workspace_version(
-                        canonical_tree_root,
-                        clean_root,
-                        &doc,
-                        max_file_bytes,
-                    )
-                })
-        }
-        None => Some("0.0.0".to_string()),
-        _ => None,
-    }?;
-    let semver = raw_version.trim().parse::<Version>().ok()?;
-
-    Some(PackageId {
-        name: name.to_string(),
-        version: PackageVersion::SemVer(semver),
-        source_id: source_id.clone(),
-        ecosystem: Ecosystem::Rust,
-    })
-}
-
 fn build_system_c_package_id(
     source: &FetchedSource,
     clean_root: &Path,
@@ -861,13 +1091,13 @@ fn build_system_c_package_id(
     let name = declared
         .name
         .as_deref()
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_clean_project_name(s))
         .unwrap_or(fallback_name)
         .to_string();
     let version = declared
         .version
         .as_deref()
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_clean_project_version(s))
         .unwrap_or("0.0.0")
         .to_string();
 
@@ -879,6 +1109,24 @@ fn build_system_c_package_id(
     }
 }
 
+pub(super) fn is_clean_project_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.starts_with('-')
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+}
+
+pub(super) fn is_clean_project_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_' | b'~' | b':')
+        })
+}
+
 pub(super) fn is_valid_dep_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -886,6 +1134,13 @@ pub(super) fn is_valid_dep_token(s: &str) -> bool {
         && !s.starts_with('.')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'.'))
+}
+
+/// Validates a `pkg-config` module name: must satisfy [`is_valid_dep_token`]
+/// and MUST NOT end in `.pc` (case-insensitively), because `pkg-config` treats
+/// arguments ending in `.pc` as direct filesystem paths relative to CWD.
+pub(super) fn is_valid_pkg_config_module(s: &str) -> bool {
+    is_valid_dep_token(s) && !s.to_ascii_lowercase().ends_with(".pc")
 }
 
 pub(super) fn is_valid_header_path(s: &str) -> bool {
@@ -946,7 +1201,7 @@ pub(super) fn split_pkg_spec(spec: &str) -> Option<(String, Option<VersionConstr
     for op in [">=", "<=", "==", "!=", ">>", "<<", ">", "<", "="] {
         if let Some((name, ver)) = trimmed.split_once(op) {
             let name = name.trim();
-            if !is_valid_dep_token(name) {
+            if !is_valid_pkg_config_module(name) {
                 return None;
             }
             if op == "!=" {
@@ -955,7 +1210,7 @@ pub(super) fn split_pkg_spec(spec: &str) -> Option<(String, Option<VersionConstr
             return Some((name.to_string(), parse_version_spec(op, ver)));
         }
     }
-    is_valid_dep_token(trimmed).then(|| (trimmed.to_string(), None))
+    is_valid_pkg_config_module(trimmed).then(|| (trimmed.to_string(), None))
 }
 
 pub(super) fn line_offsets(text: &str) -> Vec<usize> {
@@ -970,4 +1225,33 @@ pub(super) fn line_offsets(text: &str) -> Vec<usize> {
 
 pub(super) fn line_at(offsets: &[usize], byte_idx: usize) -> u64 {
     offsets.partition_point(|&start| start <= byte_idx) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_cpp_parsers_never_panic_and_preserve_invariants(
+            raw in prop::collection::vec(any::<u8>(), 0..2048),
+        ) {
+            fuzz_cpp_parsers(&raw);
+            // Determinism check: running twice produces identical findings.
+            let text = String::from_utf8_lossy(&raw);
+            assert_eq!(meson::scan_meson(&text).len(), meson::scan_meson(&text).len());
+            assert_eq!(
+                autotools::scan_configure_ac(&text, "configure.ac").len(),
+                autotools::scan_configure_ac(&text, "configure.ac").len(),
+            );
+        }
+
+        #[test]
+        fn prop_structured_build_fragments_never_panic(
+            frag in "([A-Za-z0-9_.'\"\\[\\]()#\\\\\\n\\t ,:=-]|PACKAGE_NAME=|AC_INIT|dependency|find_package|pkg-config|#include|<|>){0,256}",
+        ) {
+            fuzz_cpp_parsers(frag.as_bytes());
+        }
+    }
 }
