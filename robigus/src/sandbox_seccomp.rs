@@ -192,9 +192,15 @@ mod supported {
         // instructions, so the socket jumps skip over the denials and the final
         // ALLOW to land on the compiled policy's first instruction.
         let denied = denied_syscalls();
-        let skip = u8::try_from(denied.len() * 2 + 1)
+        let skip_socket = u8::try_from(denied.len() * 2 + 2)
             .map_err(|_| "sandbox seccomp deny list is too long".to_string())?;
-        program.push(instruction(JMP_JEQ_K, skip + 1, 0, libc::SYS_socket as u32));
+        let skip = skip_socket - 1;
+        program.push(instruction(
+            JMP_JEQ_K,
+            skip_socket,
+            0,
+            libc::SYS_socket as u32,
+        ));
         program.push(instruction(JMP_JEQ_K, skip, 0, libc::SYS_socketpair as u32));
         for nr in denied {
             program.push(instruction(JMP_JEQ_K, 0, 1, nr as u32));

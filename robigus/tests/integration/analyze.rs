@@ -689,12 +689,13 @@ async fn e2e_resume_skips_complete_reanalyzes_started_and_retries_error_after_fi
         source_id: fetched.source_id(),
         ecosystem: Ecosystem::Rust,
     };
+    let crates_io_url: url::Url = robigus::CRATES_IO_INDEX.parse().unwrap();
     let ok_id = PackageId {
         name: "ok-dep".into(),
         version: PackageVersion::SemVer(semver::Version::new(1, 0, 0)),
         source_id: SourceId {
             kind: SourceKind::CargoRegistry {
-                index_url: reg.index_url.clone(),
+                index_url: crates_io_url.clone(),
             },
             precise: Some(ok_cksum),
         },
@@ -705,7 +706,7 @@ async fn e2e_resume_skips_complete_reanalyzes_started_and_retries_error_after_fi
         version: PackageVersion::SemVer(semver::Version::new(1, 0, 0)),
         source_id: SourceId {
             kind: SourceKind::CargoRegistry {
-                index_url: reg.index_url.clone(),
+                index_url: crates_io_url,
             },
             precise: Some(missing_cksum.clone()),
         },
@@ -1245,7 +1246,9 @@ async fn e2e_db_inside_source_tree_is_rejected_before_creating_file() {
         .code(2);
     assert!(!inside_db.exists());
 
-    // 4. Unix symlink outside `<proj>` pointing to a target inside `<proj>` -> exit 2.
+    // 4. Unix symlink outside `<proj>` pointing to an existing or dangling target
+    //    inside `<proj>`, `symlink_to_proj/newdir/../inside.db`, or a symlinked
+    //    `<db>.logs` -> exit 2 without creating files inside `<proj>`.
     #[cfg(unix)]
     {
         let target_in_proj = proj.join("existing.db");
@@ -1258,6 +1261,42 @@ async fn e2e_db_inside_source_tree_is_rejected_before_creating_file() {
             .assert()
             .code(2);
         std::fs::remove_file(&target_in_proj).unwrap();
+
+        // Dangling symlink pointing to a non-existent file inside `<proj>`:
+        let dangling_in_proj = proj.join("dangling_inside.db");
+        let dangling_symlink = tmp.path().join("dangling_link.db");
+        std::os::unix::fs::symlink(&dangling_in_proj, &dangling_symlink).unwrap();
+        cli_with_db(tmp.path(), &dangling_symlink)
+            .args(["--offline", "analyze"])
+            .arg(&proj)
+            .assert()
+            .code(2);
+        assert!(!dangling_in_proj.exists());
+
+        // Symlinked project alias + non-existent segment + `..`:
+        let proj_link = tmp.path().join("proj_alias");
+        std::os::unix::fs::symlink(&proj, &proj_link).unwrap();
+        let dotdot_db = proj_link.join("missing_dir/../inside_via_dotdot.db");
+        cli_with_db(tmp.path(), &dotdot_db)
+            .args(["--offline", "analyze"])
+            .arg(&proj)
+            .assert()
+            .code(2);
+        assert!(!proj.join("inside_via_dotdot.db").exists());
+        assert!(!proj.join("missing_dir").exists());
+
+        // Pre-existing symlink at `<db>.logs`:
+        let sym_logs_db = tmp.path().join("sym_logs.db");
+        let sym_logs_dir = tmp.path().join("sym_logs.db.logs");
+        let outside_target = tmp.path().join("elsewhere_logs");
+        std::fs::create_dir_all(&outside_target).unwrap();
+        std::os::unix::fs::symlink(&outside_target, &sym_logs_dir).unwrap();
+        cli_with_db(tmp.path(), &sym_logs_db)
+            .args(["--offline", "analyze"])
+            .arg(&proj)
+            .assert()
+            .code(2);
+        assert!(!sym_logs_db.exists());
     }
 
     // 5. Library `analyze` returns `AnalyzerError::InvalidDatabasePath`.
@@ -1451,6 +1490,7 @@ async fn e2e_wall_clock_interruption_leaves_started_and_resumes_to_completion() 
     .unwrap();
     std::fs::write(proj.join("src/lib.rs"), "").unwrap();
 
+    let crates_io_url: url::Url = robigus::CRATES_IO_INDEX.parse().unwrap();
     let dep_ids: Vec<PackageId> = [("alpha-dep", alpha_cksum), ("beta-dep", beta_cksum)]
         .into_iter()
         .map(|(name, cksum)| PackageId {
@@ -1458,7 +1498,7 @@ async fn e2e_wall_clock_interruption_leaves_started_and_resumes_to_completion() 
             version: PackageVersion::SemVer(semver::Version::new(1, 0, 0)),
             source_id: SourceId {
                 kind: SourceKind::CargoRegistry {
-                    index_url: reg.index_url.clone(),
+                    index_url: crates_io_url.clone(),
                 },
                 precise: Some(cksum),
             },
@@ -1492,9 +1532,27 @@ async fn e2e_wall_clock_interruption_leaves_started_and_resumes_to_completion() 
         rep1.incomplete_reasons
     );
 
-    // Database integrity holds after mid-run interruption, and both `Started`
-    // and `Not_Started` nodes are queryable via CLI `print --status`.
+    // Database integrity holds after mid-run interruption, zero `Running` plan
+    // rows remain on disk, and both `Started` and `Not_Started` nodes are
+    // queryable via CLI `print --status`.
     cli_with_db(tmp.path(), &db).arg("check").assert().success();
+    let interrupted_export: Value = serde_json::from_slice(
+        &cli_with_db(tmp.path(), &db)
+            .args(["--format", "json", "export"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        interrupted_export["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["row"]["status"] != "Running"),
+        "wall-clock interruption must not leave Running plan rows behind"
+    );
     let started_out = cli_with_db(tmp.path(), &db)
         .args(["--format", "json", "print", "--status", "started"])
         .assert()
@@ -1647,4 +1705,167 @@ async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
         .assert()
         .success()
         .stdout(predicate::str::starts_with("digraph {"));
+}
+
+#[tokio::test]
+async fn e2e_max_depth_zero_in_tree_path_dep_and_root_gitmodules_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `--max-depth 0` on `path_dep` leaves non-root `path-subcrate` in
+    //    `Not_Started` with zero package plan rows and exits 5; resuming
+    //    without `--max-depth` completes both packages cleanly (exit 0).
+    let path_proj = tmp.path().join("path_dep");
+    copy_dir_normalized(&fixture_dir("path_dep"), &path_proj);
+    let depth_db = tmp.path().join("path_depth0.db");
+    cli_with_db(tmp.path(), &depth_db)
+        .args(["--offline", "analyze"])
+        .arg(&path_proj)
+        .args(["--max-depth", "0"])
+        .assert()
+        .code(5)
+        .stderr(predicate::str::contains("depth limit"));
+    cli_with_db(tmp.path(), &depth_db)
+        .arg("check")
+        .assert()
+        .success();
+
+    let not_started_out = cli_with_db(tmp.path(), &depth_db)
+        .args(["--format", "json", "print", "--status", "not-started"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let not_started: Value = serde_json::from_slice(&not_started_out).unwrap();
+    assert_eq!(not_started["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(not_started["nodes"][0]["id"]["name"], "path-subcrate");
+
+    let resumed_out = cli_with_db(tmp.path(), &depth_db)
+        .args(["--offline", "--format", "json", "analyze"])
+        .arg(&path_proj)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let resumed_val: Value = serde_json::from_slice(&resumed_out).unwrap();
+    assert_eq!(resumed_val["resumed"], true);
+    assert_eq!(resumed_val["node_count"], 2);
+    cli_with_db(tmp.path(), &depth_db)
+        .arg("check")
+        .assert()
+        .success();
+
+    // 2. Root `SourceInput::Git` enforces `[network]` allowlist and credential
+    //    scrubbing on untrusted `.gitmodules` during `analyze`.
+    let sub_repo = tmp.path().join("sub-repo");
+    let (_, sub_commit) = crate::common::materialize_git_upstream_repo(&sub_repo, tmp.path());
+
+    let super_repo = tmp.path().join("super-repo");
+    std::fs::create_dir_all(super_repo.join("src")).unwrap();
+    std::fs::write(
+        super_repo.join("Cargo.toml"),
+        "[package]\nname = \"super-app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(super_repo.join("src/lib.rs"), "").unwrap();
+
+    let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "core.fileMode=false",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                &format!("core.hooksPath={null_cfg}"),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@robigus.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(
+        &super_repo,
+        &["init", "-q", "--template=", "--object-format=sha1"],
+    );
+    // Create a gitlink entry in the index at `sub` pointing to `sub_commit`,
+    // paired with a hostile `.gitmodules` URL containing credentials and an
+    // unallowlisted host.
+    run_git(
+        &super_repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_commit},sub"),
+        ],
+    );
+    let canary_pw = "canary_gitmod_pw_sec1";
+    std::fs::write(
+        super_repo.join(".gitmodules"),
+        format!(
+            "[submodule \"evil\"]\n\tpath = sub\n\turl = https://user:{canary_pw}@evil.invalid/sub.git\n"
+        ),
+    )
+    .unwrap();
+    run_git(
+        &super_repo,
+        &["add", "Cargo.toml", "src/lib.rs", ".gitmodules"],
+    );
+    run_git(&super_repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+
+    // Verify the root git fetch options hardened by `analyze` reject the
+    // hostile `.gitmodules` URL via the network policy and scrub `canary_pw`!
+    let repo_url = url::Url::from_directory_path(&super_repo).unwrap();
+    let policy = NetworkPolicy::Allowlist.dependency_fetch_policy();
+    let hardened_opts = FetchOptions {
+        url_check: Some(Arc::new(move |url: &url::Url| {
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err("git submodule URL must not embed credentials".into());
+            }
+            let host: robigus::HostName = url
+                .host_str()
+                .unwrap()
+                .parse()
+                .map_err(|e: robigus::InvalidHost| e.to_string())?;
+            if !policy.allowlist.permits(&host) {
+                return Err("not permitted by the network allowlist".into());
+            }
+            Ok(())
+        })),
+        ..FetchOptions::default()
+    };
+    let err = fetch(
+        SourceInput::Git {
+            url: repo_url,
+            reference: robigus::model::GitReference::DefaultBranch,
+        },
+        &Cache::new(tmp.path().join("git-cache")),
+        &hardened_opts,
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("refused by the network policy"), "{msg}");
+    assert!(!msg.contains(canary_pw), "credential leaked: {msg}");
 }

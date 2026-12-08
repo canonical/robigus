@@ -27,40 +27,67 @@ pub(super) enum Inspection {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Malformed(pub(super) &'static str);
 
+/// Incremental TLS record deframer for the opening ClientHello.
+///
+/// Tracks the offset of already-validated TLS records in the caller's growing
+/// buffer so drip-fed `read()` calls advance in $O(N)$ total work rather than
+/// re-scanning and re-copying earlier fragments on every read.
+///
+/// Note on pipelined records: trailing handshake bytes *within* the TLS record
+/// that finishes the ClientHello are rejected (`complete_handshake`), whereas
+/// subsequent TLS records already buffered after that record (such as TLS 1.3
+/// middlebox-compatibility `ChangeCipherSpec`, RFC 8446 §D.4, or 0-RTT early
+/// data) are left untouched in the caller's buffer and relayed only if the
+/// ClientHello SNI check passes.
+#[derive(Debug, Default)]
+pub(super) struct Inspector {
+    scanned: usize,
+    handshake: Vec<u8>,
+}
+
+impl Inspector {
+    /// Inspects any newly appended bytes in `bytes` (which must contain all
+    /// bytes received since the start of the tunnel).
+    pub(super) fn inspect(&mut self, bytes: &[u8]) -> Result<Inspection, Malformed> {
+        loop {
+            if let Some(body) = complete_handshake(&self.handshake)? {
+                return client_hello(body)
+                    .map(|server_name| Inspection::ClientHello { server_name });
+            }
+            let rest = bytes
+                .get(self.scanned..)
+                .ok_or(Malformed("invalid ClientHello buffer state"))?;
+            if rest.len() < 5 {
+                return Ok(Inspection::Incomplete);
+            }
+            if rest[0] != RECORD_HANDSHAKE {
+                return Err(Malformed(
+                    "tunnel did not start with a TLS handshake record",
+                ));
+            }
+            // Legacy record version: 0x0301..=0x0304 in practice; only the major
+            // byte is fixed.
+            if rest[1] != 3 {
+                return Err(Malformed("unsupported TLS record version"));
+            }
+            let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            if length == 0 || length > MAX_FRAGMENT {
+                return Err(Malformed("invalid TLS record length"));
+            }
+            if rest.len() < 5 + length {
+                return Ok(Inspection::Incomplete);
+            }
+            self.handshake.extend_from_slice(&rest[5..5 + length]);
+            self.scanned += 5 + length;
+        }
+    }
+}
+
 /// Inspects the opening bytes of a tunnel. `bytes` must start at the first
 /// byte the client sent after the `CONNECT` exchange.
+#[cfg(test)]
 pub(super) fn inspect(bytes: &[u8]) -> Result<Inspection, Malformed> {
-    // A ClientHello can span several records (RFC 8446 §5.1); concatenate
-    // their fragments until the handshake message is complete.
-    let mut handshake = Vec::new();
-    let mut rest = bytes;
-    loop {
-        if let Some(body) = complete_handshake(&handshake)? {
-            return client_hello(body).map(|server_name| Inspection::ClientHello { server_name });
-        }
-        if rest.len() < 5 {
-            return Ok(Inspection::Incomplete);
-        }
-        if rest[0] != RECORD_HANDSHAKE {
-            return Err(Malformed(
-                "tunnel did not start with a TLS handshake record",
-            ));
-        }
-        // Legacy record version: 0x0301..=0x0304 in practice; only the major
-        // byte is fixed.
-        if rest[1] != 3 {
-            return Err(Malformed("unsupported TLS record version"));
-        }
-        let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
-        if length == 0 || length > MAX_FRAGMENT {
-            return Err(Malformed("invalid TLS record length"));
-        }
-        if rest.len() < 5 + length {
-            return Ok(Inspection::Incomplete);
-        }
-        handshake.extend_from_slice(&rest[5..5 + length]);
-        rest = &rest[5 + length..];
-    }
+    Inspector::default().inspect(bytes)
 }
 
 /// Returns the ClientHello body once the handshake header and body are
@@ -82,7 +109,8 @@ fn complete_handshake(handshake: &[u8]) -> Result<Option<&[u8]>, Malformed> {
         return Ok(None);
     }
     if handshake.len() > 4 + length {
-        // The ClientHello must be the only message in its flight.
+        // Coalescing another handshake message into the ClientHello record is
+        // rejected; separate subsequent records are handled after SNI passes.
         return Err(Malformed("unexpected data after the ClientHello"));
     }
     Ok(Some(&handshake[4..]))
@@ -187,6 +215,10 @@ fn sni(data: &[u8]) -> Result<String, Malformed> {
             .ok()
             .filter(|name| !name.is_empty() && name.is_ascii())
             .ok_or(Malformed("server name is not an ASCII host name"))?;
+        // RFC 6066 §3: SNI HostName is encoded without a trailing dot.
+        if name.ends_with('.') {
+            return Err(Malformed("server name must not end with a dot"));
+        }
         host = Some(name.to_owned());
     }
     host.ok_or(Malformed("empty server name list"))
@@ -277,6 +309,17 @@ mod tests {
             inspect(&split[..split.len() - 1]),
             Ok(Inspection::Incomplete)
         );
+        // Incremental byte-by-byte feeding through a single Inspector instance
+        // yields Incomplete until the final byte, then extracts the SNI.
+        let mut incremental = Inspector::default();
+        for end in 1..split.len() {
+            assert_eq!(
+                incremental.inspect(&split[..end]),
+                Ok(Inspection::Incomplete),
+                "premature completion at byte {end}"
+            );
+        }
+        assert_eq!(incremental.inspect(&split), named("static.crates.io"));
     }
 
     #[test]
@@ -315,6 +358,7 @@ mod tests {
             },
             vec![0, 0],
             sni_extension(&["caf\u{e9}.example"]),
+            sni_extension(&["index.crates.io."]),
         ] {
             cases.push(records(&hello_body(Some(&[(0, extension)])), 1));
         }

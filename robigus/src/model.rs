@@ -1533,13 +1533,21 @@ pub struct Package {
 }
 
 // 11. Source Tree Digest
+/// Default directory-depth ceiling for [`path_tree_digest`].
+const DEFAULT_TREE_DIGEST_MAX_DEPTH: usize = 64;
+/// Default entry-count ceiling for [`path_tree_digest`].
+const DEFAULT_TREE_DIGEST_MAX_ENTRIES: u64 = 500_000;
+/// Default total regular-file byte ceiling for [`path_tree_digest`] (4 GiB).
+const DEFAULT_TREE_DIGEST_MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Deterministic digest of a directory tree: SHA-256 over a domain tag, the
 /// canonically sorted file list, and each entry's contents (spec §7.2). Used
 /// to make local-path analyses reproducible.
 ///
-/// Regular files and symlinks participate; other entry types and empty
-/// directories do not. Non-UTF-8 file names are hashed lossily. Symlinks are
-/// not followed: their target path is hashed instead of the target content.
+/// Regular files and symlinks participate; empty directories do not, and
+/// non-regular entries (FIFOs, sockets, devices) or non-UTF-8 paths fail with
+/// a walk error. Symlinks are not followed: their UTF-8 target path is hashed
+/// instead of the target content.
 ///
 /// Returns the digest as 64 lowercase hex characters.
 ///
@@ -1567,11 +1575,49 @@ pub struct Package {
 /// # }
 /// ```
 pub fn path_tree_digest(root: &Path) -> Result<String, RobigusError> {
+    path_tree_digest_with_limits(
+        root,
+        DEFAULT_TREE_DIGEST_MAX_DEPTH,
+        DEFAULT_TREE_DIGEST_MAX_ENTRIES,
+        DEFAULT_TREE_DIGEST_MAX_TOTAL_BYTES,
+    )
+}
+
+/// Computes the deterministic SHA-256 tree digest of `root` subject to explicit
+/// traversal depth, entry-count, and total regular-file byte limits.
+///
+/// Relative paths and symlink targets must be valid UTF-8 so distinct byte
+/// sequences never collide through lossy `U+FFFD` replacement or sort
+/// nondeterministically across filesystems.
+pub fn path_tree_digest_with_limits(
+    root: &Path,
+    max_depth: usize,
+    max_entries: u64,
+    max_total_bytes: u64,
+) -> Result<String, RobigusError> {
     let root = root.canonicalize().map_err(FetchError::from)?;
     let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut seen_entries: u64 = 0;
     for entry in WalkDir::new(&root).follow_links(false) {
         let entry = entry.map_err(|e| FetchError::Walk(e.to_string()))?;
-        if entry.depth() == 0 || entry.file_type().is_dir() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.depth() > max_depth {
+            return Err(FetchError::Walk(format!(
+                "source tree exceeds the {max_depth}-level depth limit at '{}'",
+                entry.path().display()
+            ))
+            .into());
+        }
+        seen_entries = seen_entries.saturating_add(1);
+        if seen_entries > max_entries {
+            return Err(FetchError::Walk(format!(
+                "source tree exceeds the {max_entries}-entry limit"
+            ))
+            .into());
+        }
+        if entry.file_type().is_dir() {
             continue;
         }
         let is_symlink = entry.file_type().is_symlink();
@@ -1589,12 +1635,21 @@ pub fn path_tree_digest(root: &Path) -> Result<String, RobigusError> {
             .path()
             .strip_prefix(&root)
             .map_err(|_| FetchError::Walk("entry outside source root".to_string()))?;
-        let relative = rel_path.to_string_lossy().into_owned();
+        let relative = rel_path
+            .to_str()
+            .ok_or_else(|| {
+                FetchError::Walk(format!(
+                    "source tree contains a non-UTF-8 path at '{}'",
+                    rel_path.display()
+                ))
+            })?
+            .to_owned();
         entries.push((relative, rel_path.to_path_buf(), is_symlink));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = sha2::Sha256::new();
+    let mut grand_total_bytes: u64 = 0;
     hasher.update(b"robigus-tree-digest-v2\n");
     for (relative, rel_path, is_symlink) in entries {
         hasher.update((relative.len() as u64).to_le_bytes());
@@ -1602,7 +1657,12 @@ pub fn path_tree_digest(root: &Path) -> Result<String, RobigusError> {
         if is_symlink {
             hasher.update(b"l");
             let target = std::fs::read_link(root.join(&rel_path)).map_err(FetchError::from)?;
-            let target_str = target.to_string_lossy();
+            let target_str = target.to_str().ok_or_else(|| {
+                FetchError::Walk(format!(
+                    "symlink '{}' has a non-UTF-8 target",
+                    rel_path.display()
+                ))
+            })?;
             hasher.update((target_str.len() as u64).to_le_bytes());
             hasher.update(target_str.as_bytes());
         } else {
@@ -1617,6 +1677,13 @@ pub fn path_tree_digest(root: &Path) -> Result<String, RobigusError> {
                     break;
                 }
                 total_len = total_len.saturating_add(read as u64);
+                grand_total_bytes = grand_total_bytes.saturating_add(read as u64);
+                if grand_total_bytes > max_total_bytes {
+                    return Err(FetchError::Walk(format!(
+                        "source tree exceeds the {max_total_bytes}-byte size limit"
+                    ))
+                    .into());
+                }
                 file_hasher.update(&buffer[..read]);
             }
             hasher.update(total_len.to_le_bytes());
@@ -2292,5 +2359,37 @@ mod tests {
             BTreeSet::from(["serde".to_string(), "std".to_string()])
         );
         assert_eq!(node.status, AnalysisStatus::NotStarted);
+    }
+
+    #[test]
+    fn tree_digest_enforces_depth_entry_and_byte_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("d1/d2")).unwrap();
+        std::fs::write(dir.path().join("d1/d2/file.txt"), b"0123456789").unwrap();
+
+        assert!(path_tree_digest_with_limits(dir.path(), 2, 10, 100).is_err());
+        assert!(path_tree_digest_with_limits(dir.path(), 5, 2, 100).is_err());
+        assert!(path_tree_digest_with_limits(dir.path(), 5, 10, 5).is_err());
+        assert!(path_tree_digest_with_limits(dir.path(), 5, 10, 10).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_digest_rejects_non_utf8_paths_and_symlink_targets() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_name = OsStr::from_bytes(b"bad_\xff.txt");
+        if std::fs::write(dir.path().join(bad_name), b"x").is_ok() {
+            let err = path_tree_digest(dir.path()).unwrap_err().to_string();
+            assert!(err.contains("non-UTF-8"), "{err}");
+        }
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let bad_target = Path::new(OsStr::from_bytes(b"target_\xfe"));
+        std::os::unix::fs::symlink(bad_target, dir2.path().join("link")).unwrap();
+        let err = path_tree_digest(dir2.path()).unwrap_err().to_string();
+        assert!(err.contains("non-UTF-8"), "{err}");
     }
 }

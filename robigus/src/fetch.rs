@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use tokio::task::spawn_blocking;
@@ -177,10 +177,11 @@ impl FetchedSource {
 /// use robigus::Cache;
 ///
 /// let cache = Cache::new("/var/tmp/robigus-cache");
-/// let entry = cache.path_for("tarball", "0123abcd").unwrap();
+/// let entry = cache.path_for("tarball", "0123abcd")?;
 /// assert!(entry.ends_with("tarball/0123abcd"));
 /// // Keys may come from untrusted input and must be one safe component.
 /// assert!(cache.path_for("git", "../../etc").is_err());
+/// # Ok::<(), robigus::FetchError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct Cache {
@@ -225,15 +226,16 @@ impl Cache {
         Ok(self.root.join(kind).join(key))
     }
 
-    /// A fresh, unique scratch path under `<root>/tmp` for staging work that
-    /// is moved into the cache only once it is complete.
-    fn scratch_path(&self, label: &str) -> PathBuf {
-        static SCRATCH: AtomicU64 = AtomicU64::new(0);
-        self.root.join("tmp").join(format!(
-            "{label}-{}-{}",
-            std::process::id(),
-            SCRATCH.fetch_add(1, Ordering::Relaxed)
-        ))
+    /// A fresh, uniquely named temporary directory under `<root>/tmp` for
+    /// staging work that is moved into the cache only once complete. Uses
+    /// `O_EXCL` randomness so container PID reuse cannot collide with remnants
+    /// from an interrupted run, and cleans up automatically on drop.
+    fn scratch_dir(&self, label: &str) -> Result<tempfile::TempDir, FetchError> {
+        let tmp = self.root.join("tmp");
+        fs::create_dir_all(&tmp)?;
+        Ok(tempfile::Builder::new()
+            .prefix(&format!("{label}-"))
+            .tempdir_in(&tmp)?)
     }
 }
 
@@ -359,6 +361,24 @@ impl Default for GitOptions {
 /// redirects.
 pub type UrlCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
 
+/// Post-resolution IP-address policy for host-side HTTP and git submodule
+/// fetches (spec §7.2, §8.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DnsPolicy {
+    /// Any resolved IP address is permitted (default for operator-named root
+    /// fetches and local mock-server tests).
+    #[default]
+    Any,
+    /// Every resolved IP address must be public unicast, except when resolving
+    /// `exempt_host` (used for an operator-configured registry whose exact
+    /// `(host, port)` origin has already been lexically validated).
+    PublicOnly {
+        /// Optional case-insensitive DNS host name exempted from the
+        /// public-unicast check.
+        exempt_host: Option<String>,
+    },
+}
+
 /// Resource limits and policy for [`fetch`].
 #[derive(Clone, Default)]
 pub struct FetchOptions {
@@ -374,6 +394,9 @@ pub struct FetchOptions {
     /// project-controlled `.gitmodules` or registry `config.json` cannot
     /// redirect fetching to hosts the operator never allowed.
     pub url_check: Option<UrlCheck>,
+    /// DNS resolution policy enforced on HTTP requests (including redirects
+    /// and registry `dl` endpoints) and git submodules.
+    pub dns_policy: DnsPolicy,
 }
 
 impl std::fmt::Debug for FetchOptions {
@@ -383,6 +406,7 @@ impl std::fmt::Debug for FetchOptions {
             .field("extraction", &self.extraction)
             .field("git", &self.git)
             .field("url_check", &self.url_check.is_some())
+            .field("dns_policy", &self.dns_policy)
             .finish()
     }
 }
@@ -564,7 +588,13 @@ pub async fn fetch_tarball(
         }
     }
 
-    let bytes = download(url, &options.download, &options.url_check).await?;
+    let bytes = download(
+        url,
+        &options.download,
+        &options.url_check,
+        &options.dns_policy,
+    )
+    .await?;
     let url = url.clone();
     let cache = cache.clone();
     let limits = options.extraction;
@@ -624,16 +654,14 @@ fn fetch_git_sync(
         });
     }
 
-    let scratch = cache.scratch_path("clone");
+    let scratch_dir = cache.scratch_dir("clone")?;
+    let scratch = scratch_dir.path().join("tree");
     fs::create_dir_all(&scratch)?;
     let interrupt = Arc::new(AtomicBool::new(false));
     let cloned = {
         let _watchdog = Watchdog::start(options.git.timeout, interrupt.clone());
         checkout_tree(url, reference, &scratch, options, &interrupt)
     };
-    if cloned.is_err() {
-        let _ = fs::remove_dir_all(&scratch);
-    }
     let commit = cloned.map_err(|error| {
         if interrupt.load(Ordering::SeqCst) {
             FetchError::Git(format!(
@@ -646,13 +674,7 @@ fn fetch_git_sync(
         }
     })?;
 
-    let tree = match cache.path_for("git", &commit) {
-        Ok(tree) => tree,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&scratch);
-            return Err(error);
-        }
-    };
+    let tree = cache.path_for("git", &commit)?;
     install_into_cache(&scratch, &tree, &cache.root.join("git"))?;
 
     Ok(FetchedSource {
@@ -676,13 +698,14 @@ fn checkout_tree(
     options: &FetchOptions,
     interrupt: &AtomicBool,
 ) -> Result<String, FetchError> {
-    let follow_redirects = options.url_check.is_none();
+    let follow_redirects = options.url_check.is_none() && options.dns_policy == DnsPolicy::Any;
     let commit = clone_and_checkout(url, reference, dest, follow_redirects, interrupt)?;
     let mut fetched = 0;
     checkout_submodules(
         dest,
         &options.git,
         &options.url_check,
+        &options.dns_policy,
         interrupt,
         1,
         &mut fetched,
@@ -758,10 +781,12 @@ struct PendingSubmodule {
 /// must use an allowed scheme. Submodules configured `update = none` and
 /// entries without a gitlink in `HEAD` are skipped, as `git submodule update
 /// --init --recursive` would.
+#[allow(clippy::too_many_arguments)]
 fn checkout_submodules(
     worktree: &Path,
     options: &GitOptions,
     url_check: &Option<UrlCheck>,
+    dns_policy: &DnsPolicy,
     interrupt: &AtomicBool,
     depth: usize,
     fetched: &mut usize,
@@ -859,6 +884,59 @@ fn checkout_submodules(
                 ))
             })?;
         }
+        if !options.submodule_schemes.contains("file") {
+            if !url.username().is_empty() || url.password().is_some() {
+                return Err(FetchError::Git(format!(
+                    "submodule '{}' URL '{}' must not embed credentials",
+                    submodule.name,
+                    scrub_url_credentials(url.as_str()),
+                )));
+            }
+            let host_str = url.host_str().unwrap_or_default();
+            host_str
+                .parse::<crate::sandbox::proxy::HostName>()
+                .map_err(|error| {
+                    FetchError::Git(format!(
+                        "submodule '{}' URL '{}' has an invalid host: {error}",
+                        submodule.name,
+                        scrub_url_credentials(url.as_str()),
+                    ))
+                })?;
+        }
+        if let DnsPolicy::PublicOnly { exempt_host } = dns_policy
+            && let Some(host_str) = url.host_str()
+            && !exempt_host
+                .as_deref()
+                .is_some_and(|exempt| host_str.eq_ignore_ascii_case(exempt))
+        {
+            use std::net::ToSocketAddrs;
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<std::net::SocketAddr> = (host_str, port)
+                .to_socket_addrs()
+                .map_err(|error| {
+                    FetchError::Git(format!(
+                        "submodule '{}' host '{host_str}' DNS lookup failed: {error}",
+                        submodule.name
+                    ))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(FetchError::Git(format!(
+                    "submodule '{}' host '{host_str}' returned no DNS addresses",
+                    submodule.name
+                )));
+            }
+            if let Some(non_public) = addrs
+                .iter()
+                .find(|addr| !crate::sandbox::proxy::is_public(addr.ip()))
+            {
+                return Err(FetchError::Git(format!(
+                    "submodule '{}' host '{host_str}' resolved to non-public address {}",
+                    submodule.name,
+                    non_public.ip()
+                )));
+            }
+        }
         let dest = worktree.join(rel);
         // The superproject checkout leaves the gitlink as an empty directory
         // (or nothing); anything else means the path is already in use.
@@ -880,7 +958,7 @@ fn checkout_submodules(
             &url,
             &GitReference::Rev(submodule.commit.clone()),
             &dest,
-            url_check.is_none(),
+            url_check.is_none() && *dns_policy == DnsPolicy::Any,
             interrupt,
         )?;
         if checked_out != submodule.commit {
@@ -889,7 +967,15 @@ fn checkout_submodules(
                 submodule.name, submodule.commit
             )));
         }
-        checkout_submodules(&dest, options, url_check, interrupt, depth + 1, fetched)?;
+        checkout_submodules(
+            &dest,
+            options,
+            url_check,
+            dns_policy,
+            interrupt,
+            depth + 1,
+            fetched,
+        )?;
     }
     Ok(())
 }
@@ -1068,11 +1154,16 @@ async fn download(
     url: &Url,
     limits: &DownloadLimits,
     url_check: &Option<UrlCheck>,
+    dns_policy: &DnsPolicy,
 ) -> Result<Vec<u8>, FetchError> {
+    let safe_url = scrub_url_credentials(url.as_str());
     let failed = |error: &dyn std::fmt::Display| {
-        FetchError::Download(format!("download of {url} failed: {error}"))
+        FetchError::Download(format!("download of {safe_url} failed: {error}"))
     };
-    let response = http_client(limits, url_check)
+    if let Err(reason) = check_dns_policy_url(url, dns_policy) {
+        return Err(failed(&reason));
+    }
+    let response = http_client(limits, url_check, dns_policy)
         .map_err(|error| failed(&error))?
         .get(url.as_str())
         .send()
@@ -1088,32 +1179,109 @@ async fn download(
 /// Most redirects followed by any download (spec §7.2).
 pub(crate) const MAX_REDIRECTS: usize = 5;
 
+struct PolicyDnsResolver {
+    exempt_host: Option<String>,
+}
+
+impl reqwest::dns::Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let exempt = self
+            .exempt_host
+            .as_deref()
+            .is_some_and(|exempt| host.eq_ignore_ascii_case(exempt));
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("DNS lookup for '{host}' returned no addresses"),
+                )
+                .into());
+            }
+            if !exempt
+                && let Some(non_public) = addrs
+                    .iter()
+                    .find(|addr| !crate::sandbox::proxy::is_public(addr.ip()))
+            {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing host '{host}': resolved to non-public address {}",
+                        non_public.ip()
+                    ),
+                )
+                .into());
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(iter)
+        })
+    }
+}
+
+/// Rejects literal non-public IPv4/IPv6 URL hosts when [`DnsPolicy::PublicOnly`]
+/// is active, so IP-literal URLs cannot bypass DNS resolution checks.
+pub(crate) fn check_dns_policy_url(url: &Url, dns_policy: &DnsPolicy) -> Result<(), String> {
+    let DnsPolicy::PublicOnly { exempt_host } = dns_policy else {
+        return Ok(());
+    };
+    if let Some(host_str) = url.host_str()
+        && exempt_host
+            .as_deref()
+            .is_some_and(|exempt| host_str.eq_ignore_ascii_case(exempt))
+    {
+        return Ok(());
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4))
+            if !crate::sandbox::proxy::is_public(std::net::IpAddr::V4(v4)) =>
+        {
+            Err(format!("refusing non-public IP literal {v4}"))
+        }
+        Some(url::Host::Ipv6(v6))
+            if !crate::sandbox::proxy::is_public(std::net::IpAddr::V6(v6)) =>
+        {
+            Err(format!("refusing non-public IP literal {v6}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The HTTP client for every download: robigus user agent, the connect and
-/// whole-request timeouts, and the restricted redirect policy.
-///
-/// `url_check`, when set, is applied to every redirect target (see
-/// [`UrlCheck`]).
+/// whole-request timeouts, the restricted redirect policy, and optional
+/// post-resolution DNS filtering.
 pub(crate) fn http_client(
     limits: &DownloadLimits,
     url_check: &Option<UrlCheck>,
+    dns_policy: &DnsPolicy,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(http_user_agent())
         .connect_timeout(limits.connect_timeout)
         .timeout(limits.timeout)
-        .redirect(redirect_policy(url_check.clone()))
-        .build()
+        .redirect(redirect_policy(url_check.clone(), dns_policy.clone()));
+    if let DnsPolicy::PublicOnly { exempt_host } = dns_policy {
+        builder = builder.dns_resolver(Arc::new(PolicyDnsResolver {
+            exempt_host: exempt_host.clone(),
+        }));
+    }
+    builder.build()
 }
 
 /// At most [`MAX_REDIRECTS`] hops, never from `https` to anything else (spec
-/// §7.2), and — when a [`UrlCheck`] is installed — every redirect target must
-/// pass the caller's network policy. Redirects to other hosts are followed;
-/// reqwest removes `Authorization` (and cookies) whenever the scheme, host or
-/// port changes, so registry tokens are never forwarded.
-fn redirect_policy(url_check: Option<UrlCheck>) -> reqwest::redirect::Policy {
+/// §7.2), and — when a [`UrlCheck`] or [`DnsPolicy::PublicOnly`] is installed
+/// — every redirect target must pass the caller's network policy. Redirects to
+/// other hosts are followed; reqwest removes `Authorization` (and cookies)
+/// whenever the scheme, host or port changes, so registry tokens are never
+/// forwarded.
+fn redirect_policy(
+    url_check: Option<UrlCheck>,
+    dns_policy: DnsPolicy,
+) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        let checked =
-            check_redirect(attempt.url(), attempt.previous()).and_then(|()| match &url_check {
+        let checked = check_redirect(attempt.url(), attempt.previous())
+            .and_then(|()| match &url_check {
                 Some(check) => check(attempt.url()).map_err(|reason| {
                     format!(
                         "redirect to '{}' was refused by the network policy: {}",
@@ -1122,6 +1290,15 @@ fn redirect_policy(url_check: Option<UrlCheck>) -> reqwest::redirect::Policy {
                     )
                 }),
                 None => Ok(()),
+            })
+            .and_then(|()| {
+                check_dns_policy_url(attempt.url(), &dns_policy).map_err(|reason| {
+                    format!(
+                        "redirect to '{}' was refused by the DNS policy: {}",
+                        scrub_url_credentials(attempt.url().as_str()),
+                        reason
+                    )
+                })
             });
         match checked {
             Ok(()) => attempt.follow(),
@@ -1199,14 +1376,12 @@ fn install_tarball(
         });
     }
 
-    let staging = cache.scratch_path("extract");
-    let archive = staging.with_extension("archive");
-    fs::create_dir_all(cache.root.join("tmp"))?;
+    let work = cache.scratch_dir("extract")?;
+    let archive = work.path().join("source.archive");
+    let staging = work.path().join("staging");
     fs::write(&archive, bytes)?;
-    // `extract_tarball` removes `staging` itself on failure.
-    let extracted = extract_tarball(&archive, &staging, limits);
+    extract_tarball(&archive, &staging, limits)?;
     let _ = fs::remove_file(&archive);
-    extracted?;
 
     install_into_cache(&staging, &tree, &cache.root.join("tarball"))?;
 
@@ -1681,10 +1856,11 @@ pub async fn fetch_registry(
     {
         return Ok(cached_registry_source(request, tree, digest.clone())?);
     }
-    let client = crate::registry::RegistryClient::new_with_url_policy(
+    let client = crate::registry::RegistryClient::new_with_policies(
         request.registry.clone(),
         options.download,
         options.url_check.clone(),
+        &options.dns_policy,
     )?;
     let downloaded = client
         .download_crate(
@@ -1700,13 +1876,19 @@ pub async fn fetch_registry(
         version: record.vers.clone(),
         yanked: Some(record.yanked),
     };
-    let (cache, limits, cksum) = (cache.clone(), options.extraction, record.cksum.clone());
+    let (cache, limits, cksum, req_version) = (
+        cache.clone(),
+        options.extraction,
+        record.cksum.clone(),
+        request.version.clone(),
+    );
     let tree = spawn_blocking(move || {
         install_crate(
             &downloaded.bytes,
             &cksum,
             &record.name,
             &record.vers,
+            &req_version,
             &cache,
             &limits,
         )
@@ -1816,53 +1998,74 @@ fn single_top_level_dir(root: &Path) -> Result<PathBuf, FetchError> {
 
 /// Extracts a verified `.crate` into `crate/<cksum>` with the full
 /// extraction hardening, requiring exactly one top-level `<name>-<version>`
-/// directory. Returns that directory.
+/// directory (on cold installs, warm-cache hits, and concurrent race losses)
+/// and confining every symlink inside that directory. Returns that directory.
 fn install_crate(
     bytes: &[u8],
     cksum: &str,
     name: &str,
     version: &str,
+    requested_version: &semver::Version,
     cache: &Cache,
     limits: &ExtractionLimits,
 ) -> Result<PathBuf, FetchError> {
+    let expected_dir = format!("{name}-{version}");
     let entry = cache.path_for("crate", cksum)?;
     if entry.is_dir() {
-        return single_top_level_dir(&entry);
+        return verified_crate_dir(&entry, name, requested_version, &expected_dir);
     }
-    let staging = cache.scratch_path("crate");
-    let archive = staging.with_extension("crate");
-    fs::create_dir_all(cache.root.join("tmp"))?;
+    let work = cache.scratch_dir("crate")?;
+    let archive = work.path().join("source.crate");
+    let staging = work.path().join("staging");
     fs::write(&archive, bytes)?;
     if detect_compression(&archive)? != Compression::Gzip {
-        let _ = fs::remove_file(&archive);
         return Err(FetchError::Extraction(
             "a .crate archive must be gzip-compressed".into(),
         ));
     }
-    let extracted = extract_tarball(&archive, &staging, limits);
+    extract_tarball(&archive, &staging, limits)?;
     let _ = fs::remove_file(&archive);
-    extracted?;
-    let checked = single_top_level_dir(&staging).and_then(|top| {
-        let expected = format!("{name}-{version}");
-        if top
-            .file_name()
-            .is_some_and(|found| found == expected.as_str())
-        {
-            Ok(())
-        } else {
-            Err(FetchError::Extraction(format!(
-                "the .crate's top-level directory must be '{expected}', found '{}'",
-                top.file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-            )))
-        }
-    });
-    if let Err(error) = checked {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(error);
-    }
+    let top = verified_crate_dir(&staging, name, requested_version, &expected_dir)?;
+    verify_tree_symlinks_confined(&top)?;
     install_into_cache(&staging, &entry, &cache.root.join("crate"))?;
-    single_top_level_dir(&entry)
+    verified_crate_dir(&entry, name, requested_version, &expected_dir)
+}
+
+fn verified_crate_dir(
+    root: &Path,
+    name: &str,
+    requested_version: &semver::Version,
+    expected_dir: &str,
+) -> Result<PathBuf, FetchError> {
+    let top = single_top_level_dir(root)?;
+    let found = top.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if found != expected_dir
+        || crate::registry::cached_crate_identity(found, name, requested_version).is_none()
+    {
+        return Err(FetchError::Extraction(format!(
+            "the .crate's top-level directory must be '{expected_dir}', found '{}'",
+            crate::credentials::bounded(
+                &top.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            )
+        )));
+    }
+    Ok(top)
+}
+
+fn verify_tree_symlinks_confined(tree: &Path) -> Result<(), FetchError> {
+    let canonical = tree.canonicalize()?;
+    for entry in walkdir::WalkDir::new(&canonical).min_depth(1) {
+        let entry = entry.map_err(|error| FetchError::Extraction(error.to_string()))?;
+        if entry.file_type().is_symlink() {
+            let rel = entry
+                .path()
+                .strip_prefix(&canonical)
+                .map_err(|_| FetchError::Extraction("symlink path outside crate root".into()))?;
+            verify_symlink_confined(&canonical, rel)?;
+        }
+    }
+    Ok(())
 }
 
 fn http_user_agent() -> String {
@@ -2597,10 +2800,12 @@ mod tests {
             max_bytes: 1024,
             ..DownloadLimits::default()
         };
-        let error = download(&url, &limits, &None).await.unwrap_err();
+        let error = download(&url, &limits, &None, &DnsPolicy::Any)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("download limit"), "{error}");
         assert_eq!(
-            download(&url, &DownloadLimits::default(), &None)
+            download(&url, &DownloadLimits::default(), &None, &DnsPolicy::Any)
                 .await
                 .unwrap()
                 .len(),
@@ -2615,7 +2820,9 @@ mod tests {
             timeout: Duration::from_millis(100),
             ..DownloadLimits::default()
         };
-        let error = download(&url, &limits, &None).await.unwrap_err();
+        let error = download(&url, &limits, &None, &DnsPolicy::Any)
+            .await
+            .unwrap_err();
         assert!(matches!(error, FetchError::Download(_)), "{error}");
     }
 
@@ -3039,9 +3246,14 @@ mod tests {
             }
         });
         let refused = Url::parse(&format!("{}/refused", server.uri())).unwrap();
-        let error = download(&refused, &DownloadLimits::default(), &Some(check.clone()))
-            .await
-            .unwrap_err();
+        let error = download(
+            &refused,
+            &DownloadLimits::default(),
+            &Some(check.clone()),
+            &DnsPolicy::Any,
+        )
+        .await
+        .unwrap_err();
         let full_chain = format!("{error:?} {error}");
         assert!(
             error.to_string().contains("error following redirect"),
@@ -3053,9 +3265,14 @@ mod tests {
         );
 
         let allowed_url = Url::parse(&format!("{}/allowed", server.uri())).unwrap();
-        let body = download(&allowed_url, &DownloadLimits::default(), &Some(check))
-            .await
-            .unwrap();
+        let body = download(
+            &allowed_url,
+            &DownloadLimits::default(),
+            &Some(check),
+            &DnsPolicy::Any,
+        )
+        .await
+        .unwrap();
         assert_eq!(body, b"followed".to_vec());
     }
 
@@ -3091,5 +3308,118 @@ mod tests {
             "expected git fetch error when redirect is disabled, got: {err}"
         );
         // `target` expects 0 requests; verified on drop of `target`.
+    }
+
+    #[tokio::test]
+    async fn dns_policy_public_only_refuses_loopback_unless_exempted() {
+        let (server, ip_url) = serve(b"ok".to_vec(), Duration::ZERO).await;
+        let port = ip_url.port().unwrap();
+        let localhost_url = Url::parse(&format!("http://localhost:{port}/archive.tar")).unwrap();
+
+        let strict = DnsPolicy::PublicOnly { exempt_host: None };
+        // Refuses both IP-literal loopback and DNS-resolved `localhost`.
+        let ip_err = download(&ip_url, &DownloadLimits::default(), &None, &strict)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ip_err.contains("non-public"), "{ip_err}");
+
+        let dns_err = download(&localhost_url, &DownloadLimits::default(), &None, &strict)
+            .await
+            .unwrap_err();
+        assert!(matches!(dns_err, FetchError::Download(_)), "{dns_err}");
+
+        // Case-insensitive `exempt_host` permits the operator-configured host.
+        let exempted = DnsPolicy::PublicOnly {
+            exempt_host: Some("LOCALHOST".into()),
+        };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/archive.tar"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(b"ok".to_vec()))
+            .mount(&server)
+            .await;
+        let body = download(&localhost_url, &DownloadLimits::default(), &None, &exempted)
+            .await
+            .unwrap();
+        assert_eq!(body, b"ok");
+    }
+
+    #[tokio::test]
+    async fn network_submodules_reject_credentials_ip_literals_and_private_dns_without_url_check() {
+        if !git_available() {
+            return;
+        }
+        for (bad_url, expected) in [
+            (
+                "https://user:sub-secret-pw@github.com/org/repo.git",
+                "credentials",
+            ),
+            ("https://127.0.0.1/org/repo.git", "invalid host"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (superproject, _) = superproject_with_submodule(dir.path());
+            git(
+                &superproject,
+                &[
+                    "config",
+                    "-f",
+                    ".gitmodules",
+                    "submodule.vendor/sub.url",
+                    bad_url,
+                ],
+            );
+            git(&superproject, &["add", "-A"]);
+            git(&superproject, &["commit", "-q", "-m", "bad submodule"]);
+            let (cache, _cache_dir) = temp_cache();
+            let err = fetch_git(
+                &file_url(&superproject),
+                &GitReference::DefaultBranch,
+                &cache,
+                &FetchOptions::default(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(expected), "{bad_url}: {err}");
+            assert!(!err.contains("sub-secret-pw"), "{err}");
+        }
+
+        // DnsPolicy::PublicOnly rejects a DNS name (`localhost`) that resolves
+        // to loopback even when `url_check` is None.
+        let dir = tempfile::tempdir().unwrap();
+        let (superproject, _) = superproject_with_submodule(dir.path());
+        git(
+            &superproject,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                "submodule.vendor/sub.url",
+                "https://localhost/org/repo.git",
+            ],
+        );
+        git(&superproject, &["add", "-A"]);
+        git(
+            &superproject,
+            &["commit", "-q", "-m", "localhost submodule"],
+        );
+        let (cache, _cache_dir) = temp_cache();
+        let options = FetchOptions {
+            dns_policy: DnsPolicy::PublicOnly { exempt_host: None },
+            ..FetchOptions::default()
+        };
+        let err = fetch_git(
+            &file_url(&superproject),
+            &GitReference::DefaultBranch,
+            &cache,
+            &options,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("non-public") || err.contains("DNS") || err.contains("invalid host"),
+            "{err}"
+        );
     }
 }

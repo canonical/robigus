@@ -359,6 +359,54 @@ fn target_identity(target: &Target) -> (String, String) {
     )
 }
 
-fn target_key(target: &Target) -> ((String, String), Option<PathBuf>) {
-    (target_identity(target), target.path.clone())
+fn target_key(target: &Target) -> ((String, String), bool, Option<PathBuf>) {
+    (
+        target_identity(target),
+        target.path.is_none(),
+        target.path.clone(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Ecosystem, PackageVersion, SourceId, TargetKind};
+
+    #[test]
+    fn normalize_target_dedup_prefers_present_path_over_none() {
+        let pkg = PackageId {
+            name: "demo".into(),
+            version: PackageVersion::SemVer(semver::Version::new(0, 1, 0)),
+            source_id: SourceId {
+                kind: SourceKind::Path {
+                    path: PathBuf::from("/tmp/demo"),
+                },
+                precise: Some("a".repeat(64)),
+            },
+            ecosystem: Ecosystem::Rust,
+        };
+        let mut node = Node::new(pkg);
+        node.targets = vec![
+            Target {
+                name: "demo".into(),
+                kind: TargetKind::RustLib { proc_macro: false },
+                path: None,
+            },
+            Target {
+                name: "demo".into(),
+                kind: TargetKind::RustLib { proc_macro: false },
+                path: Some(PathBuf::from("src/lib.rs")),
+            },
+        ];
+        let mut output = AnalyzerOutput {
+            nodes: vec![node],
+            ..AnalyzerOutput::default()
+        };
+        output.normalize();
+        assert_eq!(output.nodes[0].targets.len(), 1);
+        assert_eq!(
+            output.nodes[0].targets[0].path.as_deref(),
+            Some(Path::new("src/lib.rs"))
+        );
+    }
 }

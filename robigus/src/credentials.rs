@@ -11,8 +11,9 @@
 //! output, the parsed token, and the `Authorization` header bytes it hands
 //! to the HTTP client) are zeroed when dropped, but the HTTP stack may copy
 //! header bytes into its own write buffers, which robigus cannot reach.
-//! Core dumps are therefore disabled *before* any token is read, and a
-//! token is refused if that fails, so such copies cannot reach a dump.
+//! Core dumps are therefore permanently disabled *before* any token is read
+//! (a one-way process-wide latch), and a token is refused if that fails, so
+//! residual copies cannot reach a dump.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -143,10 +144,47 @@ impl RegistryToken {
         Ok(value)
     }
 
-    /// Replaces every occurrence of the token in `text` with `<redacted>`.
+    /// Replaces every occurrence of the token (raw, form-encoded, and
+    /// RFC-3986 partially percent-encoded as `Url::parse` emits) in `text`
+    /// with `<redacted>`.
     pub(crate) fn redact(&self, text: &str) -> String {
-        text.replace(self.secret.as_str(), "<redacted>")
+        let mut out = text.replace(self.secret.as_str(), "<redacted>");
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(self.secret.as_bytes()).collect();
+        let url_partial = percent_encode_url_specials(self.secret.as_str());
+        for candidate in [
+            encoded.as_str(),
+            encoded.to_ascii_lowercase().as_str(),
+            url_partial.as_str(),
+            url_partial.to_ascii_lowercase().as_str(),
+        ] {
+            if candidate != self.secret.as_str() && !candidate.is_empty() {
+                out = out.replace(candidate, "<redacted>");
+            }
+        }
+        out
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(raw: &str) -> Self {
+        Self::new(raw, CoreDumpGuard::acquire().unwrap()).unwrap()
+    }
+}
+
+fn percent_encode_url_specials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if matches!(
+            byte,
+            b' ' | b'"' | b'<' | b'>' | b'`' | b'{' | b'}' | b'^' | b'|' | b'\\'
+        ) || byte >= 0x80
+        {
+            out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push(char::from(byte));
+        }
+    }
+    out
 }
 
 /// A byte buffer zeroed on drop, owned by a [`bytes::Bytes`].
@@ -164,30 +202,18 @@ impl fmt::Debug for RegistryToken {
     }
 }
 
-/// Keeps core dumps (and `ptrace` attachment by other unprivileged
-/// processes) disabled while any token, or any read of one, is in progress.
+/// Permanently disables core dumps (and `ptrace` attachment by other
+/// unprivileged processes) before any token is read.
 ///
-/// Guards are reference-counted under one process-wide lock: the first
-/// acquisition records the previous setting and disables dumps, and the
-/// last release restores it. Acquisition, release and the count update all
-/// happen under that lock, so a release cannot restore dumps while another
-/// thread is acquiring.
+/// This is a one-way process-wide latch (`SECURITY.md`): once token bytes
+/// have entered the process, residual copies may linger in HTTP stack write
+/// buffers, allocator chunks, or `environ` after [`RegistryToken`] drops, so
+/// `PR_SET_DUMPABLE` is never restored to `1`.
 struct CoreDumpGuard(());
 
-/// The number of live guards, and the setting to restore when it reaches 0.
-struct DumpState {
-    holders: usize,
-    #[cfg(target_os = "linux")]
-    previous: Option<rustix::process::DumpableBehavior>,
-}
+static DUMP_STATE: Mutex<()> = Mutex::new(());
 
-static DUMP_STATE: Mutex<DumpState> = Mutex::new(DumpState {
-    holders: 0,
-    #[cfg(target_os = "linux")]
-    previous: None,
-});
-
-fn dump_state() -> std::sync::MutexGuard<'static, DumpState> {
+fn dump_state() -> std::sync::MutexGuard<'static, ()> {
     DUMP_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -196,27 +222,22 @@ fn dump_state() -> std::sync::MutexGuard<'static, DumpState> {
 #[cfg(test)]
 thread_local! {
     /// Guards acquired minus guards dropped on this thread. Unlike the
-    /// process-wide count, other test threads cannot change it.
+    /// process-wide latch, other test threads cannot change it.
     static THREAD_GUARDS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 impl CoreDumpGuard {
-    /// Disables core dumps for the process, failing closed: if they cannot
-    /// be disabled, no token may be read.
+    /// Permanently disables core dumps for the process, failing closed: if
+    /// they cannot be disabled, no token may be read.
     fn acquire() -> Result<Arc<Self>, String> {
-        let mut state = dump_state();
-        if state.holders == 0 {
-            #[cfg(target_os = "linux")]
-            {
-                use rustix::process::{DumpableBehavior, dumpable_behavior, set_dumpable_behavior};
-                let previous = dumpable_behavior().ok();
-                set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(|error| {
-                    format!("cannot disable core dumps before reading a registry token: {error}")
-                })?;
-                state.previous = previous;
-            }
+        let _state = dump_state();
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+            set_dumpable_behavior(DumpableBehavior::NotDumpable).map_err(|error| {
+                format!("cannot disable core dumps before reading a registry token: {error}")
+            })?;
         }
-        state.holders += 1;
         #[cfg(test)]
         THREAD_GUARDS.with(|count| count.set(count.get() + 1));
         Ok(Arc::new(Self(())))
@@ -227,14 +248,6 @@ impl Drop for CoreDumpGuard {
     fn drop(&mut self) {
         #[cfg(test)]
         THREAD_GUARDS.with(|count| count.set(count.get() - 1));
-        let mut state = dump_state();
-        state.holders = state.holders.saturating_sub(1);
-        #[cfg(target_os = "linux")]
-        if state.holders == 0
-            && let Some(previous) = state.previous.take()
-        {
-            let _ = rustix::process::set_dumpable_behavior(previous);
-        }
     }
 }
 
@@ -414,6 +427,18 @@ fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
         if !path.is_absolute() {
             return Err("the path must be absolute".into());
         }
+        let raw_bytes = path.as_os_str().as_encoded_bytes();
+        if raw_bytes.len() > 1 && raw_bytes.ends_with(b"/") {
+            return Err("not a regular file".into());
+        }
+        // Inspect raw slash-delimited segments before `Path::components()`,
+        // which silently strips non-leading `.` segments on Unix.
+        if raw_bytes
+            .split(|&b| b == b'/')
+            .any(|segment| segment == b"." || segment == b"..")
+        {
+            return Err("the path must not contain `.` or `..`".to_string());
+        }
         let refuse_link = |at: &Path, error: Errno| match error {
             // O_NOFOLLOW on a symlink: ELOOP for the final component,
             // ENOTDIR when a symlink is used as a directory with O_DIRECTORY.
@@ -467,17 +492,25 @@ fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
                 stat.st_mode & 0o777
             ));
         }
-        if u64::try_from(stat.st_size).unwrap_or(u64::MAX) > MAX_TOKEN_FILE {
+        let file_size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+        if file_size > MAX_TOKEN_FILE {
             return Err("the file is too large to be a token".into());
         }
-        let mut contents = Zeroizing::new(Vec::new());
+        let capacity = usize::try_from(file_size).unwrap_or(0).saturating_add(1);
+        let mut contents = Zeroizing::new(Vec::with_capacity(capacity));
         std::fs::File::from(file)
-            .take(MAX_TOKEN_FILE)
+            .take(MAX_TOKEN_FILE + 1)
             .read_to_end(&mut contents)
             .map_err(|error| format!("cannot read: {error}"))?;
+        if contents.len() as u64 > MAX_TOKEN_FILE {
+            return Err("the file is too large to be a token".into());
+        }
         let text =
             std::str::from_utf8(&contents).map_err(|_| "the token is not UTF-8".to_string())?;
-        Ok(Zeroizing::new(text.lines().next().unwrap_or("").to_owned()))
+        let first = text.lines().next().unwrap_or("");
+        let mut line = Zeroizing::new(String::with_capacity(first.len()));
+        line.push_str(first);
+        Ok(line)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -491,6 +524,29 @@ struct ProviderResponse {
     reuse: Reuse,
 }
 
+/// Trusted host shell used on Linux to close non-stdio file descriptors
+/// inherited from robigus's parent before exec'ing the credential provider.
+#[cfg(target_os = "linux")]
+const FD_SANITIZER: &str = "/usr/bin/bash";
+
+/// Closes every inherited descriptor above stderr (`fd > 2`), verifies none
+/// survived, and `exec`s the provider passed via positional parameters (never
+/// interpolated into shell syntax).
+#[cfg(target_os = "linux")]
+const SANITIZE_PROVIDER_FDS: &str = r#"for entry in /proc/self/fd/*; do
+  fd=${entry##*/}
+  case $fd in ''|*[!0-9]*) echo "robigus: unexpected descriptor entry" >&2; exit 125;; esac
+  if [ "$fd" -gt 2 ]; then exec {fd}>&-; fi
+done
+for entry in /proc/self/fd/*; do
+  fd=${entry##*/}
+  if [ "$fd" -gt 2 ] && [ -e "$entry" ]; then
+    target=$(readlink "$entry" 2>/dev/null)
+    case $target in /proc/*/fd) ;; *) echo "robigus: descriptor $fd survived sanitation" >&2; exit 125;; esac
+  fi
+done
+exec "$@""#;
+
 /// Runs a Cargo-protocol credential provider for a `read` token.
 fn run_provider(
     program: &Path,
@@ -498,12 +554,49 @@ fn run_provider(
     index_url: &str,
     registry_name: Option<&str>,
 ) -> Result<ProviderResponse, String> {
+    run_provider_with_timeout(program, args, index_url, registry_name, PROCESS_TIMEOUT)
+}
+
+fn run_provider_with_timeout(
+    program: &Path,
+    args: &[String],
+    index_url: &str,
+    registry_name: Option<&str>,
+    timeout: Duration,
+) -> Result<ProviderResponse, String> {
     if !program.is_absolute() {
         return Err("the program path must be absolute".into());
     }
-    let mut command = Command::new(program);
+    #[cfg(target_os = "linux")]
+    {
+        let meta = std::fs::metadata(program).map_err(|error| format!("cannot start: {error}"))?;
+        if !meta.is_file() {
+            return Err("cannot start: not a regular file".into());
+        }
+        rustix::fs::access(program, rustix::fs::Access::EXEC_OK)
+            .map_err(|error| format!("cannot start: {error}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut cmd = Command::new(FD_SANITIZER);
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            SANITIZE_PROVIDER_FDS,
+            "robigus-fd-sanitizer",
+        ])
+        .arg(program)
+        .arg("--cargo-plugin");
+        cmd
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut cmd = Command::new(program);
+        cmd.arg("--cargo-plugin");
+        cmd
+    };
     command
-        .arg("--cargo-plugin")
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -513,8 +606,6 @@ fn run_provider(
             command.env(key, value);
         }
     }
-    // Rust opens files and pipes close-on-exec, so the provider inherits
-    // only stdio.
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot start: {error}"))?;
@@ -523,15 +614,16 @@ fn run_provider(
 
     let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Result<Zeroizing<String>, String>>();
     let reader = std::thread::spawn(move || read_protocol_lines(stdout, &lines_tx));
-    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
     let next_line = || -> Result<Zeroizing<String>, String> {
         let wait = deadline.saturating_duration_since(Instant::now());
         match lines_rx.recv_timeout(wait) {
             Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                "timed out after {} seconds",
-                PROCESS_TIMEOUT.as_secs()
-            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(format!("timed out after {} seconds", timeout.as_secs()))
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err("exited without a response".into())
             }
@@ -569,32 +661,119 @@ fn run_provider(
     })();
     drop(stdin);
     let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader.join();
-    result
+    let status = child.wait().ok();
+    // Only join the stdout reader when the protocol completed; if the provider
+    // timed out or failed while a spawned grandchild still holds stdout open,
+    // `reader.join()` would block past `timeout`.
+    if result.is_ok() {
+        let _ = reader.join();
+    }
+    match result {
+        Err(reason) if reason == "exited without a response" => {
+            if let Some(code) = status.and_then(|s| s.code()) {
+                Err(format!("exited without a response (status {code})"))
+            } else {
+                Err(reason)
+            }
+        }
+        other => other,
+    }
 }
 
+/// Reads up to two non-empty protocol lines (hello + response) using
+/// zeroizing buffers throughout, so raw provider stdout never lands in an
+/// unzeroized `BufReader` heap allocation.
 fn read_protocol_lines(
-    stdout: std::process::ChildStdout,
+    mut stdout: std::process::ChildStdout,
     lines: &std::sync::mpsc::Sender<Result<Zeroizing<String>, String>>,
 ) {
-    let mut reader = std::io::BufReader::new(stdout.take(MAX_RESPONSE as u64 * 2));
+    const CHUNK: usize = 4096;
+    const STREAM_LIMIT: usize = MAX_RESPONSE * 2;
+    let mut scratch = Zeroizing::new(vec![0u8; CHUNK]);
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_RESPONSE + CHUNK));
+    let mut total_read: usize = 0;
+    let mut sent: usize = 0;
+
     loop {
-        let mut line = Zeroizing::new(String::new());
-        match std::io::BufRead::read_line(&mut reader, &mut line) {
-            Ok(0) => return,
-            Ok(_) if line.len() > MAX_RESPONSE => {
+        if let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
+            let line_len = newline_pos + 1;
+            if line_len > MAX_RESPONSE {
                 let _ = lines.send(Err("sent an oversized message".into()));
                 return;
             }
-            Ok(_) if line.trim().is_empty() => continue,
-            Ok(_) => {
+            let maybe_line = match std::str::from_utf8(&buf[..line_len]) {
+                Ok(text) if text.trim().is_empty() => None,
+                Ok(text) => {
+                    let mut line = Zeroizing::new(String::with_capacity(text.len()));
+                    line.push_str(text);
+                    Some(line)
+                }
+                Err(_) => {
+                    let _ = lines.send(Err("sent output that is not UTF-8".into()));
+                    return;
+                }
+            };
+            let remaining = buf.len() - line_len;
+            buf.copy_within(line_len.., 0);
+            buf[remaining..].fill(0);
+            buf.truncate(remaining);
+            if let Some(line) = maybe_line {
                 if lines.send(Ok(line)).is_err() {
                     return;
                 }
+                sent += 1;
+                // Stop after hello + response so a daemonizing grandchild that
+                // keeps stdout open cannot block `reader.join()`.
+                if sent >= 2 {
+                    return;
+                }
             }
-            Err(_) => {
+            continue;
+        }
+
+        if buf.len() > MAX_RESPONSE || total_read >= STREAM_LIMIT {
+            let _ = lines.send(Err("sent an oversized message".into()));
+            return;
+        }
+
+        let max_chunk = CHUNK.min(STREAM_LIMIT - total_read);
+        match stdout.read(&mut scratch[..max_chunk]) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return;
+                }
+                if buf.len() > MAX_RESPONSE {
+                    let _ = lines.send(Err("sent an oversized message".into()));
+                    return;
+                }
+                match std::str::from_utf8(&buf) {
+                    Ok(text) if text.trim().is_empty() => return,
+                    Ok(text) => {
+                        let mut line = Zeroizing::new(String::with_capacity(text.len()));
+                        line.push_str(text);
+                        buf.fill(0);
+                        buf.clear();
+                        let _ = lines.send(Ok(line));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = lines.send(Err("sent output that is not UTF-8".into()));
+                        return;
+                    }
+                }
+            }
+            Ok(n) => {
+                total_read += n;
+                buf.extend_from_slice(&scratch[..n]);
+                scratch[..n].fill(0);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                 let _ = lines.send(Err("sent output that is not UTF-8".into()));
+                return;
+            }
+            Err(error) => {
+                let _ = lines.send(Err(format!("cannot read output: {error}")));
                 return;
             }
         }
@@ -663,7 +842,10 @@ fn parse_provider_response(line: &str) -> Result<ProviderResponse, String> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
-            Reuse::Until(Instant::now() + Duration::from_secs(expiration.saturating_sub(now)))
+            let ttl = Duration::from_secs(expiration.saturating_sub(now));
+            Instant::now()
+                .checked_add(ttl)
+                .map_or(Reuse::Session, Reuse::Until)
         }
         Some(_) => return Err("sent an unknown cache mode".into()),
     };
@@ -717,6 +899,11 @@ mod tests {
         assert_eq!(
             secret.redact(&format!("server said: bad token {CANARY}!")),
             "server said: bad token <redacted>!"
+        );
+        let special = token("tok^en{1}");
+        assert_eq!(
+            special.redact("url?k=tok%5Een%7B1%7D&k2=tok%5een%7b1%7d&raw=tok^en{1}"),
+            "url?k=<redacted>&k2=<redacted>&raw=<redacted>"
         );
         for invalid in ["", "   ", "abc\r\nInjected: header", "a\u{7}b"] {
             assert!(
@@ -791,7 +978,6 @@ mod tests {
     fn core_dumps_stay_disabled_until_the_last_guard_is_released() {
         use rustix::process::{DumpableBehavior, dumpable_behavior};
         let _serial = dumpable_lock();
-        let before = dumpable_behavior().unwrap();
         let first = CoreDumpGuard::acquire().unwrap();
         assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
         let second = CoreDumpGuard::acquire().unwrap();
@@ -802,7 +988,9 @@ mod tests {
         drop(second);
         assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
         drop(held);
-        assert_eq!(dumpable_behavior().unwrap(), before);
+        // Permanent one-way latch: dumps stay disabled even after all guards
+        // drop, protecting residual copies in HTTP/allocator buffers.
+        assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
     }
 
     /// Acquiring and releasing concurrently must never leave dumps enabled
@@ -949,6 +1137,12 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(expires.reuse, Reuse::Until(_)));
+        // Extreme u64::MAX expiration must not overflow `Instant::now() + ttl`.
+        let huge = parse_provider_response(
+            r#"{"Ok":{"kind":"get","token":"t","cache":"expires","expiration":18446744073709551615}}"#,
+        )
+        .unwrap();
+        assert!(matches!(huge.reuse, Reuse::Session | Reuse::Until(_)));
         for (line, expected) in [
             (r#"{"Err":{"kind":"not-found"}}"#, "no token"),
             (
@@ -1002,6 +1196,15 @@ mod tests {
                 .unwrap_err()
                 .contains("`..`")
         );
+        for dot_path in [
+            format!("{}/./token", dir.path().display()),
+            format!("{}/token/.", dir.path().display()),
+        ] {
+            let err = read_token_file(Path::new(&dot_path)).unwrap_err();
+            assert!(err.contains("`.`"), "{dot_path}: {err}");
+        }
+        let trailing_slash = format!("{}/", path.display());
+        assert!(read_token_file(Path::new(&trailing_slash)).is_err());
     }
 
     /// A FIFO used to block the open forever; it must be refused promptly
@@ -1084,7 +1287,10 @@ mod tests {
                 .token("https://registry.example/index/", name, source)
                 .await
             {
-                Err(error) if error.to_string().contains("Text file busy") => {
+                Err(error)
+                    if error.to_string().contains("Text file busy")
+                        || error.to_string().contains("status 126") =>
+                {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 result => return result,
@@ -1190,5 +1396,110 @@ echo '{{"Ok":{{"kind":"get","token":"{CANARY}","cache":"session","operation_inde
             assert!(error.contains(expected), "{body}: {error}");
             assert!(error.contains("credential process"), "{error}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn credential_process_closes_inherited_non_stdio_fds() {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Open /dev/null WITHOUT O_CLOEXEC so an unsanitized child would inherit it.
+        let non_cloexec = openat(CWD, "/dev/null", OFlags::RDONLY, Mode::empty()).unwrap();
+        let leaked_num = non_cloexec.as_raw_fd();
+        assert!(leaked_num > 2);
+        let fd_report = dir.path().join("fds.txt");
+        let program = provider(
+            dir.path(),
+            &format!(
+                r#"if [ -e "/proc/$$/fd/{leaked_num}" ]; then
+  echo "leaked:{leaked_num}" > '{}'
+else
+  echo "clean" > '{}'
+fi
+echo '{{"v":[1]}}'
+read r
+echo '{{"Ok":{{"kind":"get","token":"{CANARY}","cache":"never"}}}}'"#,
+                fd_report.display(),
+                fd_report.display()
+            ),
+        );
+        let source = CredentialSource::Process {
+            program,
+            args: vec![],
+        };
+        let result = token_with_retry(&CredentialCache::default(), None, &source).await;
+        drop(non_cloexec);
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&fd_report).unwrap().trim(), "clean");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_process_does_not_hang_when_grandchild_keeps_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        // Case 1: provider spawns a background sleep holding stdout open and hangs.
+        let hung = provider(dir.path(), "sleep 30 &\nsleep 30");
+        let start = Instant::now();
+        let mut err = String::new();
+        for _ in 0..50 {
+            match run_provider_with_timeout(
+                &hung,
+                &[],
+                "https://registry.example/index/",
+                None,
+                Duration::from_millis(150),
+            ) {
+                Err(e) if e.contains("Text file busy") || e.contains("status 126") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    err = e;
+                    break;
+                }
+                Ok(_) => panic!("expected timeout"),
+            }
+        }
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "hung waiting on grandchild stdout: {:?}",
+            start.elapsed()
+        );
+
+        // Case 2: provider spawns a background daemon inheriting stdout, then answers Ok.
+        let daemonizing = provider(
+            dir.path(),
+            &format!(
+                "sleep 30 &\necho '{{\"v\":[1]}}'\nread r\necho '{{\"Ok\":{{\"kind\":\"get\",\"token\":\"{CANARY}\",\"cache\":\"never\"}}}}'"
+            ),
+        );
+        let start = Instant::now();
+        let mut ok_tok = None;
+        for _ in 0..50 {
+            match run_provider_with_timeout(
+                &daemonizing,
+                &[],
+                "https://registry.example/index/",
+                None,
+                Duration::from_secs(5),
+            ) {
+                Err(e) if e.contains("Text file busy") || e.contains("status 126") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("unexpected provider failure: {e}"),
+                Ok(resp) => {
+                    ok_tok = Some(resp.token);
+                    break;
+                }
+            }
+        }
+        assert_eq!(ok_tok.unwrap().as_str(), CANARY);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "hung after Ok when grandchild held stdout: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reqwest::StatusCode;
 use reqwest::header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE};
@@ -81,14 +82,14 @@ impl IndexUrlPolicy {
 /// # Ok::<(), robigus::FetchError>(())
 /// ```
 pub fn normalize_index_url(input: &str, policy: IndexUrlPolicy) -> Result<Url, FetchError> {
-    let invalid = |reason: &str| {
-        FetchError::InvalidRegistry(format!("index URL '{}': {reason}", bounded(input)))
-    };
+    let safe_input = scrub_url_for_error(input);
+    let invalid =
+        |reason: &str| FetchError::InvalidRegistry(format!("index URL '{safe_input}': {reason}"));
     let trimmed = input.trim();
     if let Some(crates_io) = crates_io_alias(trimmed) {
         return Ok(crates_io);
     }
-    let Some(rest) = trimmed.strip_prefix("sparse+") else {
+    let Some(rest) = strip_ascii_prefix(trimmed, "sparse+") else {
         return Err(invalid(
             "only sparse registries are supported; a URL without the `sparse+` prefix is a git \
              index in Cargo (use the registry's `sparse+https://…` URL)",
@@ -124,8 +125,7 @@ pub fn normalize_index_url(input: &str, policy: IndexUrlPolicy) -> Result<Url, F
 /// This is the one place the mapping is defined, so fetched roots and
 /// dependencies from `Cargo.lock` agree on crates.io's identity.
 pub fn crates_io_alias(source: &str) -> Option<Url> {
-    let bare = source
-        .strip_prefix("registry+")
+    let bare = strip_ascii_prefix(source, "registry+")
         .unwrap_or(source)
         .trim_end_matches('/');
     let bare = bare.strip_suffix(".git").unwrap_or(bare);
@@ -133,7 +133,60 @@ pub fn crates_io_alias(source: &str) -> Option<Url> {
         || source
             .trim_end_matches('/')
             .eq_ignore_ascii_case("sparse+https://index.crates.io");
-    is_crates_io.then(|| Url::parse(CRATES_IO_INDEX).expect("constant URL is valid"))
+    if is_crates_io {
+        Url::parse(CRATES_IO_INDEX).ok()
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| text.get(prefix.len()..))
+}
+
+fn scrub_url_for_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (prefix, rest) = match trimmed.split_once('+') {
+        Some((p, r))
+            if !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+                && r.contains("://") =>
+        {
+            (Some(p), r)
+        }
+        _ => (None, trimmed),
+    };
+    if let Ok(mut parsed) = Url::parse(rest) {
+        let had_credentials = !parsed.username().is_empty() || parsed.password().is_some();
+        if had_credentials {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let cleaned = parsed.as_str();
+            let with_marker = match cleaned.split_once("://") {
+                Some((scheme, after)) => format!("{scheme}://<redacted>@{after}"),
+                None => cleaned.to_owned(),
+            };
+            return match prefix {
+                Some(p) => bounded(&format!("{p}+{with_marker}")),
+                None => bounded(&with_marker),
+            };
+        }
+    }
+    if let Some((before_scheme, after_scheme)) = trimmed.split_once("://") {
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            return bounded(&format!("{before_scheme}://<redacted>@{host_port}"));
+        }
+    }
+    bounded(trimmed)
 }
 
 /// Validates a crate name: ASCII alphanumerics, `-` and `_`, starting with
@@ -181,9 +234,10 @@ pub(crate) fn index_path(name: &str) -> Result<String, FetchError> {
     })
 }
 
-/// The `{prefix}` directory for a name, keeping its case.
+/// The `{prefix}` directory for a validated ASCII crate name, keeping its case.
 fn prefix(name: &str) -> String {
     match name.len() {
+        0 => String::new(),
         1 => "1".into(),
         2 => "2".into(),
         3 => format!("3/{}", &name[..1]),
@@ -249,8 +303,17 @@ pub(crate) fn find_record(
         if record.v > MAX_RECORD_SCHEMA || !record.name.eq_ignore_ascii_case(name) {
             continue;
         }
-        let Ok(record_version) = semver::Version::parse(&record.vers) else {
-            continue;
+        let record_version = match semver::Version::parse(&record.vers) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if version_matches_base(&record.vers, version) {
+                    return Err(malformed(format!(
+                        "invalid version '{}': {error}",
+                        bounded(&record.vers)
+                    )));
+                }
+                continue;
+            }
         };
         if !same_version(&record_version, version) {
             continue;
@@ -275,9 +338,49 @@ pub(crate) fn find_record(
     Ok(found)
 }
 
+/// Whether a malformed JSON index line appears to carry `"vers"` for `version`
+/// (ignoring build metadata), without matching other versions such as `1.0.10`
+/// when `version` is `1.0.1` or dependency `"req"` strings elsewhere on the line.
 fn mentions_version(line: &str, version: &semver::Version) -> bool {
-    let core = format!("{}.{}.{}", version.major, version.minor, version.patch);
-    line.contains(&format!("\"{core}")) || line.contains(&version.to_string())
+    let mut rest = line;
+    while let Some(pos) = rest.find("\"vers\"") {
+        rest = &rest[pos + "\"vers\"".len()..];
+        let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            continue;
+        };
+        let after_colon = after_colon.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(after_quote) = after_quote_start(after_colon) else {
+            continue;
+        };
+        let raw_vers = after_quote.split('"').next().unwrap_or(after_quote);
+        if let Ok(parsed) = semver::Version::parse(raw_vers) {
+            if same_version(&parsed, version) {
+                return true;
+            }
+        } else if version_matches_base(raw_vers, version) {
+            return true;
+        }
+    }
+    false
+}
+
+fn after_quote_start(text: &str) -> Option<&str> {
+    text.strip_prefix('"')
+}
+
+fn version_matches_base(raw_vers: &str, version: &semver::Version) -> bool {
+    let base = if version.pre.is_empty() {
+        format!("{}.{}.{}", version.major, version.minor, version.patch)
+    } else {
+        format!(
+            "{}.{}.{}-{}",
+            version.major, version.minor, version.patch, version.pre
+        )
+    };
+    raw_vers
+        .strip_prefix(&base)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('+'))
 }
 
 fn same_version(a: &semver::Version, b: &semver::Version) -> bool {
@@ -324,6 +427,7 @@ pub(crate) struct IndexConfig {
 /// `{sha256-checksum}` are substituted (percent-encoded); without any
 /// marker, `/{crate}/{version}/download` is appended.
 pub(crate) fn download_url(dl: &str, record: &IndexRecord) -> Result<Url, FetchError> {
+    validate_crate_name(&record.name)?;
     const MARKERS: [&str; 5] = [
         "{crate}",
         "{version}",
@@ -331,11 +435,8 @@ pub(crate) fn download_url(dl: &str, record: &IndexRecord) -> Result<Url, FetchE
         "{lowerprefix}",
         "{sha256-checksum}",
     ];
-    let encode = |text: &str| -> String {
-        url::form_urlencoded::byte_serialize(text.as_bytes())
-            .collect::<String>()
-            .replace("%2F", "/")
-    };
+    let encode =
+        |text: &str| -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() };
     let name = encode(&record.name);
     let version = encode(&record.vers);
     let template = if MARKERS.iter().any(|marker| dl.contains(marker)) {
@@ -456,6 +557,17 @@ pub(crate) struct DownloadedCrate {
     pub(crate) record: IndexRecord,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    /// `config.json`: must stay on the index origin; a 401 there discovers
+    /// authentication.
+    Config,
+    /// Sparse index file: 404, 410, and 451 mean the crate does not exist.
+    Index,
+    /// `.crate` archive download.
+    CrateDownload,
+}
+
 /// An HTTP client for one sparse registry: index lookups and checksum-
 /// verified `.crate` downloads, with authentication when the registry
 /// requires it (spec §7.2.1, §7.2.2).
@@ -464,12 +576,16 @@ pub struct RegistryClient {
     http: reqwest::Client,
     limits: DownloadLimits,
     config: tokio::sync::OnceCell<IndexConfig>,
+    /// Set when an unauthenticated `config.json` probe returns 401, even if
+    /// the authenticated `config.json` body omits `"auth-required": true`.
+    discovered_auth: AtomicBool,
     credentials: CredentialCache,
     /// Hosts that may receive the token: the index host, then the `dl` host.
     token_hosts: std::sync::Mutex<Vec<(String, String, u16)>>,
     /// Network-policy check for registry-discovered URLs (the `dl`
     /// endpoint and redirect targets); unset for root fetches.
     url_check: Option<crate::fetch::UrlCheck>,
+    dns_policy: crate::fetch::DnsPolicy,
 }
 
 impl fmt::Debug for RegistryClient {
@@ -504,8 +620,17 @@ impl RegistryClient {
         limits: DownloadLimits,
         url_check: Option<crate::fetch::UrlCheck>,
     ) -> Result<Self, FetchError> {
+        Self::new_with_policies(registry, limits, url_check, &crate::fetch::DnsPolicy::Any)
+    }
+
+    pub(crate) fn new_with_policies(
+        registry: RegistrySpec,
+        limits: DownloadLimits,
+        url_check: Option<crate::fetch::UrlCheck>,
+        dns_policy: &crate::fetch::DnsPolicy,
+    ) -> Result<Self, FetchError> {
         validate_spec(&registry)?;
-        let http = crate::fetch::http_client(&limits, &url_check)
+        let http = crate::fetch::http_client(&limits, &url_check, dns_policy)
             .map_err(|error| FetchError::Registry(format!("http client failed: {error}")))?;
         let index = &registry.index_url;
         let token_hosts = vec![scope_of(index)];
@@ -514,9 +639,11 @@ impl RegistryClient {
             http,
             limits,
             config: tokio::sync::OnceCell::new(),
+            discovered_auth: AtomicBool::new(false),
             credentials: CredentialCache::default(),
             token_hosts: std::sync::Mutex::new(token_hosts),
             url_check,
+            dns_policy: dns_policy.clone(),
         })
     }
 
@@ -538,7 +665,7 @@ impl RegistryClient {
         let url = self.registry.index_url.join(&path).map_err(|error| {
             FetchError::Registry(format!("invalid index path '{path}': {error}"))
         })?;
-        let Some(body) = self.get(url, "index lookup", true).await? else {
+        let Some(body) = self.get(url, RequestKind::Index).await? else {
             return Ok(None);
         };
         let text = String::from_utf8(body)
@@ -608,7 +735,7 @@ impl RegistryClient {
             )));
         }
         let bytes = self
-            .get(url, "crate download", false)
+            .get(url, RequestKind::CrateDownload)
             .await?
             .ok_or_else(|| {
                 FetchError::Registry(format!(
@@ -634,15 +761,12 @@ impl RegistryClient {
                     .index_url
                     .join("config.json")
                     .map_err(|error| FetchError::Registry(format!("invalid index URL: {error}")))?;
-                let body = self
-                    .get(url, "index config lookup", false)
-                    .await?
-                    .ok_or_else(|| {
-                        FetchError::Registry(format!(
-                            "{} has no config.json; is it a sparse registry index?",
-                            self.registry.label()
-                        ))
-                    })?;
+                let body = self.get(url, RequestKind::Config).await?.ok_or_else(|| {
+                    FetchError::Registry(format!(
+                        "{} has no config.json; is it a sparse registry index?",
+                        self.registry.label()
+                    ))
+                })?;
                 let config: IndexConfig = serde_json::from_slice(&body).map_err(|error| {
                     FetchError::Registry(format!(
                         "invalid config.json from {}: {error}",
@@ -718,17 +842,21 @@ impl RegistryClient {
         hosts.contains(&scope_of(url))
     }
 
-    /// GETs `url` within the download limits. `Ok(None)` for 404, 410 or
-    /// 451 when `missing_ok`. Attaches the token when the registry requires
-    /// authentication (declared, or discovered by a 401) and `url` is in
-    /// scope. Error text is bounded and the token redacted.
-    async fn get(
-        &self,
-        url: Url,
-        what: &str,
-        missing_ok: bool,
-    ) -> Result<Option<Vec<u8>>, FetchError> {
-        let auth_known = self.config.get().is_some_and(|config| config.auth_required);
+    /// GETs `url` within the download limits. Attaches the token only when
+    /// the registry requires authentication (declared in `config.json` or
+    /// discovered via a 401 on `config.json`) and `url` is in scope. Error
+    /// text is redacted before truncation.
+    async fn get(&self, url: Url, kind: RequestKind) -> Result<Option<Vec<u8>>, FetchError> {
+        let what = match kind {
+            RequestKind::Config => "index config lookup",
+            RequestKind::Index => "index lookup",
+            RequestKind::CrateDownload => "crate download",
+        };
+        if let Err(reason) = crate::fetch::check_dns_policy_url(&url, &self.dns_policy) {
+            return Err(self.failure(what, &url, &reason, None));
+        }
+        let auth_known = self.discovered_auth.load(Ordering::Acquire)
+            || self.config.get().is_some_and(|config| config.auth_required);
         let mut token = if auth_known && self.in_scope(&url) {
             Some(self.auth_token().await?)
         } else {
@@ -760,20 +888,50 @@ impl RegistryClient {
                     self.failure(what, &url, &error.to_string(), token.as_deref())
                 })?;
             let status = response.status();
+            let final_scope = scope_of(response.url());
+            let initial_scope = scope_of(&url);
+            let cross_origin = final_scope != initial_scope;
             tracing::debug!(target: "robigus::registry", %url, %status, "{what} response");
-            if status == StatusCode::UNAUTHORIZED
+            if kind == RequestKind::Config && final_scope != scope_of(&self.registry.index_url) {
+                return Err(FetchError::Registry(redacted(
+                    format!(
+                        "{what} from {} redirected across origins to '{}'; refusing untrusted config.json",
+                        self.registry.label(),
+                        scrub_url_for_error(response.url().as_str())
+                    ),
+                    token.as_deref(),
+                )));
+            }
+            if kind == RequestKind::Config
+                && status == StatusCode::UNAUTHORIZED
                 && token.is_none()
                 && !retried
-                && self.in_scope(&url)
+                && final_scope == scope_of(&self.registry.index_url)
             {
-                // Discovered authentication: obtain a token and retry once,
-                // as Cargo does for config.json.
+                // Discovered authentication on config.json: remember it for
+                // subsequent requests, obtain a token, and retry once.
+                self.discovered_auth.store(true, Ordering::Release);
                 retried = true;
                 token = Some(self.auth_token().await?);
                 continue;
             }
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                let hint = login_hint(response.headers());
+                let hint = login_hint(response.headers(), token.as_deref());
+                if cross_origin {
+                    let status_reason = if status == StatusCode::UNAUTHORIZED {
+                        "authentication required"
+                    } else {
+                        "access forbidden"
+                    };
+                    return Err(FetchError::Credential(redacted(
+                        format!(
+                            "{what} from {} redirected to '{}', which failed with HTTP {status} ({status_reason}; registry credentials are never forwarded across origins){hint}",
+                            self.registry.label(),
+                            scrub_url_for_error(response.url().as_str()),
+                        ),
+                        token.as_deref(),
+                    )));
+                }
                 if token.is_some() {
                     self.credentials.forget(self.registry.index_url.as_str());
                 }
@@ -782,8 +940,6 @@ impl RegistryClient {
                 } else {
                     "the token was rejected or lacks access"
                 };
-                // The login URL is registry-controlled and may echo the
-                // token back, so the whole message is redacted.
                 return Err(FetchError::Credential(redacted(
                     format!(
                         "{what} from {} failed: {reason} (credentials: {}){hint}",
@@ -793,14 +949,16 @@ impl RegistryClient {
                     token.as_deref(),
                 )));
             }
-            if missing_ok
-                && matches!(
+            let missing = match kind {
+                RequestKind::Index => matches!(
                     status,
                     StatusCode::NOT_FOUND
                         | StatusCode::GONE
                         | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
-                )
-            {
+                ),
+                RequestKind::Config | RequestKind::CrateDownload => status == StatusCode::NOT_FOUND,
+            };
+            if missing {
                 return Ok(None);
             }
             if !status.is_success() {
@@ -820,11 +978,14 @@ impl RegistryClient {
         reason: &str,
         token: Option<&RegistryToken>,
     ) -> FetchError {
+        // Redact *before* `bounded()` truncates to 512 chars so a token
+        // straddling the truncation boundary cannot leak a prefix.
+        let safe_reason = bounded(&redacted(reason.to_owned(), token));
+        let safe_url = scrub_url_for_error(&redacted(url.as_str().to_owned(), token));
         FetchError::Registry(redacted(
             format!(
-                "{what} from {} failed ({url}): {}",
+                "{what} from {} failed ({safe_url}): {safe_reason}",
                 self.registry.label(),
-                bounded(reason)
             ),
             token,
         ))
@@ -843,8 +1004,9 @@ fn redacted(message: String, token: Option<&RegistryToken>) -> String {
 /// Checks a [`RegistrySpec`] whose fields may have been set directly.
 fn validate_spec(registry: &RegistrySpec) -> Result<(), FetchError> {
     let url = &registry.index_url;
+    let safe_url = scrub_url_for_error(url.as_str());
     let invalid =
-        |reason: &str| FetchError::InvalidRegistry(format!("registry index {url}: {reason}"));
+        |reason: &str| FetchError::InvalidRegistry(format!("registry index {safe_url}: {reason}"));
     match url.scheme() {
         "https" => {}
         "http"
@@ -884,23 +1046,35 @@ fn scope_of(url: &Url) -> (String, String, u16) {
 }
 
 /// A `WWW-Authenticate: Cargo login_url="…"` hint, if the registry sent one.
-/// Only an `https` URL without credentials is shown, and it is bounded; the
-/// caller still redacts the result, since the URL is registry-controlled.
-fn login_hint(headers: &HeaderMap) -> String {
+/// Only an `https` URL without credentials is shown, and any echo of the
+/// active token is redacted *before* `Url::parse` percent-encoding and
+/// *before* [`bounded`] truncation.
+fn login_hint(headers: &HeaderMap, token: Option<&RegistryToken>) -> String {
     headers
         .get_all(WWW_AUTHENTICATE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .find_map(|value| {
             let rest = value.split_once("login_url=")?.1;
-            let url = rest.trim_start_matches('"').split('"').next()?;
-            Url::parse(url).ok().filter(|url| {
+            let raw_url = rest.trim_start_matches('"').split('"').next()?;
+            let parsed = Url::parse(raw_url).ok().filter(|url| {
                 url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
-            })
+            })?;
+            // Redact on `raw_url` BEFORE `Url::parse`, then restore literal
+            // `<redacted>` from `Url::parse`'s `%3Credacted%3E` encoding, and
+            // redact again BEFORE `bounded()` truncates to 512 chars.
+            let pre_redacted = redacted(raw_url.to_owned(), token);
+            let candidate = match Url::parse(&pre_redacted) {
+                Ok(clean) => clean
+                    .as_str()
+                    .replace("%3Credacted%3E", "<redacted>")
+                    .replace("%3credacted%3e", "<redacted>"),
+                Err(_) => parsed.as_str().to_owned(),
+            };
+            let fully_redacted = redacted(candidate, token);
+            Some(redacted(bounded(&fully_redacted), token))
         })
-        .map_or(String::new(), |url| {
-            format!("; obtain a token at {}", bounded(url.as_str()))
-        })
+        .map_or(String::new(), |url| format!("; obtain a token at {url}"))
 }
 
 #[cfg(test)]
@@ -945,6 +1119,14 @@ mod tests {
                 CRATES_IO_INDEX,
             ),
             (
+                "SPARSE+HTTPS://Registry.Example/Index",
+                "https://registry.example/Index/",
+            ),
+            (
+                "REGISTRY+https://github.com/rust-lang/crates.io-index",
+                CRATES_IO_INDEX,
+            ),
+            (
                 "https://github.com/rust-lang/crates.io-index.git",
                 CRATES_IO_INDEX,
             ),
@@ -977,6 +1159,16 @@ mod tests {
             .as_str(),
             "http://127.0.0.1:8080/"
         );
+        let cred_err = normalize_index_url(
+            "sparse+https://alice:supersecret@registry.example/?tok=secret#frag",
+            https,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(cred_err.contains("<redacted>@"), "{cred_err}");
+        assert!(!cred_err.contains("alice"), "{cred_err}");
+        assert!(!cred_err.contains("supersecret"), "{cred_err}");
+        assert!(!cred_err.contains("tok=secret"), "{cred_err}");
         assert!(crates_io_alias("sparse+https://registry.example/").is_none());
     }
 
@@ -1081,17 +1273,28 @@ mod tests {
         );
         let truncated = r#"{"name":"foo","vers":"1.0.0","cks"#;
         assert!(find_record(truncated, "foo", &version("1.0.0")).is_err());
-        // A malformed line for another version is skipped.
+        // Malformed lines for other versions (including prefix matches like
+        // 1.0.10 or dependency reqs mentioning 1.0.1) are skipped.
         let other = [
             r#"{"name":"foo","vers":"9.9.9","cks"#.to_string(),
-            record("foo", "1.0.0"),
+            r#"{"name":"foo","vers":"1.0.10","cks"#.to_string(),
+            r#"{"name":"foo","vers":"0.1.0","deps":[{"name":"bar","req":"1.0.1"}], BAD"#
+                .to_string(),
+            r#"{"name":"foo","vers":"9.9.9+bad!meta","cksum":"a"}"#.to_string(),
+            record("foo", "1.0.1"),
         ]
         .join("\n");
         assert!(
-            find_record(&other, "foo", &version("1.0.0"))
+            find_record(&other, "foo", &version("1.0.1"))
                 .unwrap()
                 .is_some()
         );
+        // Valid JSON for the requested core version with malformed build metadata fails.
+        let bad_meta = format!(
+            r#"{{"name":"foo","vers":"1.0.1+bad!meta","cksum":"{}"}}"#,
+            "a".repeat(64)
+        );
+        assert!(find_record(&bad_meta, "foo", &version("1.0.1")).is_err());
     }
 
     #[test]
@@ -1132,6 +1335,16 @@ mod tests {
             "https://dl.example/2/ab"
         );
         assert!(download_url("not a url {crate}", &record).is_err());
+        for bad_name in ["", "café", "a/b"] {
+            let bad = IndexRecord {
+                name: bad_name.into(),
+                ..record.clone()
+            };
+            assert!(
+                download_url("https://dl.example/{prefix}/{crate}", &bad).is_err(),
+                "{bad_name:?}"
+            );
+        }
     }
 
     #[test]
@@ -1181,13 +1394,31 @@ mod tests {
             r#"Cargo login_url="https://registry.example/me""#.parse().unwrap(),
         );
         assert_eq!(
-            login_hint(&headers),
+            login_hint(&headers, None),
             "; obtain a token at https://registry.example/me"
         );
         headers.insert(
             WWW_AUTHENTICATE,
             r#"Cargo login_url="javascript:alert(1)""#.parse().unwrap(),
         );
-        assert_eq!(login_hint(&headers), "");
+        assert_eq!(login_hint(&headers, None), "");
+
+        // Token straddling the 512-char truncation limit and containing URL-
+        // encoded characters (`:`, `{`, `}`, `^`) is redacted *before* Url::parse
+        // and *before* truncation so no prefix or encoded slice leaks.
+        let tok = RegistryToken::for_tests("tok:secret^{7e9f}");
+        let pad = "a".repeat(485);
+        headers.insert(
+            WWW_AUTHENTICATE,
+            format!(
+                r#"Cargo login_url="https://registry.example/login?p={pad}&t=tok:secret^{{7e9f}}""#
+            )
+            .parse()
+            .unwrap(),
+        );
+        let hint = login_hint(&headers, Some(&tok));
+        assert!(!hint.contains("tok:secret"), "prefix leaked: {hint}");
+        assert!(!hint.contains("7e9f"), "suffix leaked: {hint}");
+        assert!(!hint.contains("%5E"), "encoded caret leaked: {hint}");
     }
 }

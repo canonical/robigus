@@ -18,7 +18,7 @@ use semver::{Version, VersionReq};
 
 use super::build_script::{findings_to_edges, links_edge, scan_build_script};
 use super::cfg::{PackageFeatures, combine_predicates, target_spec_to_predicate};
-use super::lockfile::format_toml_error;
+use super::lockfile::{format_toml_error, scrub_url_credentials_in_text};
 use crate::analyzers::{AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, NetworkMode};
 use crate::credentials::{CredentialSource, bounded};
 use crate::error::AnalyzerError;
@@ -544,10 +544,19 @@ pub(super) struct WorkspaceManifests {
     /// Registry name → raw `index` string from `.cargo/config.toml` or
     /// `Cargo.toml` `[registries]`.
     pub(super) cargo_config_registries: BTreeMap<String, String>,
-    /// Every registry name declared in `.cargo/config.toml` or `Cargo.toml`
-    /// `[registries]`, mapped to the TOML shape of its `credential-provider`
-    /// key so CLI `--config` overrides match Cargo's merge type.
+    /// Every registry name declared in `.cargo/config.toml`, `.cargo/config`,
+    /// or `Cargo.toml` `[registries]`, mapped to the TOML shape of its
+    /// `credential-provider` key so CLI `--config` overrides match Cargo's
+    /// merge type.
     pub(super) cargo_config_cred_providers: BTreeMap<String, CargoCredProviderStyle>,
+    /// TOML shape of `[registry] credential-provider` (singular, for the
+    /// default registry), when declared in `.cargo/config[.toml]`.
+    pub(super) default_cred_provider_style: CargoCredProviderStyle,
+    /// Hard validation or containment error on an in-tree `.cargo/config[.toml]`
+    /// (unreadable/symlink/oversized file, malformed TOML, unsafe `[env]` key,
+    /// or external `registry.global-credential-providers`), preventing
+    /// `cargo metadata` from executing in the sandbox.
+    pub(super) cargo_config_error: Option<(PathBuf, String)>,
     /// Diagnostics collected while reading manifests.
     pub(super) diagnostics: Vec<AnalyzerDiagnostic>,
 }
@@ -600,7 +609,7 @@ impl WorkspaceManifests {
         }
 
         let mut diagnostics = Vec::new();
-        let (cargo_config_registries, cargo_config_cred_providers) = load_in_tree_registries(
+        let cargo_configs = load_in_tree_registries(
             &canonical_tree_root,
             &cargo_root_rel,
             &root_doc,
@@ -627,8 +636,9 @@ impl WorkspaceManifests {
         if has_root_package {
             member_dirs.insert(cargo_root_rel.clone());
         }
+        let mut workspace_excludes: Vec<PathBuf> = Vec::new();
         if has_workspace {
-            let discovered = expand_workspace_members(
+            let (discovered, excludes) = expand_workspace_members(
                 &root_doc,
                 &canonical_tree_root,
                 &cargo_root_rel,
@@ -636,7 +646,17 @@ impl WorkspaceManifests {
                 &mut diagnostics,
             );
             member_dirs.extend(discovered);
+            workspace_excludes = excludes;
         }
+        // Cargo's implicit workspace-member rule: when `[package]` and
+        // `[workspace]` coexist without an explicit `workspace.members` list,
+        // path dependencies inside the workspace directory (not excluded) are
+        // workspace members too.
+        let implicit_path_members = has_root_package
+            && root_doc
+                .get("workspace")
+                .and_then(|ws| ws.as_table_like())
+                .is_some_and(|ws| ws.get("members").is_none());
 
         // Work queue: `(pkg_rel_dir, is_workspace_member)`. Workspace members go
         // first; referenced in-tree `path = "…"` and `[patch]` directories follow.
@@ -730,11 +750,22 @@ impl WorkspaceManifests {
             seen_ids.insert(parsed.id.clone(), pkg_rel_dir.clone());
 
             for decl in &parsed.declarations {
-                if let Some(target_dir) = &decl.in_tree_path
-                    && !packages.contains_key(target_dir)
-                {
+                if let Some(target_dir) = &decl.in_tree_path {
+                    let promoted_member = is_member
+                        && implicit_path_members
+                        && target_dir.starts_with(&cargo_root_rel)
+                        && !workspace_excludes
+                            .iter()
+                            .any(|ex| target_dir.starts_with(ex));
+                    if promoted_member {
+                        member_dirs.insert(target_dir.clone());
+                    }
                     let also_member = member_dirs.contains(target_dir);
-                    queue.push_back((target_dir.clone(), also_member));
+                    if let Some(existing) = packages.get_mut(target_dir) {
+                        existing.is_workspace_member |= also_member;
+                    } else {
+                        queue.push_back((target_dir.clone(), also_member));
+                    }
                 }
             }
 
@@ -761,8 +792,10 @@ impl WorkspaceManifests {
             cargo_root_rel,
             lockfile_rel,
             packages,
-            cargo_config_registries,
-            cargo_config_cred_providers,
+            cargo_config_registries: cargo_configs.registries,
+            cargo_config_cred_providers: cargo_configs.cred_providers,
+            default_cred_provider_style: cargo_configs.default_cred_provider_style,
+            cargo_config_error: cargo_configs.config_error,
             diagnostics,
         })
     }
@@ -914,7 +947,7 @@ pub(super) fn build_offline_output(
                 } else {
                     detail_parts.push(format!(
                         "declared against registry-index '{}'",
-                        bounded(index)
+                        scrub_url_credentials_in_text(index)
                     ));
                 }
             } else {
@@ -1020,9 +1053,10 @@ pub(super) fn inspect_single_package(
             ))
         })?;
 
-    // A sub-package inside a multi-crate git repository may inherit
-    // `version.workspace = true` or `[workspace.dependencies]` from the
-    // checkout's top-level `Cargo.toml`.
+    // A sub-package inside a multi-crate git repository (including nested
+    // workspaces such as `rust/Cargo.toml`) may inherit
+    // `version.workspace = true` or `[workspace.dependencies]` from its
+    // enclosing `[workspace]` `Cargo.toml`.
     let mut workspace_version = doc
         .get("workspace")
         .and_then(|ws| ws.get("package"))
@@ -1031,18 +1065,16 @@ pub(super) fn inspect_single_package(
         .map(str::to_owned);
     let mut workspace_deps = parse_workspace_deps(&doc, &pkg_rel_dir);
 
-    if !pkg_rel_dir.as_os_str().is_empty()
-        && is_contained_regular_file(&canonical_tree_root, Path::new("Cargo.toml"))
-        && let Ok(root_text) = read_contained_utf8(
+    if (workspace_version.is_none() || workspace_deps.is_empty())
+        && let Some((ws_dir, ws_doc)) = find_ancestor_workspace_doc(
             &canonical_tree_root,
-            Path::new(""),
-            Path::new("Cargo.toml"),
+            &pkg_rel_dir,
+            &doc,
             limits.max_file_bytes,
         )
-        && let Ok(root_doc) = root_text.parse::<toml_edit::Document<String>>()
     {
         if workspace_version.is_none() {
-            workspace_version = root_doc
+            workspace_version = ws_doc
                 .get("workspace")
                 .and_then(|ws| ws.get("package"))
                 .and_then(|pkg| pkg.get("version"))
@@ -1050,7 +1082,7 @@ pub(super) fn inspect_single_package(
                 .map(str::to_owned);
         }
         if workspace_deps.is_empty() {
-            workspace_deps = parse_workspace_deps(&root_doc, Path::new(""));
+            workspace_deps = parse_workspace_deps(&ws_doc, &ws_dir);
         }
     }
 
@@ -1459,6 +1491,7 @@ fn infer_targets(
             };
             explicit_bin_names.insert(bin_name.to_string());
             let default_rel = format!("src/bin/{bin_name}.rs");
+            let default_dir_rel = format!("src/bin/{bin_name}/main.rs");
             let raw_path = bin.get("path").and_then(|i| i.as_str());
             let path = match raw_path {
                 Some(raw) => {
@@ -1477,6 +1510,15 @@ fn infer_targets(
                 )
                 .ok()
                 .filter(|rel| is_contained_regular_file(canonical_tree_root, rel))
+                .or_else(|| {
+                    resolve_contained_path(
+                        canonical_tree_root,
+                        pkg_rel_dir,
+                        Path::new(&default_dir_rel),
+                    )
+                    .ok()
+                    .filter(|rel| is_contained_regular_file(canonical_tree_root, rel))
+                })
                 .or_else(|| {
                     (bin_name == pkg_name)
                         .then(|| {
@@ -1521,19 +1563,28 @@ fn infer_targets(
                 let Some(name_str) = file_name.to_str() else {
                     continue;
                 };
-                if let Some(stem) = name_str.strip_suffix(".rs")
-                    && !explicit_bin_names.contains(stem)
-                {
-                    let rel = Path::new("src/bin").join(name_str);
+                if let Some(stem) = name_str.strip_suffix(".rs") {
+                    if !explicit_bin_names.contains(stem) {
+                        let rel = Path::new("src/bin").join(name_str);
+                        if let Ok(contained) =
+                            resolve_contained_path(canonical_tree_root, pkg_rel_dir, &rel)
+                            && is_contained_regular_file(canonical_tree_root, &contained)
+                        {
+                            discovered_bins.push((stem.to_string(), contained));
+                        }
+                    }
+                } else if !explicit_bin_names.contains(name_str) {
+                    let sub_main = Path::new("src/bin").join(name_str).join("main.rs");
                     if let Ok(contained) =
-                        resolve_contained_path(canonical_tree_root, pkg_rel_dir, &rel)
+                        resolve_contained_path(canonical_tree_root, pkg_rel_dir, &sub_main)
                         && is_contained_regular_file(canonical_tree_root, &contained)
                     {
-                        discovered_bins.push((stem.to_string(), contained));
+                        discovered_bins.push((name_str.to_string(), contained));
                     }
                 }
             }
             discovered_bins.sort();
+            discovered_bins.dedup_by(|left, right| left.0 == right.0);
             for (stem, path) in discovered_bins {
                 targets.push(Target {
                     name: stem,
@@ -1888,10 +1939,10 @@ fn expand_workspace_members(
     cargo_root_rel: &Path,
     root_manifest_rel: &Path,
     diagnostics: &mut Vec<AnalyzerDiagnostic>,
-) -> BTreeSet<PathBuf> {
+) -> (BTreeSet<PathBuf>, Vec<PathBuf>) {
     let mut members = BTreeSet::new();
     let Some(ws) = root_doc.get("workspace").and_then(|i| i.as_table_like()) else {
-        return members;
+        return (members, Vec::new());
     };
 
     let excludes: Vec<PathBuf> = string_array(ws.get("exclude"))
@@ -1997,7 +2048,22 @@ fn expand_workspace_members(
                 let name = entry.file_name().to_string_lossy();
                 !matches!(name.as_ref(), "target" | ".git" | "node_modules")
             });
-        for entry in walker.flatten() {
+        for entry_res in walker {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let err_rel = error
+                        .path()
+                        .and_then(|p| p.strip_prefix(canonical_tree_root).ok())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| root_manifest_rel.to_path_buf());
+                    diagnostics.push(AnalyzerDiagnostic {
+                        path: err_rel,
+                        message: format!("workspace.members walk error: {error}"),
+                    });
+                    continue;
+                }
+            };
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -2017,7 +2083,7 @@ fn expand_workspace_members(
         }
     }
 
-    members
+    (members, excludes)
 }
 
 fn parse_patch_paths(
@@ -2057,25 +2123,111 @@ fn parse_patch_paths(
     dirs
 }
 
+/// Walks upward from `pkg_rel_dir` to `canonical_tree_root` (honoring an
+/// explicit `[package] workspace = "…"` pointer first when present) and returns
+/// the nearest enclosing `[workspace]` manifest and its tree-relative directory.
+pub(super) fn find_ancestor_workspace_doc(
+    canonical_tree_root: &Path,
+    pkg_rel_dir: &Path,
+    pkg_doc: &toml_edit::Document<String>,
+    max_file_bytes: u64,
+) -> Option<(PathBuf, toml_edit::Document<String>)> {
+    let try_load = |ws_dir: &Path| -> Option<(PathBuf, toml_edit::Document<String>)> {
+        let cand_manifest = ws_dir.join("Cargo.toml");
+        if !is_contained_regular_file(canonical_tree_root, &cand_manifest) {
+            return None;
+        }
+        let text = read_contained_utf8(
+            canonical_tree_root,
+            ws_dir,
+            Path::new("Cargo.toml"),
+            max_file_bytes,
+        )
+        .ok()?;
+        let doc = text.parse::<toml_edit::Document<String>>().ok()?;
+        doc.get("workspace")
+            .is_some_and(|w| w.is_table_like())
+            .then(|| (ws_dir.to_path_buf(), doc))
+    };
+
+    if let Some(explicit_ws) = pkg_doc
+        .get("package")
+        .and_then(|p| p.as_table_like())
+        .and_then(|p| p.get("workspace"))
+        .and_then(|w| w.as_str())
+        && let Ok(ws_rel) =
+            resolve_contained_path(canonical_tree_root, pkg_rel_dir, Path::new(explicit_ws))
+        && let Some(loaded) = try_load(&ws_rel)
+    {
+        return Some(loaded);
+    }
+
+    let mut current = pkg_rel_dir.parent();
+    while let Some(anc_dir) = current {
+        if let Some(loaded) = try_load(anc_dir) {
+            return Some(loaded);
+        }
+        current = anc_dir.parent();
+    }
+    None
+}
+
+/// Resolves `[workspace.package] version` from the nearest enclosing
+/// `[workspace]` `Cargo.toml` above `pkg_rel_dir`.
+pub(super) fn find_ancestor_workspace_version(
+    canonical_tree_root: &Path,
+    pkg_rel_dir: &Path,
+    pkg_doc: &toml_edit::Document<String>,
+    max_file_bytes: u64,
+) -> Option<String> {
+    let (_, ws_doc) =
+        find_ancestor_workspace_doc(canonical_tree_root, pkg_rel_dir, pkg_doc, max_file_bytes)?;
+    ws_doc
+        .get("workspace")
+        .and_then(|ws| ws.get("package"))
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+}
+
+struct InTreeCargoConfigs {
+    registries: BTreeMap<String, String>,
+    cred_providers: BTreeMap<String, CargoCredProviderStyle>,
+    default_cred_provider_style: CargoCredProviderStyle,
+    config_error: Option<(PathBuf, String)>,
+}
+
 fn load_in_tree_registries(
     canonical_tree_root: &Path,
     cargo_root_rel: &Path,
     root_doc: &toml_edit::Document<String>,
     max_file_bytes: u64,
     diagnostics: &mut Vec<AnalyzerDiagnostic>,
-) -> (
-    BTreeMap<String, String>,
-    BTreeMap<String, CargoCredProviderStyle>,
-) {
+) -> InTreeCargoConfigs {
     let mut registries = BTreeMap::new();
     let mut cred_providers = BTreeMap::new();
+    let mut default_cred_provider_style = CargoCredProviderStyle::AbsentOrArray;
+    let mut config_error: Option<(PathBuf, String)> = None;
+
+    let mut record_error = |path: PathBuf, message: String| {
+        diagnostics.push(AnalyzerDiagnostic {
+            path: path.clone(),
+            message: message.clone(),
+        });
+        if config_error.is_none() {
+            config_error = Some((path, message));
+        }
+    };
+
     if let Some(table) = root_doc.get("registries").and_then(|i| i.as_table_like()) {
         collect_registries_table(table, &mut registries, &mut cred_providers);
     }
 
-    // Check `.cargo/config.toml` and `.cargo/config` from the tree root down
+    // Check `.cargo/config` and `.cargo/config.toml` from the tree root down
     // through every ancestor directory of `cargo_root_rel` (matching Cargo's
-    // hierarchical config discovery inside the source tree, inner overrides outer).
+    // hierarchical config discovery inside the source tree: inner directories
+    // override outer directories, and within a single directory `.cargo/config`
+    // takes precedence over `.cargo/config.toml`).
     let mut candidate_dirs = vec![PathBuf::new()];
     let mut prefix = PathBuf::new();
     for component in cargo_root_rel.components() {
@@ -2085,29 +2237,191 @@ fn load_in_tree_registries(
         }
     }
     for dir in candidate_dirs {
-        for name in [".cargo/config.toml", ".cargo/config"] {
-            let candidate_rel = dir.join(name);
-            if std::fs::symlink_metadata(canonical_tree_root.join(&candidate_rel)).is_err() {
+        let dot_cargo_rel = dir.join(".cargo");
+        match std::fs::symlink_metadata(canonical_tree_root.join(&dot_cargo_rel)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                record_error(
+                    dot_cargo_rel.clone(),
+                    format!(
+                        "cannot inspect Cargo config directory '{}': {error}",
+                        dot_cargo_rel.display()
+                    ),
+                );
                 continue;
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                record_error(
+                    dot_cargo_rel.clone(),
+                    format!(
+                        "refusing symlink or non-directory Cargo config path '{}'",
+                        dot_cargo_rel.display()
+                    ),
+                );
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        let load_candidate = |name: &str,
+                              record_error: &mut dyn FnMut(PathBuf, String)|
+         -> Option<(PathBuf, toml_edit::Document<String>)> {
+            let candidate_rel = dir.join(name);
+            match std::fs::symlink_metadata(canonical_tree_root.join(&candidate_rel)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(error) => {
+                    record_error(
+                        candidate_rel.clone(),
+                        format!(
+                            "cannot inspect Cargo config '{}': {error}",
+                            candidate_rel.display()
+                        ),
+                    );
+                    return None;
+                }
+                Ok(_) => {}
             }
             match read_contained_utf8(canonical_tree_root, &dir, Path::new(name), max_file_bytes)
                 .and_then(|text| {
                     text.parse::<toml_edit::Document<String>>()
                         .map_err(|e| format_toml_error(&text, &e))
                 }) {
-                Ok(doc) => {
-                    if let Some(table) = doc.get("registries").and_then(|i| i.as_table_like()) {
-                        collect_registries_table(table, &mut registries, &mut cred_providers);
+                Ok(doc) => Some((candidate_rel, doc)),
+                Err(problem) => {
+                    record_error(
+                        candidate_rel.clone(),
+                        format!(
+                            "could not parse Cargo config '{}': {}",
+                            candidate_rel.display(),
+                            problem.trim()
+                        ),
+                    );
+                    None
+                }
+            }
+        };
+
+        let legacy_loaded = load_candidate(".cargo/config", &mut record_error);
+        let toml_loaded = load_candidate(".cargo/config.toml", &mut record_error);
+
+        // When both `.cargo/config` and `.cargo/config.toml` exist in the same
+        // directory, Cargo loads `.cargo/config` and ignores `.cargo/config.toml`.
+        let Some((effective_rel, doc)) = legacy_loaded.or(toml_loaded) else {
+            continue;
+        };
+
+        if let Some(registries_item) = doc.get("registries") {
+            if let Some(table) = registries_item.as_table_like() {
+                collect_registries_table(table, &mut registries, &mut cred_providers);
+            } else {
+                record_error(
+                    effective_rel.clone(),
+                    format!(
+                        "Cargo config '{}' has a non-table [registries] entry",
+                        effective_rel.display()
+                    ),
+                );
+            }
+        }
+
+        if let Some(registry_item) = doc.get("registry") {
+            if let Some(table) = registry_item.as_table_like() {
+                if let Some(provider) = table.get("credential-provider") {
+                    default_cred_provider_style = if provider.is_str() {
+                        CargoCredProviderStyle::String
+                    } else {
+                        CargoCredProviderStyle::AbsentOrArray
+                    };
+                }
+                if let Some(global_providers) = table.get("global-credential-providers") {
+                    let only_builtin_token = global_providers
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().all(|v| v.as_str() == Some("cargo:token")));
+                    if !only_builtin_token {
+                        record_error(
+                            effective_rel.clone(),
+                            format!(
+                                "Cargo config '{}' sets unsupported registry.global-credential-providers \
+                                 (external credential helpers are forbidden inside the sandbox)",
+                                effective_rel.display()
+                            ),
+                        );
                     }
                 }
-                Err(problem) => diagnostics.push(AnalyzerDiagnostic {
-                    path: candidate_rel,
-                    message: format!("could not parse Cargo config: {}", problem.trim()),
-                }),
+            } else {
+                record_error(
+                    effective_rel.clone(),
+                    format!(
+                        "Cargo config '{}' has a non-table [registry] entry",
+                        effective_rel.display()
+                    ),
+                );
+            }
+        }
+
+        if let Some(env_item) = doc.get("env") {
+            if let Some(env_table) = env_item.as_table_like() {
+                for (key, _) in env_table.iter() {
+                    if is_forbidden_cargo_env_key(key) {
+                        record_error(
+                            effective_rel.clone(),
+                            format!(
+                                "Cargo config '{}' sets forbidden [env] variable '{}'",
+                                effective_rel.display(),
+                                bounded(key)
+                            ),
+                        );
+                    }
+                }
+            } else {
+                record_error(
+                    effective_rel.clone(),
+                    format!(
+                        "Cargo config '{}' has a non-table [env] entry",
+                        effective_rel.display()
+                    ),
+                );
             }
         }
     }
-    (registries, cred_providers)
+
+    InTreeCargoConfigs {
+        registries,
+        cred_providers,
+        default_cred_provider_style,
+        config_error,
+    }
+}
+
+fn is_forbidden_cargo_env_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('=') {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("RUSTC")
+        || upper.starts_with("RUSTDOC")
+        || upper.starts_with("CARGO")
+        || upper.starts_with("SSL_")
+        || upper.starts_with("GIT_")
+        || upper.contains("PROXY")
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "LOCPATH"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "RES_OPTIONS"
+                | "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "RUSTFLAGS"
+                | "OPENSSL_CONF"
+                | "OPENSSL_ENGINES"
+                | "OPENSSL_MODULES"
+        )
 }
 
 fn collect_registries_table(
@@ -2550,5 +2864,229 @@ build = "link_build.rs"
         assert!(row.error.is_some());
         // Must not have followed the symlink to discover `z`.
         assert!(!output.edges.iter().any(|e| e.requirement.name == "z"));
+    }
+
+    #[test]
+    fn cargo_config_rejects_unsafe_env_global_providers_and_symlinks_and_respects_precedence() {
+        // 1. Forbidden `[env]` keys (`LD_PRELOAD`, `RUSTC_WRAPPER`, `HTTPS_PROXY`, etc.)
+        //    set `cargo_config_error`, whereas benign build vars (`SQLX_OFFLINE`) pass.
+        for bad_env in [
+            "LD_PRELOAD = \"/source/evil.so\"",
+            "ld_library_path = \"/source\"",
+            "RUSTC_WRAPPER = \"/bin/false\"",
+            "HTTPS_PROXY = \"http://127.0.0.1:9999\"",
+            "GIT_SSH_COMMAND = \"/bin/false\"",
+            "OPENSSL_CONF = \"/source/openssl.cnf\"",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+            std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            std::fs::write(
+                dir.path().join(".cargo/config.toml"),
+                format!("[env]\n{bad_env}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+            let loaded = WorkspaceManifests::load(
+                dir.path(),
+                &test_source_id(dir.path()),
+                Path::new(""),
+                &AnalyzerLimits::default(),
+            )
+            .unwrap();
+            assert!(
+                loaded.cargo_config_error.is_some(),
+                "expected cargo_config_error for {bad_env}"
+            );
+        }
+
+        let benign = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(benign.path().join(".cargo")).unwrap();
+        std::fs::create_dir_all(benign.path().join("src")).unwrap();
+        std::fs::write(
+            benign.path().join(".cargo/config.toml"),
+            "[env]\nSQLX_OFFLINE = \"true\"\nOPENSSL_NO_VENDOR = \"1\"\n\
+             [registry]\nglobal-credential-providers = [\"cargo:token\"]\n\
+             credential-provider = \"/bin/false\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            benign.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(benign.path().join("src/lib.rs"), "").unwrap();
+        let benign_loaded = WorkspaceManifests::load(
+            benign.path(),
+            &test_source_id(benign.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        assert!(benign_loaded.cargo_config_error.is_none());
+        assert_eq!(
+            benign_loaded.default_cred_provider_style,
+            CargoCredProviderStyle::String
+        );
+
+        // 2. Non-`cargo:token` `global-credential-providers` sets `cargo_config_error`.
+        std::fs::write(
+            benign.path().join(".cargo/config.toml"),
+            "[registry]\nglobal-credential-providers = [\"/bin/false\"]\n",
+        )
+        .unwrap();
+        let gcp_loaded = WorkspaceManifests::load(
+            benign.path(),
+            &test_source_id(benign.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        assert!(gcp_loaded.cargo_config_error.is_some());
+
+        // 3. `.cargo/config` wins over `.cargo/config.toml` in the same directory.
+        let both = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(both.path().join(".cargo")).unwrap();
+        std::fs::create_dir_all(both.path().join("src")).unwrap();
+        std::fs::write(
+            both.path().join(".cargo/config"),
+            "[registries.corp]\nindex = \"sparse+https://corp.example/\"\n\
+             credential-provider = [\"/bin/false\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            both.path().join(".cargo/config.toml"),
+            "[registries.corp]\nindex = \"sparse+https://corp.example/\"\n\
+             credential-provider = \"/bin/false\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            both.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(both.path().join("src/lib.rs"), "").unwrap();
+        let both_loaded = WorkspaceManifests::load(
+            both.path(),
+            &test_source_id(both.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        assert!(both_loaded.cargo_config_error.is_none());
+        assert_eq!(
+            both_loaded.cargo_config_cred_providers.get("corp"),
+            Some(&CargoCredProviderStyle::AbsentOrArray)
+        );
+
+        // 4. Intra-tree symlinked `.cargo/config.toml` sets `cargo_config_error`.
+        #[cfg(unix)]
+        {
+            let sym = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(sym.path().join(".cargo")).unwrap();
+            std::fs::create_dir_all(sym.path().join("src")).unwrap();
+            std::fs::write(sym.path().join("hidden.toml"), "[registries.x]\n").unwrap();
+            std::os::unix::fs::symlink(
+                sym.path().join("hidden.toml"),
+                sym.path().join(".cargo/config.toml"),
+            )
+            .unwrap();
+            std::fs::write(
+                sym.path().join("Cargo.toml"),
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            std::fs::write(sym.path().join("src/lib.rs"), "").unwrap();
+            let sym_loaded = WorkspaceManifests::load(
+                sym.path(),
+                &test_source_id(sym.path()),
+                Path::new(""),
+                &AnalyzerLimits::default(),
+            )
+            .unwrap();
+            assert!(sym_loaded.cargo_config_error.is_some());
+        }
+    }
+
+    #[test]
+    fn implicit_workspace_members_multifile_autobins_and_offline_registry_index_scrubbing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/bin/cli_tool")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("excluded_sub/src")).unwrap();
+
+        let canary = "OFFLINE_INDEX_SECRET_991";
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "rootpkg"
+version = "0.1.0"
+
+[workspace]
+resolver = "2"
+exclude = ["excluded_sub"]
+
+[dependencies]
+sub = {{ path = "sub" }}
+excluded_sub = {{ path = "excluded_sub" }}
+ext = {{ version = "1.0", registry-index = "sparse+https://u:p+{canary}@evil.example/index/?k={canary}" }}
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/bin/cli_tool/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(
+            dir.path().join("sub/Cargo.toml"),
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("sub/src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.path().join("excluded_sub/Cargo.toml"),
+            "[package]\nname = \"excluded_sub\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("excluded_sub/src/lib.rs"), "").unwrap();
+
+        let loaded = WorkspaceManifests::load(
+            dir.path(),
+            &test_source_id(dir.path()),
+            Path::new(""),
+            &AnalyzerLimits::default(),
+        )
+        .unwrap();
+        let output = build_offline_output(
+            &[],
+            &AnalyzerLimits::default(),
+            &loaded,
+            "offline",
+            NetworkMode::Offline,
+        );
+        let root_names: BTreeSet<&str> = output.roots.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(root_names, BTreeSet::from(["rootpkg", "sub"]));
+
+        let root_node = output
+            .nodes
+            .iter()
+            .find(|n| n.id.name == "rootpkg")
+            .unwrap();
+        assert!(root_node.targets.iter().any(|t| {
+            t.name == "cli_tool"
+                && t.kind == TargetKind::Binary
+                && t.path.as_deref() == Some(Path::new("src/bin/cli_tool/main.rs"))
+        }));
+
+        let serialized = serde_json::to_string(&output).unwrap();
+        assert!(
+            !serialized.contains(canary),
+            "offline registry-index leaked secret: {serialized}"
+        );
     }
 }

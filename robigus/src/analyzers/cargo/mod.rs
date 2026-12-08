@@ -28,8 +28,9 @@ pub use build_script::{BuildScriptFinding, scan_build_script};
 
 use self::lockfile::{CargoLock, normalize_sha256};
 use self::manifest::{
-    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, inspect_single_package,
-    is_contained_regular_file, node_rel_path, read_contained_utf8, resolve_contained_path,
+    CargoCredProviderStyle, WorkspaceManifests, build_offline_output,
+    find_ancestor_workspace_version, inspect_single_package, is_contained_regular_file,
+    node_rel_path, read_contained_utf8, resolve_contained_path,
 };
 use self::metadata::map_cargo_metadata;
 use crate::analyzers::{
@@ -38,7 +39,7 @@ use crate::analyzers::{
 use crate::credentials::{CredentialSource, bounded};
 use crate::error::{AnalyzerError, FetchError, RobigusError};
 use crate::fetch::{
-    Cache, FetchOptions, FetchedSource, RegistrySource, SourceInput, UrlCheck, fetch,
+    Cache, DnsPolicy, FetchOptions, FetchedSource, RegistrySource, SourceInput, UrlCheck, fetch,
     fetch_offline, fetch_path,
 };
 use crate::model::{
@@ -53,6 +54,9 @@ const CARGO_BIN: &str = "/usr/bin/cargo";
 const RUSTC_BIN: &str = "/usr/bin/rustc";
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const STDERR_EXCERPT_LIMIT: u64 = 4_096;
+const STDERR_CLASSIFY_LIMIT: u64 = 64 * 1024;
+const MAX_CHECKOUT_WALK_ENTRIES: usize = 100_000;
+const MAX_CHECKOUT_WALK_DEPTH: usize = 64;
 
 /// Global `cargo` options that neutralize project-controlled executable hooks:
 /// an untrusted `.cargo/config.toml` can configure `[build] rustc`,
@@ -224,9 +228,10 @@ pub async fn acquire_dependency_with_policy(
             let Some(checksum) = normalize_sha256(raw_cksum) else {
                 return Err(FetchError::InvalidDigest(raw_cksum.to_string()).into());
             };
-            // Always reject credential-bearing URLs — even on a cache hit — so
-            // credentials never flow into returned `FetchedSource` metadata.
-            reject_url_credentials(index_url, "registry")?;
+            // Always reject credential-bearing or disallowed-scheme URLs — even
+            // on a cache hit — so unsafe URLs never flow into returned
+            // `FetchedSource` metadata.
+            validate_pre_cache_url(index_url, registries, policy, "registry")?;
 
             let configured = registries
                 .iter()
@@ -295,7 +300,7 @@ pub async fn acquire_dependency_with_policy(
                 ))
                 .into());
             }
-            reject_url_credentials(url, "git")?;
+            validate_pre_cache_url(url, registries, policy, "git")?;
 
             let input = SourceInput::Git {
                 url: url.clone(),
@@ -336,7 +341,7 @@ pub async fn acquire_dependency_with_policy(
             let target_name = package.name.clone();
             let target_ver = expected_version.clone();
             let subdir = tokio::task::spawn_blocking(move || {
-                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits)
+                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits, false)
             })
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
@@ -368,7 +373,7 @@ pub async fn acquire_dependency_with_policy(
             let target_name = package.name.clone();
             let target_ver = expected_version.clone();
             let subdir = tokio::task::spawn_blocking(move || {
-                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits)
+                locate_package_in_checkout(&tree, &target_name, &target_ver, &limits, true)
             })
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
@@ -427,7 +432,7 @@ pub(crate) async fn fetch_remote_dependency_with_policy(
         }
     };
 
-    reject_url_credentials(&url, kind_label)?;
+    validate_pre_cache_url(&url, registries, policy, kind_label)?;
     if offline {
         return fetch_offline(input, cache).await;
     }
@@ -474,6 +479,45 @@ fn reject_url_credentials(url: &Url, kind_label: &str) -> Result<(), FetchError>
         } else {
             FetchError::InvalidRegistry(msg)
         });
+    }
+    Ok(())
+}
+
+/// Validates URL credentials and allowed transport scheme before consulting the
+/// content-addressed cache so unsafe schemes (`file://`, `ssh://`, unconfigured
+/// `http://`) and credentials cannot ride a cache hit into `FetchedSource`.
+fn validate_pre_cache_url(
+    url: &Url,
+    registries: &[RegistrySpec],
+    policy: &DependencyFetchPolicy,
+    kind_label: &str,
+) -> Result<(), FetchError> {
+    reject_url_credentials(url, kind_label)?;
+    let make_err = |reason: String| {
+        if kind_label == "git" {
+            FetchError::Git(reason)
+        } else if kind_label == "tarball" {
+            FetchError::Download(reason)
+        } else {
+            FetchError::Registry(reason)
+        }
+    };
+    if policy.allow_local_for_tests {
+        return match url.scheme() {
+            "https" | "http" | "file" => Ok(()),
+            other => Err(make_err(format!(
+                "{kind_label} dependency URL scheme '{other}' is not allowed"
+            ))),
+        };
+    }
+    if kind_label == "registry" && registries.iter().any(|spec| &spec.index_url == url) {
+        return Ok(());
+    }
+    if url.scheme() != "https" {
+        return Err(make_err(format!(
+            "{kind_label} dependency URL scheme '{}' is not allowed; only https is permitted",
+            url.scheme()
+        )));
     }
     Ok(())
 }
@@ -565,7 +609,7 @@ fn check_dependency_url(
 /// The [`UrlCheck`] installed on [`FetchOptions`] for a dependency fetch: the
 /// lexical [`check_dependency_url`] rules for `kind_label` (`"git"` or
 /// `"registry"`), applied to every URL discovered during the fetch.
-fn dependency_url_check(
+pub(crate) fn dependency_url_check(
     kind_label: &'static str,
     registries: &[RegistrySpec],
     configured_origin: Option<(String, u16)>,
@@ -585,10 +629,10 @@ fn dependency_url_check(
     })
 }
 
-/// Fetches a pinned remote source for a resolved dependency: the cache is
-/// consulted first (a pinned hit needs no network — and therefore no network
-/// policy), and only on a miss are the URL validated against `policy` and the
-/// dynamic-URL checks installed before fetching.
+/// Fetches a pinned remote source for a resolved dependency: credentials and
+/// scheme are checked first, then the cache is consulted (a pinned hit needs no
+/// network), and only on a miss are the URL validated against `policy` and the
+/// dynamic-URL and DNS policies installed before fetching.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_pinned_with_policy<F>(
     input: SourceInput,
@@ -604,6 +648,7 @@ async fn fetch_pinned_with_policy<F>(
 where
     F: FnOnce(&mut FetchOptions),
 {
+    validate_pre_cache_url(url, registries, policy, kind_label)?;
     match fetch_offline(input.clone(), cache).await {
         Ok(fetched) => return Ok(fetched),
         // Only a cache miss falls through to the network.
@@ -612,6 +657,13 @@ where
     }
     validate_dependency_url(url, registries, policy, kind_label).await?;
     let mut hardened = options.clone();
+    hardened.dns_policy = if policy.allow_local_for_tests {
+        DnsPolicy::Any
+    } else {
+        DnsPolicy::PublicOnly {
+            exempt_host: configured_origin.as_ref().map(|(h, _)| h.clone()),
+        }
+    };
     hardened.url_check = Some(dependency_url_check(
         kind_label,
         registries,
@@ -778,6 +830,11 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
 
     let toolchain = probe_toolchain(sandbox, ctx).await?;
 
+    if let Some((_, cfg_reason)) = manifests.cargo_config_error.clone() {
+        let failure_msg = format!("refusing to run cargo metadata: {cfg_reason}");
+        return fail_tool_introspection_output(manifests, ctx, toolchain, failure_msg).await;
+    }
+
     // Attribute the invocation to the sole root package only when it is already
     // persisted in `ctx.store` (spec §22.23).
     let attributed_pkg = single_stored_root(&manifests, ctx).await?;
@@ -809,20 +866,25 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                 read_output_capped(&run_output.stdout_path, ctx.limits.max_tool_output).await?;
             let registries_for_map: Vec<RegistrySpec> = ctx.registries.to_vec();
             let in_tree_sid = ctx.source.source_id();
+            let sandbox_root = sandbox
+                .sandbox_source_root()
+                .unwrap_or(&ctx.source.tree)
+                .to_path_buf();
             let limits = ctx.limits;
             let mut output = tokio::task::spawn_blocking(move || {
-                let stdout_str = String::from_utf8(stdout_bytes).map_err(|error| {
-                    AnalyzerError::ToolOutput(format!(
-                        "cargo metadata stdout is not valid UTF-8: {error}"
-                    ))
-                })?;
-                let parsed: cargo_metadata::Metadata =
+                let parsed: cargo_metadata::Metadata = {
+                    let stdout_str = String::from_utf8(stdout_bytes).map_err(|error| {
+                        AnalyzerError::ToolOutput(format!(
+                            "cargo metadata stdout is not valid UTF-8: {error}"
+                        ))
+                    })?;
                     serde_json::from_str(&stdout_str).map_err(|error| {
                         AnalyzerError::ToolOutput(format!("invalid cargo metadata JSON: {error}"))
-                    })?;
+                    })?
+                };
                 map_cargo_metadata(
                     &parsed,
-                    Path::new("/source"),
+                    &sandbox_root,
                     &in_tree_sid,
                     &manifests,
                     lockfile.as_ref(),
@@ -836,10 +898,16 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
             Ok(output)
         }
         other_status => {
-            let stderr_excerpt = read_stderr_excerpt(&run_output.stderr_path).await;
+            // Classify against raw, line-preserving stderr: `bounded()` replaces
+            // newlines with spaces, which would fold an `Updating …` banner onto
+            // the same line as the error and cause the progress-line filter to
+            // drop the entire diagnostic.
+            let stderr_raw =
+                read_stderr_capped(&run_output.stderr_path, STDERR_CLASSIFY_LIMIT).await;
+            let stderr_excerpt = bounded(stderr_raw.trim());
             let blocked_auth_regs = matching_authenticated_registry_failures(
                 other_status,
-                &stderr_excerpt,
+                &stderr_raw,
                 &manifests,
                 ctx.registries,
             );
@@ -879,42 +947,50 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                 format!("cargo metadata {status_desc}: {stderr_excerpt}")
             };
 
-            let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
-            let limits_for_fallback = ctx.limits;
-            let msg_for_blocking = failure_msg.clone();
-            let mut output = tokio::task::spawn_blocking(move || {
-                build_offline_output(
-                    &registries_for_fallback,
-                    &limits_for_fallback,
-                    &manifests,
-                    &msg_for_blocking,
-                    NetworkMode::Allowlist,
-                )
-            })
-            .await
-            .map_err(|error| AnalyzerError::Task(error.to_string()))?;
-            // Upgrade `ToolIntrospection` rows from `Skipped` to `Failed` with the
-            // recorded failure cause so expansion marks affected nodes `Error`.
-            for row in &mut output.plan {
-                if row.analyzer == AnalyzerId::Cargo
-                    && row.strategy == AnalysisStrategy::ToolIntrospection
-                {
-                    row.status = PlanStatus::Failed;
-                    row.attempts = 1;
-                    row.error = Some(failure_msg.clone());
-                    // The failure cause belongs in `error`; leaving the
-                    // skip detail would record it twice per row.
-                    row.detail = None;
-                }
-            }
-            output
-                .plan
-                .retain(|r| !matches!(r.subject, PlanSubject::Root(_)));
-            output.toolchain = toolchain;
-            output.normalize();
-            Ok(output)
+            fail_tool_introspection_output(manifests, ctx, toolchain, failure_msg).await
         }
     }
+}
+
+async fn fail_tool_introspection_output(
+    manifests: WorkspaceManifests,
+    ctx: &AnalysisContext<'_>,
+    toolchain: BTreeMap<String, String>,
+    failure_msg: String,
+) -> Result<AnalyzerOutput, AnalyzerError> {
+    let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
+    let limits_for_fallback = ctx.limits;
+    let msg_for_blocking = failure_msg.clone();
+    let mut output = tokio::task::spawn_blocking(move || {
+        build_offline_output(
+            &registries_for_fallback,
+            &limits_for_fallback,
+            &manifests,
+            &msg_for_blocking,
+            NetworkMode::Allowlist,
+        )
+    })
+    .await
+    .map_err(|error| AnalyzerError::Task(error.to_string()))?;
+    // Upgrade `ToolIntrospection` rows from `Skipped` to `Failed` with the
+    // recorded failure cause so expansion marks affected nodes `Error`.
+    for row in &mut output.plan {
+        if row.analyzer == AnalyzerId::Cargo && row.strategy == AnalysisStrategy::ToolIntrospection
+        {
+            row.status = PlanStatus::Failed;
+            row.attempts = 1;
+            row.error = Some(failure_msg.clone());
+            // The failure cause belongs in `error`; leaving the skip detail
+            // would record it twice per row.
+            row.detail = None;
+        }
+    }
+    output
+        .plan
+        .retain(|r| !matches!(r.subject, PlanSubject::Root(_)));
+    output.toolchain = toolchain;
+    output.normalize();
+    Ok(output)
 }
 
 /// Classifies a `cargo metadata` failure as Phase 1's in-sandbox authentication
@@ -927,7 +1003,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
 ///    credentialed registries.
 fn matching_authenticated_registry_failures(
     status: ProcessStatus,
-    stderr_excerpt: &str,
+    stderr: &str,
     manifests: &WorkspaceManifests,
     registries: &[RegistrySpec],
 ) -> Vec<String> {
@@ -935,6 +1011,7 @@ fn matching_authenticated_registry_failures(
         return Vec::new();
     };
     if code == 0
+        || manifests.cargo_config_error.is_some()
         || manifests
             .packages
             .values()
@@ -947,8 +1024,26 @@ fn matching_authenticated_registry_failures(
         return Vec::new();
     }
 
-    let lower = stderr_excerpt.to_ascii_lowercase();
-    const AUTH_MARKERS: [&str; 10] = [
+    // Strip non-diagnostic status/progress lines (`Updating …`) so a registry
+    // mentioned only in a progress banner cannot pair with an unrelated error,
+    // and reject proxy CONNECT tunnel policy denials (`CONNECT tunnel failed`).
+    let diagnostic_lower: String = stderr
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("Updating ")
+                && !trimmed.starts_with("Downloading ")
+                && !trimmed.starts_with("Downloaded ")
+                && !trimmed.starts_with("Locking ")
+        })
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if diagnostic_lower.contains("connect tunnel failed") {
+        return Vec::new();
+    }
+
+    const AUTH_MARKERS: [&str; 14] = [
         "status 401",
         "status 403",
         "401 unauthorized",
@@ -956,11 +1051,18 @@ fn matching_authenticated_registry_failures(
         "no token found",
         "cargo login",
         "auth-required",
-        "authentication",
-        "credential",
+        "authentication required",
+        "requires authentication",
+        "failed to authenticate",
+        "token was rejected",
+        "credential-provider",
+        "credential provider",
         "was not found in any configuration file",
     ];
-    if !AUTH_MARKERS.iter().any(|marker| lower.contains(marker)) {
+    if !AUTH_MARKERS
+        .iter()
+        .any(|marker| diagnostic_lower.contains(marker))
+    {
         return Vec::new();
     }
 
@@ -983,9 +1085,9 @@ fn matching_authenticated_registry_failures(
                 .host_str()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            quoted.iter().any(|form| lower.contains(form))
-                || lower.contains(&url_lower)
-                || (!host_lower.is_empty() && lower.contains(&host_lower))
+            quoted.iter().any(|form| diagnostic_lower.contains(form))
+                || diagnostic_lower.contains(&url_lower)
+                || (!host_lower.is_empty() && diagnostic_lower.contains(&host_lower))
         })
         .map(|(name, _)| name)
         .collect()
@@ -1071,27 +1173,28 @@ fn build_cargo_metadata_args(
         .iter()
         .map(|arg| (*arg).to_string())
         .collect::<Vec<_>>();
-    // Pin every in-tree `[registries.<name>]` to Cargo's built-in in-process
-    // `cargo:token` provider. Unlike `[]` (which fails Cargo's non-empty
-    // `PathAndArgs` schema) or `registry.global-credential-providers=[]` (which
-    // Cargo concatenates rather than replacing), a per-registry `cargo:token`
-    // override executes no external binary, short-circuits
-    // `global-credential-providers`, and exits with `no token found for <name>`
-    // when `/cargo` has no credentials. Match the TOML type (string vs. array)
-    // declared in `.cargo/config.toml` so Cargo's config merger never errors.
+    // Pin the default `[registry]` credential provider and every in-tree
+    // `[registries.<name>]` (including non-ASCII Unicode XID names) to Cargo's
+    // built-in in-process `cargo:token` provider, matching each key's TOML type
+    // (string vs. array) so Cargo's config merger never errors.
+    args.push("--config".to_string());
+    let default_value = match manifests.default_cred_provider_style {
+        CargoCredProviderStyle::String => "\"cargo:token\"",
+        CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
+    };
+    args.push(format!("registry.credential-provider={default_value}"));
+
     for (reg_name, style) in &manifests.cargo_config_cred_providers {
-        if !reg_name.is_empty()
-            && reg_name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            args.push("--config".to_string());
-            let value = match style {
-                CargoCredProviderStyle::String => "\"cargo:token\"",
-                CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
-            };
-            args.push(format!("registries.{reg_name}.credential-provider={value}"));
+        if reg_name.is_empty() || reg_name.chars().any(char::is_control) {
+            continue;
         }
+        args.push("--config".to_string());
+        let value = match style {
+            CargoCredProviderStyle::String => "\"cargo:token\"",
+            CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
+        };
+        let key = format_toml_config_key(reg_name);
+        args.push(format!("registries.{key}.credential-provider={value}"));
     }
     args.extend([
         "metadata".to_string(),
@@ -1104,6 +1207,27 @@ fn build_cargo_metadata_args(
         args.push(format!("--features={}", feature_args.join(",")));
     }
     args
+}
+
+fn format_toml_config_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return name.to_string();
+    }
+    let mut escaped = String::with_capacity(name.len() + 2);
+    escaped.push('"');
+    for ch in name.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 fn configured_feature_args(
@@ -1169,20 +1293,19 @@ async fn read_output_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Anal
     Ok(buf)
 }
 
-async fn read_stderr_excerpt(path: &Path) -> String {
+async fn read_stderr_capped(path: &Path, limit: u64) -> String {
     let Ok(file) = tokio::fs::File::open(path).await else {
         return String::new();
     };
     let mut buf = Vec::new();
-    if file
-        .take(STDERR_EXCERPT_LIMIT)
-        .read_to_end(&mut buf)
-        .await
-        .is_err()
-    {
+    if file.take(limit).read_to_end(&mut buf).await.is_err() {
         return String::new();
     }
-    bounded(String::from_utf8_lossy(&buf).trim())
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn read_stderr_excerpt(path: &Path) -> String {
+    bounded(read_stderr_capped(path, STDERR_EXCERPT_LIMIT).await.trim())
 }
 
 fn locate_package_in_checkout(
@@ -1190,6 +1313,7 @@ fn locate_package_in_checkout(
     expected_name: &str,
     expected_version: &semver::Version,
     limits: &AnalyzerLimits,
+    include_vendor: bool,
 ) -> Result<PathBuf, AnalyzerError> {
     let canonical_root = std::fs::canonicalize(checkout_root).map_err(|error| {
         AnalyzerError::Project(format!("cannot resolve checkout root: {error}"))
@@ -1224,17 +1348,30 @@ fn locate_package_in_checkout(
 
     let walker = walkdir::WalkDir::new(&canonical_root)
         .min_depth(2)
-        .max_depth(16)
+        .max_depth(MAX_CHECKOUT_WALK_DEPTH)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | "target" | "vendor" | "node_modules")
+            if matches!(name.as_ref(), ".git" | "target" | "node_modules") {
+                return false;
+            }
+            if !include_vendor && name == "vendor" {
+                return false;
+            }
+            true
         });
 
-    let mut visited = 0usize;
-    let mut truncated = false;
+    let mut entries_visited = 0usize;
+    let mut entries_truncated = false;
+    let mut manifests_visited = 0usize;
+    let mut manifests_truncated = false;
     for entry in walker.flatten() {
+        entries_visited += 1;
+        if entries_visited > MAX_CHECKOUT_WALK_ENTRIES {
+            entries_truncated = true;
+            break;
+        }
         if entry.file_name() != "Cargo.toml" {
             continue;
         }
@@ -1244,9 +1381,9 @@ fn locate_package_in_checkout(
         let Ok(rel_dir) = parent.strip_prefix(&canonical_root) else {
             continue;
         };
-        visited += 1;
-        if visited > limits.max_manifests {
-            truncated = true;
+        manifests_visited += 1;
+        if manifests_visited > limits.max_manifests {
+            manifests_truncated = true;
             break;
         }
         let Ok(text) = read_contained_utf8(
@@ -1260,18 +1397,30 @@ fn locate_package_in_checkout(
         let Ok(doc) = text.parse::<toml_edit::Document<String>>() else {
             continue;
         };
+        let inherited_ws_ver = if manifest_inherits_workspace_version(&doc) {
+            find_ancestor_workspace_version(&canonical_root, rel_dir, &doc, limits.max_file_bytes)
+                .or_else(|| root_ws_version.clone())
+        } else {
+            root_ws_version.clone()
+        };
         if manifest_matches_package(
             &doc,
             expected_name,
             expected_version,
-            root_ws_version.as_deref(),
+            inherited_ws_ver.as_deref(),
         ) {
             return resolve_contained_path(&canonical_root, Path::new(""), rel_dir)
                 .map_err(AnalyzerError::Project);
         }
     }
 
-    if truncated {
+    if entries_truncated {
+        return Err(AnalyzerError::Project(format!(
+            "checkout at '{}' exceeded the entry limit of {MAX_CHECKOUT_WALK_ENTRIES} before locating Cargo package '{expected_name} {expected_version}'",
+            checkout_root.display(),
+        )));
+    }
+    if manifests_truncated {
         return Err(AnalyzerError::Project(format!(
             "checkout at '{}' exceeded the manifest limit of {} before locating Cargo package '{expected_name} {expected_version}'",
             checkout_root.display(),
@@ -1282,6 +1431,16 @@ fn locate_package_in_checkout(
         "checkout at '{}' does not contain Cargo package '{expected_name} {expected_version}'",
         checkout_root.display()
     )))
+}
+
+fn manifest_inherits_workspace_version(doc: &toml_edit::Document<String>) -> bool {
+    doc.get("package")
+        .and_then(|i| i.as_table_like())
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_table_like())
+        .and_then(|t| t.get("workspace"))
+        .and_then(|b| b.as_bool())
+        == Some(true)
 }
 
 fn manifest_matches_package(
@@ -1378,12 +1537,17 @@ privdep = { version = "1.0", registry = "corp" }
         );
 
         // 2. Unrelated `cargo metadata` errors (version conflict on crates.io,
-        //    manifest error, DNS failure without auth challenge) DO NOT match!
+        //    manifest error, DNS failure without auth challenge, proxy CONNECT
+        //    denial, or bare "credential" crate names after an `Updating` line)
+        //    DO NOT match!
         for unrelated in [
             "error: failed to select a version for the requirement `serde = \"^99\"`",
             "error: failed to parse manifest at `/source/Cargo.toml`",
             "error: failed to download from `https://cargo.corp.example/index/config.json`: Could not resolve host",
             "error: status 401 Unauthorized from https://unrelated.other.example/index/",
+            "error: failed to download from `https://cargo.corp.example/index/config.json`: [56] CONNECT tunnel failed, response 403",
+            "Updating `corp` index\nerror: failed to select a version for `aws-credential-types = \"^99\"`",
+            "Updating `corp` index\nerror: failed to select a version for `my-authentication-lib = \"^99\"`",
         ] {
             assert!(
                 matching_authenticated_registry_failures(
@@ -1670,6 +1834,40 @@ privdep = { version = "1.0", registry = "MyCorp" }
         .to_string();
         assert!(err.contains("must not embed credentials"), "{err}");
         assert!(!err.contains("cached_secret"), "{err}");
+
+        // Non-https git schemes (`file://`, `http://`, `ssh://`) are also
+        // rejected before consulting a warm cache under the production policy.
+        for bad_scheme_url in [
+            "file:///etc/passwd",
+            "http://github.com/example/repo.git",
+            "ssh://github.com/example/repo.git",
+        ] {
+            let bad_pkg = PackageId {
+                name: "dep".into(),
+                version: PackageVersion::SemVer(semver::Version::new(0, 1, 0)),
+                source_id: SourceId {
+                    kind: SourceKind::Git {
+                        url: Url::parse(bad_scheme_url).unwrap(),
+                        reference: GitReference::Rev(commit.into()),
+                    },
+                    precise: Some(commit.into()),
+                },
+                ecosystem: Ecosystem::Rust,
+            };
+            assert!(
+                acquire_dependency(
+                    &bad_pkg,
+                    &cache,
+                    &FetchOptions::default(),
+                    &[],
+                    false,
+                    &AnalyzerLimits::default(),
+                )
+                .await
+                .is_err(),
+                "expected {bad_scheme_url} to be rejected before cache hit"
+            );
+        }
     }
 
     #[test]
@@ -1679,7 +1877,10 @@ privdep = { version = "1.0", registry = "MyCorp" }
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(
             dir.path().join(".cargo/config.toml"),
-            r#"[registries.plain]
+            r#"[registry]
+credential-provider = "/bin/false"
+
+[registries.plain]
 index = "sparse+https://plain.example/index/"
 
 [registries.arr_reg]
@@ -1691,6 +1892,10 @@ index = "sparse+https://str.example/index/"
 credential-provider = "/bin/false"
 
 [registries.no_index_reg]
+credential-provider = ["/bin/false"]
+
+[registries."régie"]
+index = "sparse+https://regie.example/index/"
 credential-provider = ["/bin/false"]
 "#,
         )
@@ -1711,12 +1916,14 @@ credential-provider = ["/bin/false"]
         let manifests =
             WorkspaceManifests::load(dir.path(), &sid, Path::new(""), &AnalyzerLimits::default())
                 .unwrap();
+        assert!(manifests.cargo_config_error.is_none());
 
         let args = build_cargo_metadata_args(&manifests, &["-weird".to_string()]);
         assert!(args.contains(&"build.rustc=\"/usr/bin/rustc\"".to_string()));
         assert!(args.contains(&"build.rustc-wrapper=\"\"".to_string()));
         assert!(args.contains(&"build.rustc-workspace-wrapper=\"\"".to_string()));
         assert!(args.contains(&"net.git-fetch-with-cli=false".to_string()));
+        assert!(args.contains(&"registry.credential-provider=\"cargo:token\"".to_string()));
         assert!(
             args.contains(&"registries.plain.credential-provider=[\"cargo:token\"]".to_string())
         );
@@ -1729,6 +1936,11 @@ credential-provider = ["/bin/false"]
         assert!(args.contains(
             &"registries.no_index_reg.credential-provider=[\"cargo:token\"]".to_string()
         ));
+        assert!(
+            args.contains(
+                &"registries.\"régie\".credential-provider=[\"cargo:token\"]".to_string()
+            )
+        );
         // Never pass empty `[]`, which breaks Cargo's `PathAndArgs` config schema.
         assert!(
             !args.iter().any(|a| a.contains("credential-provider=[]")
@@ -1739,12 +1951,12 @@ credential-provider = ["/bin/false"]
     }
 
     /// End-to-end regression (runs without bubblewrap): verifies that the real
-    /// `/usr/bin/cargo` binary accepts `build_cargo_metadata_args` across all
-    /// three `.cargo/config.toml` credential-provider shapes (absent, array,
-    /// string) plus `global-credential-providers`, never executes the project's
-    /// configured provider binary, and produces stderr classified by
-    /// `matching_authenticated_registry_failures` as an auth challenge rather
-    /// than a config-merge or schema error.
+    /// `/usr/bin/cargo` binary accepts `build_cargo_metadata_args` across
+    /// `.cargo/config.toml` credential-provider shapes (absent, array, string,
+    /// default `[registry]` provider, and quoted Unicode registry names), never
+    /// executes the project's configured provider binary, and produces stderr
+    /// classified by `matching_authenticated_registry_failures` as an auth
+    /// challenge rather than a config-merge or schema error.
     #[tokio::test]
     async fn cargo_metadata_neutralization_classifies_401_and_blocks_project_providers() {
         if !Path::new(CARGO_BIN).is_file() || !Path::new(RUSTC_BIN).is_file() {
@@ -1761,31 +1973,41 @@ credential-provider = ["/bin/false"]
             .await;
 
         let corp_index = format!("sparse+{}/", server.uri());
-        let corp = RegistrySpec::named_with_policy(
-            "corp",
-            &corp_index,
-            CredentialSource::Env {
-                registry: "corp".into(),
-            },
-            crate::registry::IndexUrlPolicy::InsecureHttpWithCredentialsForTests,
-        )
-        .unwrap();
-
-        for (label, extra_config) in [
-            ("absent", String::new()),
+        for (label, reg_name, toml_reg_header, extra_config) in [
+            ("absent", "corp", "[registries.corp]", String::new()),
             (
-                "array+global",
+                "array+default",
+                "corp",
+                "[registries.corp]",
                 "credential-provider = [\"/bin/sh\", \"-c\", \"touch PWNED_ARR\"]\n\
-                 [registry]\nglobal-credential-providers = [\"/bin/sh\"]\n"
+                 [registry]\ncredential-provider = [\"/bin/sh\", \"-c\", \"touch PWNED_ARR\"]\n"
                     .to_string(),
             ),
             (
-                "string+global",
+                "string+default",
+                "corp",
+                "[registries.corp]",
                 "credential-provider = \"/bin/false\"\n\
-                 [registry]\nglobal-credential-providers = [\"/bin/sh\"]\n"
+                 [registry]\ncredential-provider = \"/bin/false\"\n"
                     .to_string(),
+            ),
+            (
+                "unicode_name",
+                "régie",
+                "[registries.\"régie\"]",
+                "credential-provider = [\"/bin/sh\", \"-c\", \"touch PWNED_ARR\"]\n".to_string(),
             ),
         ] {
+            let spec = RegistrySpec::named_with_policy(
+                reg_name,
+                &corp_index,
+                CredentialSource::Env {
+                    registry: reg_name.into(),
+                },
+                crate::registry::IndexUrlPolicy::InsecureHttpWithCredentialsForTests,
+            )
+            .unwrap();
+
             let dir = tempfile::tempdir().unwrap();
             let cargo_home = dir.path().join("cargo-home");
             std::fs::create_dir_all(&cargo_home).unwrap();
@@ -1793,13 +2015,15 @@ credential-provider = ["/bin/false"]
             std::fs::create_dir_all(dir.path().join("src")).unwrap();
             std::fs::write(
                 dir.path().join(".cargo/config.toml"),
-                format!("[registries.corp]\nindex = \"{corp_index}\"\n{extra_config}"),
+                format!("{toml_reg_header}\nindex = \"{corp_index}\"\n{extra_config}"),
             )
             .unwrap();
             std::fs::write(
                 dir.path().join("Cargo.toml"),
-                "[package]\nname = \"auth-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-                 [dependencies]\nprivdep = { version = \"1\", registry = \"corp\" }\n",
+                format!(
+                    "[package]\nname = \"auth-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                     [dependencies]\nprivdep = {{ version = \"1\", registry = \"{reg_name}\" }}\n"
+                ),
             )
             .unwrap();
             std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
@@ -1817,6 +2041,11 @@ credential-provider = ["/bin/false"]
                 &AnalyzerLimits::default(),
             )
             .unwrap();
+            assert!(
+                manifests.cargo_config_error.is_none(),
+                "{label}: unexpected cargo_config_error: {:?}",
+                manifests.cargo_config_error
+            );
             let args = build_cargo_metadata_args(&manifests, &[]);
 
             let out = tokio::process::Command::new(CARGO_BIN)
@@ -1836,18 +2065,177 @@ credential-provider = ["/bin/false"]
                 "{label}: project credential-provider was executed!"
             );
             let code = out.status.code().unwrap_or(1);
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr_path = dir.path().join("cargo-stderr.log");
+            std::fs::write(&stderr_path, &out.stderr).unwrap();
+            let stderr = read_stderr_capped(&stderr_path, STDERR_CLASSIFY_LIMIT).await;
             let matched = matching_authenticated_registry_failures(
                 ProcessStatus::Exited(code),
                 &stderr,
                 &manifests,
-                std::slice::from_ref(&corp),
+                std::slice::from_ref(&spec),
             );
             assert_eq!(
                 matched,
-                vec!["corp".to_string()],
+                vec![reg_name.to_string()],
                 "{label}: cargo stderr was not classified as an auth failure:\n{stderr}"
             );
         }
+    }
+
+    /// Regression: `analyze()` must classify `cargo metadata` stderr before
+    /// `bounded()` collapses newlines into spaces; otherwise a leading
+    /// `Updating \`corp\` index` progress line merges with the error onto one
+    /// line and gets stripped before auth-marker matching.
+    #[tokio::test]
+    async fn analyze_classifies_multiline_auth_stderr_after_updating_banner() {
+        use crate::sandbox::{ProcessOutput, SandboxError, SandboxMode};
+
+        struct StubSandbox {
+            work_dir: PathBuf,
+            metadata_stderr: String,
+        }
+
+        #[async_trait::async_trait]
+        impl Sandbox for StubSandbox {
+            fn mode(&self) -> SandboxMode {
+                SandboxMode::Bwrap
+            }
+
+            async fn run(&self, command: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+                let is_metadata = command.args.iter().any(|a| a == "metadata");
+                let tag = if is_metadata {
+                    "metadata"
+                } else {
+                    command
+                        .program
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("tool")
+                };
+                let stdout_path = self.work_dir.join(format!("{tag}.stdout"));
+                let stderr_path = self.work_dir.join(format!("{tag}.stderr"));
+                if is_metadata {
+                    std::fs::write(&stdout_path, "").unwrap();
+                    std::fs::write(&stderr_path, &self.metadata_stderr).unwrap();
+                    Ok(ProcessOutput {
+                        status: ProcessStatus::Exited(101),
+                        stdout_path,
+                        stderr_path,
+                    })
+                } else {
+                    std::fs::write(&stdout_path, format!("{tag} 1.97.1\n")).unwrap();
+                    std::fs::write(&stderr_path, "").unwrap();
+                    Ok(ProcessOutput {
+                        status: ProcessStatus::Exited(0),
+                        stdout_path,
+                        stderr_path,
+                    })
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("corp-consumer");
+        let ws = dir.path().join("work");
+        std::fs::create_dir_all(src.join(".cargo")).unwrap();
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            src.join(".cargo/config.toml"),
+            "[registries.corp]\nindex = \"sparse+https://cargo.corp.example/index/\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("Cargo.toml"),
+            "[package]\nname = \"corp-consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nprivcrate = { version = \"^1.2\", registry = \"corp\" }\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("src/lib.rs"), "").unwrap();
+
+        let fetched = fetch_path(&src).await.unwrap();
+        let store = crate::store::Store::open(&dir.path().join("auth.db"))
+            .await
+            .unwrap();
+        let config = crate::Configuration::default();
+        let corp = RegistrySpec::named(
+            "corp",
+            "sparse+https://cargo.corp.example/index/",
+            CredentialSource::Env {
+                registry: "corp".into(),
+            },
+        )
+        .unwrap();
+        let policy = crate::sandbox::proxy::ProxyPolicy::default();
+
+        // 1. Genuine 401 auth failure preceded by `    Updating \`corp\` index`
+        //    must keep `ToolIntrospection` as `Skipped` (not `Failed`).
+        let auth_sandbox = StubSandbox {
+            work_dir: dir.path().join("auth-logs"),
+            metadata_stderr: "    Updating `corp` index\n\
+                error: failed to get `privcrate` as a dependency of package `corp-consumer v0.1.0 (/source)`\n\n\
+                Caused by:\n  unable to update registry `corp`\n\n\
+                Caused by:\n  no token found for `corp`, please run `cargo login --registry corp`\n"
+                .into(),
+        };
+        std::fs::create_dir_all(&auth_sandbox.work_dir).unwrap();
+        let ctx = AnalysisContext {
+            source: &fetched,
+            root: Path::new(""),
+            configuration: &config,
+            registries: std::slice::from_ref(&corp),
+            network: &NetworkAccess::Allowlist(policy.clone()),
+            sandbox: Some(&auth_sandbox),
+            store: &store,
+            workspace: &ws,
+            limits: AnalyzerLimits::default(),
+        };
+        let output = analyze(&ctx).await.unwrap();
+        assert!(
+            output
+                .plan
+                .iter()
+                .all(|r| r.status != crate::model::PlanStatus::Failed),
+            "expected ToolIntrospection to stay Skipped on auth failure, got: {:?}",
+            output.plan
+        );
+        let tool_row = output
+            .plan
+            .iter()
+            .find(|r| r.strategy == AnalysisStrategy::ToolIntrospection)
+            .expect("ToolIntrospection plan row");
+        assert_eq!(tool_row.status, crate::model::PlanStatus::Skipped);
+        assert!(
+            tool_row
+                .detail
+                .as_deref()
+                .is_some_and(|d| !d.contains('\n') && d.contains("no token found")),
+            "expected bounded single-line detail, got: {:?}",
+            tool_row.detail
+        );
+
+        // 2. Unrelated failure after `    Updating \`corp\` index` must still be
+        //    recorded as `Failed` (progress line remains stripped).
+        let err_sandbox = StubSandbox {
+            work_dir: dir.path().join("err-logs"),
+            metadata_stderr: "    Updating `corp` index\n\
+                error: failed to select a version for `aws-credential-types = \"^99\"`\n"
+                .into(),
+        };
+        std::fs::create_dir_all(&err_sandbox.work_dir).unwrap();
+        let err_ctx = AnalysisContext {
+            sandbox: Some(&err_sandbox),
+            ..ctx
+        };
+        let err_output = analyze(&err_ctx).await.unwrap();
+        assert!(
+            err_output
+                .plan
+                .iter()
+                .any(|r| r.strategy == AnalysisStrategy::ToolIntrospection
+                    && r.status == crate::model::PlanStatus::Failed),
+            "expected unrelated error after Updating banner to remain Failed, got: {:?}",
+            err_output.plan
+        );
     }
 }

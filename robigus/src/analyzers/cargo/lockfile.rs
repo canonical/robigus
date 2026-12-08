@@ -69,7 +69,7 @@ pub(super) fn classify_cargo_source(raw: &str, registries: &[RegistrySpec]) -> C
     match normalize_index_url(trimmed, IndexUrlPolicy::HttpsOnly) {
         Ok(index_url) => CargoSourceKind::Registry { index_url },
         Err(error) => CargoSourceKind::Unsupported {
-            reason: error.to_string(),
+            reason: scrub_url_credentials_in_text(&error.to_string()),
         },
     }
 }
@@ -167,18 +167,57 @@ fn parse_git_source(without_prefix: &str) -> CargoSourceKind {
 }
 
 pub(super) fn scrub_url_credentials_in_text(raw: &str) -> String {
-    let prefix = raw
-        .find('+')
-        .map(|idx| (&raw[..=idx], &raw[idx + 1..]))
-        .unwrap_or(("", raw));
-    if let Ok(mut parsed) = Url::parse(prefix.1)
-        && (!parsed.username().is_empty() || parsed.password().is_some())
+    let trimmed = raw.trim();
+    // Only split `+` when it appears in the Cargo scheme prefix (`sparse+`,
+    // `registry+`, `git+`) *before* `://`, never inside userinfo or passwords.
+    if !trimmed.chars().any(char::is_whitespace)
+        && let Some(scheme_end) = trimmed.find("://")
     {
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        return bounded(&format!("{}{parsed}", prefix.0));
+        let (prefix, url_part) = match trimmed[..scheme_end].find('+') {
+            Some(plus_idx) => (&trimmed[..=plus_idx], &trimmed[plus_idx + 1..]),
+            None => ("", trimmed),
+        };
+        if let Ok(mut parsed) = Url::parse(url_part) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                parsed.set_query(None);
+                parsed.set_fragment(None);
+                return bounded(&format!("{prefix}{parsed}"));
+            }
+            return bounded(raw);
+        }
     }
-    bounded(raw)
+    bounded(&scrub_authority_userinfo(raw))
+}
+
+fn scrub_authority_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let after_scheme = cursor + rel_sep + 3;
+        out.push_str(&text[cursor..after_scheme]);
+
+        let rest = &text[after_scheme..];
+        let token_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '>' | '`'))
+            .unwrap_or(rest.len());
+        let token = &rest[..token_len];
+        let authority_len = token.find(['/', '?', '#']).unwrap_or(token.len());
+        let authority = &token[..authority_len];
+
+        if let Some(at_idx) = authority.rfind('@') {
+            out.push_str(&authority[at_idx + 1..]);
+            let tail = &token[authority_len..];
+            let path_len = tail.find(['?', '#']).unwrap_or(tail.len());
+            out.push_str(&tail[..path_len]);
+            cursor = after_scheme + token_len;
+        } else {
+            cursor = after_scheme;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// Formats a `toml_edit::TomlError` with line/offset context without quoting
@@ -612,6 +651,9 @@ mod tests {
             format!("git+https://github.com/example/lib.git?tag=v1&extra=1#{commit}"),
             format!("git+https://github.com/example/lib.git?branch=a&tag=b#{commit}"),
             format!("git+https://user:{canary}@github.com/example/lib.git#{commit}"),
+            format!("sparse+https://user:{canary}@cargo.corp.example/index/"),
+            format!("https://user:{canary}@cargo.corp.example/index/"),
+            format!("https://user+bot:pre+{canary}@cargo.corp.example/index/?tok={canary}#frag"),
         ] {
             match classify_cargo_source(&bad, &registries) {
                 CargoSourceKind::Unsupported { reason } => {
@@ -619,6 +661,25 @@ mod tests {
                 }
                 other => panic!("expected Unsupported for {bad}, got {other:?}"),
             }
+        }
+
+        // Direct scrubbing handles `+` in usernames/base64 passwords, strips
+        // query/fragment on credentialed URLs, and redacts malformed ports.
+        for raw_url in [
+            format!("https://user+ci:sec+{canary}@evil.example/index?q={canary}#f"),
+            format!("sparse+https://user:sec+{canary}@evil.example/index?q={canary}#f"),
+            format!("https://user:{canary}@evil.example:99999/index?q={canary}#f"),
+        ] {
+            let scrubbed = scrub_url_credentials_in_text(&raw_url);
+            assert!(!scrubbed.contains(canary), "leaked secret in: {scrubbed}");
+            assert!(
+                !scrubbed.contains("?q="),
+                "query not stripped in: {scrubbed}"
+            );
+            assert!(
+                !scrubbed.contains("#f"),
+                "fragment not stripped in: {scrubbed}"
+            );
         }
     }
 

@@ -164,7 +164,16 @@ impl Cli {
     pub fn load_config(&self) -> Result<Config, CliError> {
         let config: Config = match &self.config {
             Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|error| {
+                let text = match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(|| std::fs::read_to_string(path))
+                    }
+                    _ => std::fs::read_to_string(path),
+                }
+                .map_err(|error| {
                     CliError::Usage(format!("cannot read config '{}': {error}", path.display()))
                 })?;
                 toml::from_str(&text).map_err(|error| {
@@ -216,22 +225,34 @@ impl ConfigurationConfig {
 
     pub fn apply_to(&self, base: &mut robigus::Configuration) -> Result<(), CliError> {
         if let Some(platform) = &self.platform {
-            if platform.trim().is_empty() {
+            let trimmed = platform.trim();
+            if trimmed.is_empty() {
                 return Err(CliError::Usage(
                     "configuration.platform cannot be empty".into(),
                 ));
             }
-            base.platform = platform.trim().to_string();
-            if base.platform != "linux" {
-                base.target_cfg
-                    .insert("target_os".to_string(), base.platform.clone());
-                if base.platform == "windows" {
+            base.platform = trimmed.to_string();
+            match base.platform.as_str() {
+                "linux" => {
+                    let current_arches = base.arches.clone();
+                    base.set_arches(current_arches);
+                }
+                "windows" => {
+                    base.target_cfg
+                        .insert("target_os".to_string(), "windows".to_string());
                     base.target_cfg
                         .insert("target_family".to_string(), "windows".to_string());
-                } else {
-                    base.target_cfg.remove("target_family");
+                    for key in ["target", "target_env", "target_vendor"] {
+                        base.target_cfg.remove(key);
+                    }
                 }
-                base.target_cfg.remove("target");
+                other => {
+                    base.target_cfg
+                        .insert("target_os".to_string(), other.to_string());
+                    for key in ["target_family", "target", "target_env", "target_vendor"] {
+                        base.target_cfg.remove(key);
+                    }
+                }
             }
         }
         if let Some(raw_arches) = &self.arches {
@@ -498,6 +519,7 @@ impl Config {
             // Host-side root fetches follow redirects to arbitrary hosts
             // (CDNs); dependency acquisition installs its policy separately.
             url_check: None,
+            dns_policy: defaults.dns_policy,
         }
     }
 

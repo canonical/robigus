@@ -364,7 +364,7 @@ Private registries may require a token, as described by Cargo's [registry authen
   - a token file at an absolute path, which MUST be a regular file owned by the invoking user, not reached through a symlink, and inaccessible to group and others (mode `0600` or stricter); the token is its first line. The path is opened one component at a time relative to the already-opened parent with `O_NOFOLLOW` (no check-then-open race), and the final open is non-blocking, so a FIFO or device is refused rather than hanging.
 - **Never used:** Cargo's credentials file and configuration, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_*` variables, `.netrc`, or tokens on the command line. An index given directly with `--index` never uses credentials, so an ad-hoc URL cannot receive a token configured for a named registry.
 - **Scoping:** a token is bound to its registry's normalized index URL. It is sent as the `Authorization` header only over `https`, and only to the index host and to the `dl` host from that registry's `config.json`. It is never sent on a redirect to another host, over `http`, or to any other host.
-- **Handling:** tokens are held in a type that cannot be displayed, serialized or cloned, whose debug form is redacted, and which is zeroed when dropped. Every buffer robigus owns that holds token bytes — token-file and credential-process output (deserialized directly into a zeroizing buffer), the token itself, and the `Authorization` header bytes it hands to the HTTP client — is zeroed when dropped. This is best effort: the HTTP stack may copy header bytes into its own write buffers. Core dumps are therefore disabled **before** any token is read, and a token is refused if they cannot be disabled; they stay disabled until the last token is dropped. The header value is marked sensitive so HTTP tracing omits it. Registry and credential-process error text is bounded, and any echo of the active token — including in a registry's `login_url` — is redacted.
+- **Handling:** tokens are held in a type that cannot be displayed, serialized or cloned, whose debug form is redacted, and which is zeroed when dropped. Every buffer robigus owns that holds token bytes — token-file and credential-process output (deserialized directly into a zeroizing buffer), the token itself, and the `Authorization` header bytes it hands to the HTTP client — is zeroed when dropped. This is best effort: the HTTP stack may copy header bytes into its own write buffers. Core dumps are therefore disabled **before** any token is read, and a token is refused if they cannot be disabled; they stay disabled for the lifetime of the process. The header value is marked sensitive so HTTP tracing omits it. Registry and credential-process error text is bounded, and any echo of the active token — including in a registry's `login_url` — is redacted.
 - **Never recorded:** tokens and `Authorization` headers never appear in `FetchedSource`, the store, `tool_invocation`, exports, proxy logs, `tracing` output or error messages, and never enter the sandbox (§10.2).
 - **Diagnostics:** 401 and 403 are reported distinctly (authentication required; token rejected or lacking access), naming the registry and the configured credential source but never the token. A `WWW-Authenticate: Cargo login_url="…"` challenge is shown so the user knows where to obtain a token. Requests are not retried in a loop.
 - **Maintenance:** robigus has no `login` or `logout` commands; tokens are issued, rotated and revoked at the registry and its credential provider. Read-only, least-privilege tokens are recommended (`robigus/SECURITY.md`).
@@ -444,7 +444,7 @@ In-process analyzers MUST be the default; sub-agents (out-of-process or LLM-assi
 4. Enqueue unresolved dependencies for expansion.
 5. Deduplicate by `PackageId`; detect cycles with SCC analysis (cycles are legal — Cargo dev-dependency cycles — and are recorded, not errors); enforce configurable depth and node limits.
 6. Mark a node `Complete` only when all of its targeted dependencies are `Complete` (unresolved requirements exempt, §5.1); failures mark the node `Error` with the cause recorded in its plan rows.
-7. **Resume**: because one database is per analysis (§11), re-running `tsp-analyzer analyze` against an existing `--db` resumes the run: `Complete` nodes are skipped, `Started` nodes are re-analyzed, and `Error` nodes are retried after their cause is addressed. The recorded source identity (URI + digest) and configuration MUST match the request or the tool exits with code 3.
+7. **Resume**: because one database is per analysis (§11), re-running `tsp-analyzer analyze` against an existing `--db` resumes the run: `Complete` nodes are skipped, `Started` nodes are re-analyzed, and `Error` nodes are retried after their cause is addressed. The recorded source identity (URI + digest), primary configuration, and network mode (`allowlist` vs `offline`) MUST match the request or the tool exits with code 3.
 8. If limits stop expansion, the run finishes with an incomplete graph: exit code 5 is returned, and every non-`Complete` node remains queryable (§14).
 
 ## 8. Ecosystem Analyzers
@@ -749,7 +749,14 @@ Exit codes: `0` success, `1` analysis failure, `2` usage error, `3` database or 
 ## 15. Library API
 
 ```rust
+pub type Result<T, E = RobigusError> = std::result::Result<T, E>;
+pub type Limits = ExpansionLimits;
+
 pub async fn analyze(input: SourceInput, options: AnalysisOptions) -> Result<Analysis>;
+pub async fn analyze_with_report(
+    input: SourceInput,
+    options: AnalysisOptions,
+) -> Result<ExpansionReport>;
 
 pub struct Analysis {
     pub metadata: AnalysisMetadata,
@@ -760,12 +767,15 @@ pub enum SourceInput {
     Git { url: Url, reference: GitReference },
     Tarball { url: Url, digest: Option<String> },
     Path { path: PathBuf },
-    Registry {
-        registry: RegistrySpec,         // normalized sparse index URL (+ configured name)
-        name: String,
-        version: semver::Version,       // exact; no requirement operators
-        digest: Option<String>,         // expected SHA-256; must equal the index cksum
-    },
+    Registry(RegistrySource),
+}
+
+pub struct RegistrySource {
+    pub registry: RegistrySpec,         // normalized sparse index URL (+ configured name)
+    pub name: String,
+    pub version: semver::Version,       // exact; no requirement operators
+    pub digest: Option<String>,         // expected SHA-256; must equal the index cksum
+    pub allow_yanked: bool,             // permit explicitly requested yanked versions (§7.2.1)
 }
 
 pub struct RegistrySpec {
@@ -775,27 +785,34 @@ pub struct RegistrySpec {
 }
 
 pub struct AnalysisOptions {
+    pub db_path: PathBuf,               // SQLite database path (created or resumed; outside source tree)
+    pub workspace: Option<PathBuf>,     // persistent log dir; defaults to `<db_path>.logs` (`0700`)
+    pub cache: Cache,                   // content-addressed source cache
     pub configuration: Configuration,   // primary arch/platform/features/profiles/env/series
-    pub network: NetworkPolicy,         // Allowlist(default) | Custom(Vec<Host>) | Offline
+    pub registries: Vec<RegistrySpec>,  // configured sparse Cargo registries
+    pub network: NetworkPolicy,         // Allowlist (default) | Custom(ProxyPolicy) | Offline
     pub sandbox: SandboxPreference,     // Auto | Bwrap | Native
-    pub limits: Limits,                 // depth, node count, wall clock
+    pub limits: ExpansionLimits,        // max_depth, max_nodes, wall_clock, jobs (aliased as `Limits`)
+    pub fetch_options: FetchOptions,    // download, extraction, and git limits
+    pub analyzer_limits: AnalyzerLimits,// per-tool timeout, output cap, and file-size bounds
 }
 
 pub struct Store { /* rusqlite connection behind a mutex, driven via spawn_blocking */ }
 impl Store {
-    pub async fn open(path: &Path) -> Result<Self>;               // create/open + migrate
-    pub async fn metadata(&self) -> Result<AnalysisMetadata>;
-    pub async fn upsert_node(&self, node: &Node) -> Result<()>;   // status written on first insert only
-    pub async fn upsert_edges(&self, from: &PackageId, edges: &[Edge]) -> Result<()>;
-    pub async fn upsert_plan_rows(&self, rows: &[PlanRow]) -> Result<()>; // root- or package-keyed
-    pub async fn plan_rows(&self) -> Result<Vec<PlanRow>>;
-    pub async fn update_status(&self, package: &PackageId, status: AnalysisStatus) -> Result<()>;
-    pub async fn record_invocation(&self, invocation: &ToolInvocation) -> Result<()>;
-    pub async fn load(&self) -> Result<Analysis>;
-    pub async fn check(&self) -> Result<IntegrityReport>;
+    pub async fn open(path: &Path) -> Result<Self, StoreError>;               // create/open + migrate
+    pub async fn metadata(&self) -> Result<Option<AnalysisMetadata>, StoreError>;
+    pub async fn upsert_node(&self, node: &Node) -> Result<(), StoreError>;   // status written on first insert only
+    pub async fn upsert_edges(&self, from: &PackageId, edges: &[Edge]) -> Result<(), StoreError>;
+    pub async fn upsert_plan_rows(&self, rows: &[PlanRow]) -> Result<(), StoreError>; // root- or package-keyed
+    pub async fn plan_rows(&self) -> Result<Vec<PlanRow>, StoreError>;
+    pub async fn update_status(&self, package: &PackageId, status: AnalysisStatus) -> Result<(), StoreError>;
+    pub async fn update_statuses(&self, packages: &[PackageId], status: AnalysisStatus) -> Result<(), StoreError>;
+    pub async fn record_invocation(&self, invocation: &ToolInvocation) -> Result<(), StoreError>;
+    pub async fn load(&self) -> Result<Analysis, StoreError>;
+    pub async fn check(&self) -> Result<IntegrityReport, StoreError>;
 }
 
-pub trait ProjectAnalyzer: Send + Sync { /* id, detect (sync), analyze (async) */ }
+pub trait ProjectAnalyzer: Send + Sync { /* id, detect (sync), seed_roots, analyze, analyze_package */ }
 pub trait DependencyProvider: Send + Sync { /* Phase 2 seam */ }
 
 #[async_trait]
@@ -803,7 +820,7 @@ pub trait Sandbox: Send + Sync {
     fn mode(&self) -> SandboxMode;   // Bwrap | Native
     async fn run(&self, command: &CommandSpec) -> Result<ProcessOutput, SandboxError>;
 }
-pub fn establish_sandbox(preference: SandboxPreference)
+pub async fn establish_sandbox(preference: SandboxPreference)
     -> Result<Box<dyn Sandbox>, SandboxUnavailable>;
 ```
 

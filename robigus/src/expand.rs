@@ -21,20 +21,24 @@
 //!    `Complete` node.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map::Entry};
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
+use url::Url;
 
 use crate::analyzers::{
     AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, DependencyFetchPolicy,
     ExpansionTask, NetworkMode, acquire_dependency_with_policy,
 };
+use crate::credentials::bounded;
 use crate::detect::{
     Confidence, DetectionLimits, ProjectAnalyzer, ProjectRoot, ProjectTree,
     analyzers as default_analyzers, detect,
@@ -43,7 +47,8 @@ use crate::error::{
     AnalyzerError, FetchError, IncompleteError, IncompleteReason, RobigusError, StoreError,
 };
 use crate::fetch::{
-    Cache, FetchOptions, FetchedSource, SourceInput, fetch, fetch_offline, fetch_path,
+    Cache, DnsPolicy, FetchOptions, FetchedSource, SourceInput, UrlCheck, fetch, fetch_offline,
+    fetch_path,
 };
 use crate::model::{
     AnalysisStatus, AnalysisStrategy, AnalyzerId, BuildSystem, DependencyGraph, Ecosystem, Node,
@@ -51,9 +56,11 @@ use crate::model::{
 };
 use crate::predicate::Configuration;
 use crate::registry::RegistrySpec;
-use crate::sandbox::proxy::ProxyPolicy;
+use crate::sandbox::proxy::{Allowlist, HostName, ProxyPolicy};
 use crate::sandbox::{NetworkAccess, Sandbox, SandboxPreference, establish_sandbox};
 use crate::store::{Analysis, AnalysisMetadata, Store};
+
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Resource bounds on graph expansion (spec §7.7, §14, §15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,7 +91,7 @@ impl Default for ExpansionLimits {
 }
 
 /// Network posture for [`AnalysisOptions`] (spec §10.2, §15).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum NetworkPolicy {
     /// Default allowlisting forward proxy (`crates.io`, `ubuntu.com`,
     /// `github.com`, `gitlab.com`, `codeberg.org`).
@@ -315,28 +322,58 @@ pub async fn analyze_with_report(
             None
         };
 
-    // Reject a `--db` path inside a local source tree before walking or
-    // creating the database file (prevents digest self-mutation on resume and
-    // keeps the SQLite database out of sandboxed source mounts).
+    // Reject a `--db` or explicit `workspace` path inside a local source tree
+    // before walking or creating any files (prevents digest self-mutation on
+    // resume and keeps the SQLite database out of sandboxed source mounts).
     if let SourceInput::Path { path } = &input {
-        ensure_db_outside_source_tree(&options.db_path, path)?;
+        ensure_paths_outside_source_tree(&options.db_path, options.workspace.as_deref(), path)
+            .await?;
     }
 
+    let dep_policy = options.network.dependency_fetch_policy();
     let allow_yanked_opt = match &input {
         SourceInput::Registry(req) if req.allow_yanked => Some(true),
         _ => None,
     };
+
+    // `.gitmodules` inside an analyzed git repository is untrusted project
+    // content (spec §7.2): enforce `https`-only submodules, the configured host
+    // allowlist, default port, literal DNS hosts, public-unicast DNS, and
+    // disabled `gix` HTTP redirects while leaving operator-named tarball and
+    // registry root fetches free to follow CDN redirects.
+    let mut root_fetch_opts = options.fetch_options.clone();
+    if !offline
+        && matches!(&input, SourceInput::Git { .. })
+        && dep_policy != DependencyFetchPolicy::allow_local_for_tests()
+    {
+        if root_fetch_opts.url_check.is_none() {
+            root_fetch_opts.url_check =
+                Some(build_git_submodule_url_check(dep_policy.allowlist.clone()));
+        }
+        root_fetch_opts.dns_policy = DnsPolicy::PublicOnly { exempt_host: None };
+        root_fetch_opts
+            .git
+            .submodule_schemes
+            .retain(|scheme| scheme == "https");
+    }
+
     let fetched = if offline {
         fetch_offline(input, &options.cache).await?
     } else {
-        fetch(input, &options.cache, &options.fetch_options).await?
+        fetch(input, &options.cache, &root_fetch_opts).await?
     };
 
-    ensure_db_outside_source_tree(&options.db_path, &fetched.tree)?;
+    let (db_exists, persistent_workspace) = validate_and_derive_workspace(
+        options.db_path.clone(),
+        options.workspace.clone(),
+        fetched.tree.clone(),
+        options.cache.root().to_path_buf(),
+    )
+    .await?;
 
     // When creating a fresh database, verify the source tree contains at least
     // one detected project root before `Store::open` creates the SQLite file.
-    if !options.db_path.exists() {
+    if !db_exists {
         let pre_tree = ProjectTree::discover(&fetched.tree, &DetectionLimits::default()).await?;
         if detect(&pre_tree).roots.is_empty() {
             return Err(AnalyzerError::Project(
@@ -357,26 +394,13 @@ pub async fn analyze_with_report(
         extra.insert("yanked".to_string(), serde_json::Value::Bool(yanked));
     }
 
-    // Persist tool invocation logs alongside the database (`<db>.logs`) so
-    // `tool_invocation.log_path` stays valid after `analyze` returns (spec
-    // §10.2). If `<db>` lives inside the analyzed source tree, place logs under
-    // `<cache>/logs` instead so the sandbox's outside-source-tree rule holds.
-    let persistent_workspace = match options.workspace {
-        Some(ws) => Some(ws),
-        None => Some(derive_persistent_workspace(
-            &options.db_path,
-            &fetched.tree,
-            options.cache.root(),
-        )),
-    };
-
     let mut cfg = ExpandConfig::new(store, options.cache);
     cfg.configuration = options.configuration;
     cfg.registries = options.registries;
     cfg.network = options.network.to_network_access();
-    cfg.dependency_policy = Some(options.network.dependency_fetch_policy());
+    cfg.dependency_policy = Some(dep_policy);
     cfg.sandbox = sandbox;
-    cfg.workspace = persistent_workspace;
+    cfg.workspace = Some(persistent_workspace);
     cfg.limits = options.limits;
     cfg.fetch_options = options.fetch_options;
     cfg.analyzer_limits = options.analyzer_limits;
@@ -385,35 +409,102 @@ pub async fn analyze_with_report(
     expand(&fetched, cfg).await
 }
 
-fn ensure_db_outside_source_tree(db_path: &Path, source_tree: &Path) -> Result<(), RobigusError> {
+fn build_git_submodule_url_check(allowlist: Allowlist) -> UrlCheck {
+    Arc::new(move |url: &Url| {
+        if !url.username().is_empty() || url.password().is_some() {
+            let mut scrubbed = url.clone();
+            let _ = scrubbed.set_username("");
+            let _ = scrubbed.set_password(None);
+            scrubbed.set_query(None);
+            scrubbed.set_fragment(None);
+            return Err(format!(
+                "git submodule URL '{}' must not embed credentials",
+                bounded(scrubbed.as_str())
+            ));
+        }
+        if url.scheme() != "https" {
+            return Err(format!(
+                "git submodule URL scheme '{}' is not allowed; only https is permitted",
+                url.scheme()
+            ));
+        }
+        if url.port().is_some() {
+            return Err(format!(
+                "git submodule URL '{}' must use the default https port",
+                bounded(url.as_str())
+            ));
+        }
+        let Some(host_str) = url.host_str() else {
+            return Err("git submodule URL has no host".into());
+        };
+        let host: HostName = host_str
+            .parse()
+            .map_err(|error| format!("git submodule host is invalid: {error}"))?;
+        if !allowlist.permits(&host) {
+            return Err(format!(
+                "git submodule host '{host_str}' is not permitted by the network allowlist"
+            ));
+        }
+        Ok(())
+    })
+}
+
+async fn ensure_paths_outside_source_tree(
+    db_path: &Path,
+    workspace: Option<&Path>,
+    source_tree: &Path,
+) -> Result<(), RobigusError> {
+    let db_path = db_path.to_path_buf();
+    let workspace = workspace.map(Path::to_path_buf);
+    let source_tree = source_tree.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        ensure_outside_source_tree_sync(&db_path, &source_tree, "database")?;
+        if let Some(ws) = &workspace {
+            ensure_outside_source_tree_sync(ws, &source_tree, "workspace")?;
+            reject_symlink_workspace_sync(ws)?;
+        }
+        Ok::<(), RobigusError>(())
+    })
+    .await
+    .map_err(|error| AnalyzerError::Task(error.to_string()))?
+}
+
+async fn validate_and_derive_workspace(
+    db_path: PathBuf,
+    workspace: Option<PathBuf>,
+    source_tree: PathBuf,
+    cache_root: PathBuf,
+) -> Result<(bool, PathBuf), RobigusError> {
+    tokio::task::spawn_blocking(move || {
+        ensure_outside_source_tree_sync(&db_path, &source_tree, "database")?;
+        let persistent_ws = match workspace {
+            Some(ws) => ws,
+            None => derive_persistent_workspace(&db_path, &source_tree, &cache_root),
+        };
+        reject_symlink_workspace_sync(&persistent_ws)?;
+        ensure_outside_source_tree_sync(&persistent_ws, &source_tree, "workspace")?;
+        let db_exists = db_path.exists();
+        Ok::<(bool, PathBuf), RobigusError>((db_exists, persistent_ws))
+    })
+    .await
+    .map_err(|error| AnalyzerError::Task(error.to_string()))?
+}
+
+fn ensure_outside_source_tree_sync(
+    target_path: &Path,
+    source_tree: &Path,
+    label: &str,
+) -> Result<(), RobigusError> {
     let Ok(canon_src) = std::fs::canonicalize(source_tree) else {
         // Non-existent source directories fail naturally during `fetch_path`.
         return Ok(());
     };
-    let abs_db = if db_path.is_absolute() {
-        db_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(FetchError::from)?
-            .join(db_path)
-    };
-    // If `abs_db` itself already exists (including as a symlink), check its
-    // canonical target directly as well as its lexical ancestor resolution.
-    if let Ok(canon_existing_db) = std::fs::canonicalize(&abs_db)
-        && canon_existing_db.starts_with(&canon_src)
-    {
+    let resolved_target =
+        resolve_path_with_symlinks(target_path).map_err(AnalyzerError::InvalidDatabasePath)?;
+    if resolved_target.starts_with(&canon_src) {
         return Err(AnalyzerError::InvalidDatabasePath(format!(
-            "database '{}' must be outside the analyzed source tree '{}'",
-            db_path.display(),
-            source_tree.display()
-        ))
-        .into());
-    }
-    let resolved_db = resolve_with_existing_ancestor(&abs_db);
-    if resolved_db.starts_with(&canon_src) {
-        return Err(AnalyzerError::InvalidDatabasePath(format!(
-            "database '{}' must be outside the analyzed source tree '{}'",
-            db_path.display(),
+            "{label} '{}' must be outside the analyzed source tree '{}'",
+            target_path.display(),
             source_tree.display()
         ))
         .into());
@@ -421,25 +512,152 @@ fn ensure_db_outside_source_tree(db_path: &Path, source_tree: &Path) -> Result<(
     Ok(())
 }
 
-fn resolve_with_existing_ancestor(abs_path: &Path) -> PathBuf {
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = abs_path;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cursor) {
-            let mut out = canon;
-            for part in suffix.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
+#[derive(Debug, Clone)]
+enum PathStep {
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_steps_front(path: &Path, queue: &mut VecDeque<PathStep>) {
+    let mut steps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => steps.push(PathStep::CurDir),
+            Component::ParentDir => steps.push(PathStep::ParentDir),
+            Component::Normal(name) => steps.push(PathStep::Normal(name.to_os_string())),
+            Component::Prefix(_) | Component::RootDir => {}
         }
-        let Some(name) = cursor.file_name() else {
-            return abs_path.to_path_buf();
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return abs_path.to_path_buf();
-        };
-        cursor = parent;
+    }
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
+    }
+}
+
+fn root_base_of(path: &Path) -> PathBuf {
+    let mut base = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => base.push(p.as_os_str()),
+            Component::RootDir => {
+                base.push(comp.as_os_str());
+                break;
+            }
+            _ => break,
+        }
+    }
+    if base.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        base
+    }
+}
+
+/// Resolves `path` component-by-component like the OS kernel: expands symlinks
+/// (including dangling leaf symlinks) via `read_link` *before* applying
+/// subsequent `.` / `..` components, so neither a dangling symlink pointing
+/// inside `source_tree` nor `symlink_to_source/newdir/../analysis.db` can
+/// bypass containment checks.
+fn resolve_path_with_symlinks(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("path cannot be empty".into());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot determine current directory: {error}"))?
+            .join(path)
+    };
+    let mut resolved = root_base_of(&abs);
+    let mut queue = VecDeque::new();
+    push_steps_front(&abs, &mut queue);
+
+    let mut hops: usize = 0;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                let _ = resolved.pop();
+            }
+            PathStep::Normal(name) => {
+                let candidate = resolved.join(&name);
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return Err(format!(
+                                "too many levels of symbolic links while resolving '{}'",
+                                path.display()
+                            ));
+                        }
+                        let link_target = std::fs::read_link(&candidate).map_err(|error| {
+                            format!("cannot read symlink '{}': {error}", candidate.display())
+                        })?;
+                        if link_target.is_absolute() {
+                            resolved = root_base_of(&link_target);
+                        }
+                        push_steps_front(&link_target, &mut queue);
+                    }
+                    Ok(_) | Err(_) => {
+                        resolved.push(name);
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn reject_symlink_workspace_sync(path: &Path) -> Result<(), RobigusError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(AnalyzerError::InvalidDatabasePath(format!(
+                "workspace log directory '{}' must not be a symlink",
+                path.display()
+            ))
+            .into());
+        }
+        if !meta.is_dir() {
+            return Err(AnalyzerError::InvalidDatabasePath(format!(
+                "workspace log directory '{}' exists and is not a directory",
+                path.display()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_secure_workspace_dir(path: &Path) -> Result<(), RobigusError> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_secure_workspace_dir_sync(&path))
+        .await
+        .map_err(|error| AnalyzerError::Task(error.to_string()))?
+}
+
+fn ensure_secure_workspace_dir_sync(path: &Path) -> Result<(), RobigusError> {
+    reject_symlink_workspace_sync(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(FetchError::from)?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            reject_symlink_workspace_sync(path)
+        }
+        Err(error) => Err(FetchError::from(error).into()),
     }
 }
 
@@ -447,23 +665,47 @@ fn derive_persistent_workspace(db_path: &Path, source_tree: &Path, cache_root: &
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".logs");
     let sibling = PathBuf::from(os);
+    // Preserve an existing symlink at `<db>.logs` as `sibling` so the explicit
+    // symlink check rejects it rather than silently redirecting to the cache.
+    if std::fs::symlink_metadata(&sibling).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return sibling;
+    }
     let canonical_source =
         std::fs::canonicalize(source_tree).unwrap_or_else(|_| source_tree.into());
-    let candidate_parent = sibling
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    if candidate_parent
-        .as_deref()
-        .is_some_and(|parent| parent.starts_with(&canonical_source))
-    {
+    let resolved_db = resolve_path_with_symlinks(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let resolved_sibling = resolve_path_with_symlinks(&sibling).unwrap_or_else(|_| sibling.clone());
+    if resolved_sibling.starts_with(&canonical_source) {
         let stem = db_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("analysis");
-        cache_root.join("logs").join(format!("{stem}.logs"))
+        let digest = Sha256::digest(resolved_db.as_os_str().as_encoded_bytes());
+        let short_hash: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        cache_root
+            .join("logs")
+            .join(format!("{stem}-{short_hash}.logs"))
     } else {
         sibling
+    }
+}
+
+enum WorkspaceHandle {
+    Persistent(PathBuf),
+    Temp(tempfile::TempDir),
+}
+
+impl WorkspaceHandle {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Persistent(path) => path.as_path(),
+            Self::Temp(tmp) => tmp.path(),
+        }
+    }
+
+    async fn cleanup(self) {
+        if let Self::Temp(tmp) = self {
+            let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+        }
     }
 }
 
@@ -521,6 +763,11 @@ pub async fn expand(
 
     let started_instant = Instant::now();
     let offline = matches!(config.network, NetworkAccess::Offline);
+    let network_mode_str = if offline {
+        NetworkMode::Offline.as_str().to_string()
+    } else {
+        NetworkMode::Allowlist.as_str().to_string()
+    };
     let dep_policy = config
         .dependency_policy
         .clone()
@@ -531,7 +778,8 @@ pub async fn expand(
             NetworkAccess::Offline => DependencyFetchPolicy::default(),
         });
 
-    // 1. Verify resume identity & configuration if metadata already exists.
+    // 1. Verify resume identity, configuration, and network mode if metadata
+    //    already exists.
     let source_id = fetched.source_id();
     let expected_kind = source_id.kind.kind_name().to_string();
     let expected_uri = source_id.kind.identity_uri();
@@ -562,13 +810,20 @@ pub async fn expand(
             )
             .into());
         }
+        if existing.network_mode != network_mode_str {
+            return Err(StoreError::ResumeMismatch(format!(
+                "network mode mismatch: database records '{}', request is '{}'",
+                existing.network_mode, network_mode_str
+            ))
+            .into());
+        }
     }
 
     // 2. Discover project tree and build-system markers.
     let tree = ProjectTree::discover(&fetched.tree, &DetectionLimits::default()).await?;
     let detection = detect(&tree);
 
-    let mut diagnostics: Vec<AnalyzerDiagnostic> = detection
+    let diagnostics: Vec<AnalyzerDiagnostic> = detection
         .diagnostics
         .iter()
         .map(|d| AnalyzerDiagnostic {
@@ -617,23 +872,22 @@ pub async fn expand(
         fetched,
     );
 
-    let mut toolchain: BTreeMap<String, String> = prior_metadata
+    let toolchain: BTreeMap<String, String> = prior_metadata
         .as_ref()
         .map(|m| m.toolchain.clone())
         .unwrap_or_default();
-    let mut network_mode_str = if offline {
-        NetworkMode::Offline.as_str().to_string()
-    } else {
-        NetworkMode::Allowlist.as_str().to_string()
-    };
     let sandbox_mode_str = match &config.sandbox {
         Some(sb) => sb.mode().as_str().to_string(),
         None => "offline".to_string(),
     };
-    let options_value = build_options_json(&config.limits, &config.extra_metadata_options);
+    let options_value = build_options_json(
+        &config.limits,
+        &config.extra_metadata_options,
+        prior_metadata.as_ref(),
+    );
     let now_str = crate::clock::now_rfc3339().map_err(StoreError::from)?;
 
-    let mut metadata = AnalysisMetadata {
+    let metadata = AnalysisMetadata {
         robigus_version: env!("CARGO_PKG_VERSION").to_string(),
         project_name,
         project_version,
@@ -658,6 +912,63 @@ pub async fn expand(
         None => config.store.load().await?,
     };
 
+    // Prepare workspace directory for tool invocation logs. Temporary directory
+    // creation and recursive removal both run in `spawn_blocking`.
+    let workspace_handle = match &config.workspace {
+        Some(path) => {
+            if config.sandbox.is_some() {
+                ensure_secure_workspace_dir(path).await?;
+            }
+            WorkspaceHandle::Persistent(path.clone())
+        }
+        None => {
+            let tmp = tokio::task::spawn_blocking(tempfile::tempdir)
+                .await
+                .map_err(|error| AnalyzerError::Task(error.to_string()))?
+                .map_err(FetchError::from)?;
+            WorkspaceHandle::Temp(tmp)
+        }
+    };
+    let workspace_root = workspace_handle.path().to_path_buf();
+
+    let result = expand_with_workspace(
+        fetched,
+        &config,
+        started_instant,
+        offline,
+        &dep_policy,
+        resumed,
+        &detection,
+        &project_roots,
+        initial_analysis,
+        metadata,
+        toolchain,
+        &network_mode_str,
+        diagnostics,
+        &workspace_root,
+    )
+    .await;
+    workspace_handle.cleanup().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn expand_with_workspace(
+    fetched: &FetchedSource,
+    config: &ExpandConfig,
+    started_instant: Instant,
+    offline: bool,
+    dep_policy: &DependencyFetchPolicy,
+    resumed: bool,
+    detection: &crate::detect::DetectionReport,
+    project_roots: &[ProjectRoot],
+    initial_analysis: Analysis,
+    mut metadata: AnalysisMetadata,
+    mut toolchain: BTreeMap<String, String>,
+    network_mode_str: &str,
+    mut diagnostics: Vec<AnalyzerDiagnostic>,
+    workspace_root: &Path,
+) -> Result<ExpansionReport, RobigusError> {
     let mut known_nodes: BTreeMap<PackageId, Node> = initial_analysis
         .graph
         .nodes()
@@ -668,7 +979,11 @@ pub async fn expand(
         .filter(|(_, n)| n.status == AnalysisStatus::Complete)
         .map(|(id, _)| id.clone())
         .collect();
+    let has_unfinished_in_tree_node = known_nodes
+        .values()
+        .any(|n| n.path.is_some() && n.status != AnalysisStatus::Complete);
     let all_existing_roots_complete = !initial_analysis.graph.roots().is_empty()
+        && !has_unfinished_in_tree_node
         && initial_analysis
             .graph
             .roots()
@@ -702,28 +1017,6 @@ pub async fn expand(
         }
     }
 
-    // Prepare workspace directory for tool invocation logs. When no sandbox is
-    // active and no explicit workspace was supplied, keep an ephemeral path
-    // without creating directories unless an analyzer actually runs with a
-    // sandbox or explicit workspace.
-    let temp_workspace = if config.workspace.is_none() {
-        Some(tempfile::tempdir().map_err(FetchError::from)?)
-    } else {
-        None
-    };
-    let workspace_root: PathBuf = match (&config.workspace, &temp_workspace) {
-        (Some(path), _) => {
-            if config.sandbox.is_some() {
-                tokio::fs::create_dir_all(path)
-                    .await
-                    .map_err(FetchError::from)?;
-            }
-            path.clone()
-        }
-        (None, Some(tmp)) => tmp.path().to_path_buf(),
-        (None, None) => unreachable!(),
-    };
-
     let mut locally_analyzed_ok: BTreeSet<PackageId> = complete_nodes.clone();
     let mut error_nodes: BTreeSet<PackageId> = BTreeSet::new();
     let mut started_budget_set: BTreeSet<PackageId> = complete_nodes.clone();
@@ -733,10 +1026,10 @@ pub async fn expand(
     let mut timeout_hit = false;
     let mut skipped_root_analyzers: Vec<String> = Vec::new();
 
-    // 3. Run root analyzers on each detected ProjectRoot (unless all root
-    //    packages are already `Complete` on resume).
+    // 3. Run root analyzers on each detected ProjectRoot (unless all root and
+    //    in-tree packages are already `Complete` on resume).
     if !all_existing_roots_complete {
-        for root in &project_roots {
+        for root in project_roots {
             for &analyzer_id in &root.analyzers {
                 let mut root_build_systems: BTreeSet<Option<BuildSystem>> = detection
                     .plan
@@ -789,9 +1082,7 @@ pub async fn expand(
                 }
 
                 if config.sandbox.is_some() {
-                    tokio::fs::create_dir_all(&workspace_root)
-                        .await
-                        .map_err(FetchError::from)?;
+                    ensure_secure_workspace_dir(workspace_root).await?;
                 }
 
                 let ctx = AnalysisContext {
@@ -802,7 +1093,7 @@ pub async fn expand(
                     network: &config.network,
                     sandbox: config.sandbox.as_deref(),
                     store: &config.store,
-                    workspace: &workspace_root,
+                    workspace: workspace_root,
                     limits: config.analyzer_limits,
                 };
 
@@ -824,12 +1115,14 @@ pub async fn expand(
                         Vec::new()
                     }
                 };
+                let mut all_seeded_skipped_by_limit = !seeded_nodes.is_empty();
                 if !seeded_nodes.is_empty() {
                     for seed_node in seeded_nodes {
                         let pkg_id = seed_node.id.clone();
                         upsert_node_merged(&config.store, &seed_node, &mut known_nodes).await?;
                         config.store.set_root(&pkg_id, true).await?;
                         if complete_nodes.contains(&pkg_id) {
+                            all_seeded_skipped_by_limit = false;
                             continue;
                         }
                         if config.limits.max_nodes.is_some_and(|cap| {
@@ -838,6 +1131,7 @@ pub async fn expand(
                             node_limit_hit = true;
                             continue;
                         }
+                        all_seeded_skipped_by_limit = false;
                         started_budget_set.insert(pkg_id.clone());
                         let attempts =
                             bump_package_attempts(&mut plan_attempts, &pkg_id, analyzer_id);
@@ -888,6 +1182,9 @@ pub async fn expand(
                         preseeded_ids.push(root_id.clone());
                     }
                 }
+                if all_seeded_skipped_by_limit {
+                    continue;
+                }
 
                 // Mark every root-keyed detection plan row for `(root.path,
                 // analyzer_id)` `Running` (covering `build_system: None`,
@@ -917,12 +1214,30 @@ pub async fn expand(
                             Ok(res) => res,
                             Err(_) => {
                                 timeout_hit = true;
+                                reset_timed_out_root_plans(
+                                    &config.store,
+                                    &mut root_plans,
+                                    &preseeded_ids,
+                                    &complete_nodes,
+                                    &plan_attempts,
+                                    analyzer_id,
+                                )
+                                .await?;
                                 break;
                             }
                         }
                     }
                     Some(None) => {
                         timeout_hit = true;
+                        reset_timed_out_root_plans(
+                            &config.store,
+                            &mut root_plans,
+                            &preseeded_ids,
+                            &complete_nodes,
+                            &plan_attempts,
+                            analyzer_id,
+                        )
+                        .await?;
                         break;
                     }
                     None => analyzer.analyze(&ctx).await,
@@ -945,6 +1260,7 @@ pub async fn expand(
                         }
                         config.store.upsert_plan_rows(&root_plans).await?;
 
+                        let is_fatal_analyzer_err = !matches!(err, AnalyzerError::Project(_));
                         if preseeded_ids.is_empty() {
                             return Err(err.into());
                         }
@@ -970,6 +1286,9 @@ pub async fn expand(
                                 .await?;
                             error_nodes.insert(pkg_id.clone());
                         }
+                        if is_fatal_analyzer_err {
+                            return Err(err.into());
+                        }
                     }
                     Ok(output) => {
                         for row in &mut root_plans {
@@ -978,13 +1297,13 @@ pub async fn expand(
                         config.store.upsert_plan_rows(&root_plans).await?;
 
                         toolchain.extend(output.toolchain.clone());
-                        network_mode_str = output.network_mode.as_str().to_string();
                         diagnostics.extend(output.diagnostics.clone());
 
                         persist_output_with_limits(
                             &config.store,
                             &output,
                             analyzer_id,
+                            config.limits.max_depth,
                             config.limits.max_nodes,
                             &complete_nodes,
                             &mut known_nodes,
@@ -992,6 +1311,7 @@ pub async fn expand(
                             &mut started_budget_set,
                             &mut locally_analyzed_ok,
                             &mut error_nodes,
+                            &mut depth_skipped_nodes,
                             &mut node_limit_hit,
                         )
                         .await?;
@@ -1095,7 +1415,7 @@ pub async fn expand(
                 .update_status(&pkg_id, AnalysisStatus::Started)
                 .await?;
 
-            let task_ws = workspace_root.clone();
+            let task_ws = workspace_root.to_path_buf();
             let task_pkg = pkg_id.clone();
             let task_cache = config.cache.clone();
             let task_fetch_opts = config.fetch_options.clone();
@@ -1146,13 +1466,25 @@ pub async fn expand(
                 Ok(res) => res,
                 Err(_) => {
                     timeout_hit = true;
-                    in_flight.abort_all();
+                    abort_and_drain_in_flight(
+                        &config.store,
+                        &mut in_flight,
+                        &mut in_flight_ids,
+                        &mut in_flight_meta,
+                    )
+                    .await?;
                     break;
                 }
             },
             Some(None) => {
                 timeout_hit = true;
-                in_flight.abort_all();
+                abort_and_drain_in_flight(
+                    &config.store,
+                    &mut in_flight,
+                    &mut in_flight_ids,
+                    &mut in_flight_meta,
+                )
+                .await?;
                 break;
             }
             None => in_flight.join_next().await,
@@ -1252,12 +1584,13 @@ pub async fn expand(
                             continue;
                         };
                         let candidate_depth = task_out.depth + 1;
-                        let prev_depth = depths.get(to_id).copied();
-                        let shorter = prev_depth.is_none_or(|prev| candidate_depth < prev);
-                        if shorter {
-                            depths.insert(to_id.clone(), candidate_depth);
-                        }
-                        let effective_depth = depths[to_id];
+                        let effective_depth = match depths.get(to_id).copied() {
+                            Some(prev) if prev <= candidate_depth => prev,
+                            _ => {
+                                depths.insert(to_id.clone(), candidate_depth);
+                                candidate_depth
+                            }
+                        };
                         if complete_nodes.contains(to_id)
                             || locally_analyzed_ok.contains(to_id)
                             || error_nodes.contains(to_id)
@@ -1310,10 +1643,39 @@ pub async fn expand(
         }
     }
 
+    if timeout_hit && !in_flight.is_empty() {
+        abort_and_drain_in_flight(
+            &config.store,
+            &mut in_flight,
+            &mut in_flight_ids,
+            &mut in_flight_meta,
+        )
+        .await?;
+    }
+    if timeout_hit {
+        let current_plans = config.store.plan_rows().await?;
+        let mut stale_running: Vec<PlanRow> = current_plans
+            .into_iter()
+            .filter(|r| r.status == PlanStatus::Running)
+            .map(|mut r| {
+                r.status = PlanStatus::Pending;
+                if r.detail.is_none() {
+                    r.detail = Some("interrupted by wall-clock timeout".to_string());
+                }
+                r
+            })
+            .collect();
+        if !stale_running.is_empty() {
+            stale_running.sort();
+            config.store.upsert_plan_rows(&stale_running).await?;
+        }
+    }
+
     // 5. Tarjan SCC completion pass: `petgraph::algo::tarjan_scc` yields SCCs
     //    in reverse topological order (sink SCCs before dependents), allowing
-    //    legal cycles to transition to `Complete` atomically once all intra-SCC
-    //    nodes succeeded locally and all outgoing inter-SCC targets are `Complete`.
+    //    legal cycles to transition to `Complete` atomically in a single SQLite
+    //    transaction once all intra-SCC nodes succeeded locally and all outgoing
+    //    inter-SCC targets are `Complete`.
     let pre_complete = config.store.load().await?;
     let raw = pre_complete.graph.raw_graph();
     let sccs = petgraph::algo::tarjan_scc(raw);
@@ -1347,22 +1709,27 @@ pub async fn expand(
             })
         });
         if deps_complete {
+            let to_complete: Vec<PackageId> = scc
+                .iter()
+                .copied()
+                .filter(|&ix| raw[ix].status != AnalysisStatus::Complete)
+                .map(|ix| raw[ix].id.clone())
+                .collect();
+            if !to_complete.is_empty() {
+                config
+                    .store
+                    .update_statuses(&to_complete, AnalysisStatus::Complete)
+                    .await?;
+            }
             for &ix in scc {
-                let pkg_id = &raw[ix].id;
-                if raw[ix].status != AnalysisStatus::Complete {
-                    config
-                        .store
-                        .update_status(pkg_id, AnalysisStatus::Complete)
-                        .await?;
-                }
-                complete_nodes.insert(pkg_id.clone());
+                complete_nodes.insert(raw[ix].id.clone());
             }
         }
     }
 
     // Update final metadata (toolchain & network_mode).
     metadata.toolchain = toolchain;
-    metadata.network_mode = network_mode_str;
+    metadata.network_mode = network_mode_str.to_string();
     config.store.write_metadata(&metadata).await?;
 
     let final_analysis = config.store.load().await?;
@@ -1443,6 +1810,70 @@ pub async fn expand(
         diagnostics,
         resumed,
     })
+}
+
+async fn reset_timed_out_root_plans(
+    store: &Store,
+    root_plans: &mut [PlanRow],
+    preseeded_ids: &[PackageId],
+    complete_nodes: &BTreeSet<PackageId>,
+    plan_attempts: &BTreeMap<PlanIdentityKey, u32>,
+    analyzer_id: AnalyzerId,
+) -> Result<(), StoreError> {
+    let mut updates: Vec<PlanRow> = Vec::new();
+    for row in root_plans {
+        row.status = PlanStatus::Pending;
+        row.detail = Some("interrupted by wall-clock timeout".to_string());
+        updates.push(row.clone());
+    }
+    for pkg_id in preseeded_ids {
+        if complete_nodes.contains(pkg_id) {
+            continue;
+        }
+        let mut pkg_row = PlanRow::new(
+            PlanSubject::Package(pkg_id.clone()),
+            analyzer_id,
+            AnalysisStrategy::Manifest,
+            None,
+            PlanStatus::Pending,
+        );
+        pkg_row.attempts = get_package_attempts(plan_attempts, pkg_id, analyzer_id).max(1);
+        pkg_row.detail = Some("interrupted by wall-clock timeout".to_string());
+        updates.push(pkg_row);
+    }
+    if !updates.is_empty() {
+        store.upsert_plan_rows(&updates).await?;
+    }
+    Ok(())
+}
+
+async fn abort_and_drain_in_flight(
+    store: &Store,
+    in_flight: &mut JoinSet<NodeTaskOutput>,
+    in_flight_ids: &mut BTreeSet<PackageId>,
+    in_flight_meta: &mut HashMap<tokio::task::Id, (PackageId, AnalyzerId, u32)>,
+) -> Result<(), StoreError> {
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
+    in_flight_ids.clear();
+    let mut reset_rows = Vec::with_capacity(in_flight_meta.len());
+    for (_, (pkg_id, analyzer_id, attempts)) in in_flight_meta.drain() {
+        let mut row = PlanRow::new(
+            PlanSubject::Package(pkg_id),
+            analyzer_id,
+            AnalysisStrategy::Manifest,
+            None,
+            PlanStatus::Pending,
+        );
+        row.attempts = attempts.max(1);
+        row.detail = Some("interrupted by wall-clock timeout".to_string());
+        reset_rows.push(row);
+    }
+    if !reset_rows.is_empty() {
+        reset_rows.sort();
+        store.upsert_plan_rows(&reset_rows).await?;
+    }
+    Ok(())
 }
 
 async fn upsert_node_merged(
@@ -1534,6 +1965,7 @@ async fn persist_output_with_limits(
     store: &Store,
     output: &AnalyzerOutput,
     default_analyzer: AnalyzerId,
+    max_depth: Option<usize>,
     max_nodes: Option<usize>,
     complete_nodes: &BTreeSet<PackageId>,
     known_nodes: &mut BTreeMap<PackageId, Node>,
@@ -1541,12 +1973,12 @@ async fn persist_output_with_limits(
     started_budget_set: &mut BTreeSet<PackageId>,
     locally_analyzed_ok: &mut BTreeSet<PackageId>,
     error_nodes: &mut BTreeSet<PackageId>,
+    depth_skipped_nodes: &mut BTreeSet<PackageId>,
     node_limit_hit: &mut bool,
 ) -> Result<(), StoreError> {
-    persist_merged_output(store, output, known_nodes, plan_attempts).await?;
-
     // Collect packages analyzed in this output (roots first, then other in-tree
-    // packages that emitted plan rows) so `max_nodes` prioritizes roots.
+    // packages that emitted plan rows) so `max_nodes` prioritizes roots and
+    // `max_depth` skips non-root in-tree packages beyond `max_depth`.
     let mut analyzed_pkgs: Vec<PackageId> = output.roots.iter().cloned().collect();
     for row in &output.plan {
         if let PlanSubject::Package(id) = &row.subject
@@ -1556,18 +1988,69 @@ async fn persist_output_with_limits(
         }
     }
 
+    let out_depths = compute_output_depths(output);
+    let mut allowed_pkgs: Vec<PackageId> = Vec::new();
+    let mut excluded_pkgs: BTreeSet<PackageId> = BTreeSet::new();
+
     for pkg_id in analyzed_pkgs {
         if complete_nodes.contains(&pkg_id) {
+            continue;
+        }
+        let pkg_depth = if output.roots.contains(&pkg_id) {
+            0
+        } else {
+            out_depths.get(&pkg_id).copied().unwrap_or(1)
+        };
+        if let Some(max_d) = max_depth
+            && pkg_depth > max_d
+        {
+            depth_skipped_nodes.insert(pkg_id.clone());
+            excluded_pkgs.insert(pkg_id);
             continue;
         }
         if max_nodes.is_some_and(|cap| {
             !started_budget_set.contains(&pkg_id) && started_budget_set.len() >= cap
         }) {
             *node_limit_hit = true;
+            excluded_pkgs.insert(pkg_id);
             continue;
         }
         started_budget_set.insert(pkg_id.clone());
+        allowed_pkgs.push(pkg_id);
+    }
 
+    if excluded_pkgs.is_empty() {
+        persist_merged_output(store, output, known_nodes, plan_attempts).await?;
+    } else {
+        // Keep discovered `Not_Started` nodes in the graph while omitting
+        // completed package plan rows and outgoing edges for packages excluded
+        // by `max_depth` or `max_nodes`.
+        let filtered = AnalyzerOutput {
+            roots: output.roots.clone(),
+            nodes: output.nodes.clone(),
+            edges: output
+                .edges
+                .iter()
+                .filter(|edge| !excluded_pkgs.contains(&edge.from))
+                .cloned()
+                .collect(),
+            plan: output
+                .plan
+                .iter()
+                .filter(
+                    |row| !matches!(&row.subject, PlanSubject::Package(id) if excluded_pkgs.contains(id)),
+                )
+                .cloned()
+                .collect(),
+            expansions: output.expansions.clone(),
+            toolchain: output.toolchain.clone(),
+            network_mode: output.network_mode,
+            diagnostics: output.diagnostics.clone(),
+        };
+        persist_merged_output(store, &filtered, known_nodes, plan_attempts).await?;
+    }
+
+    for pkg_id in allowed_pkgs {
         let has_plan = output
             .plan
             .iter()
@@ -1605,6 +2088,33 @@ async fn persist_output_with_limits(
     Ok(())
 }
 
+fn compute_output_depths(output: &AnalyzerOutput) -> BTreeMap<PackageId, usize> {
+    let mut depths = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for root in &output.roots {
+        depths.insert(root.clone(), 0);
+        queue.push_back(root.clone());
+    }
+    let mut adj: BTreeMap<&PackageId, Vec<&PackageId>> = BTreeMap::new();
+    for edge in &output.edges {
+        if let Some(to) = &edge.to {
+            adj.entry(&edge.from).or_default().push(to);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        let d = depths.get(&curr).copied().unwrap_or(0);
+        if let Some(neighbors) = adj.get(&curr) {
+            for &next in neighbors {
+                if let Entry::Vacant(vacant) = depths.entry(next.clone()) {
+                    vacant.insert(d + 1);
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+    depths
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_dependency_node_task(
     pkg_id: &PackageId,
@@ -1622,7 +2132,7 @@ async fn run_dependency_node_task(
     node_ws: &Path,
 ) -> Result<Vec<(AnalyzerId, AnalyzerOutput)>, String> {
     if sandbox.is_some() {
-        tokio::fs::create_dir_all(node_ws)
+        ensure_secure_workspace_dir(node_ws)
             .await
             .map_err(|e| format!("cannot create node workspace: {e}"))?;
     }
@@ -1793,7 +2303,7 @@ fn compute_shortest_depths(graph: &DependencyGraph) -> BTreeMap<PackageId, usize
         }
     }
     while let Some(current) = queue.pop_front() {
-        let d = depths[&current];
+        let d = depths.get(&current).copied().unwrap_or(0);
         let mut neighbors: Vec<PackageId> = graph
             .edges_from(&current)
             .into_iter()
@@ -1947,6 +2457,7 @@ fn infer_project_identity(
 fn build_options_json(
     limits: &ExpansionLimits,
     extra: &serde_json::Map<String, serde_json::Value>,
+    prior: Option<&AnalysisMetadata>,
 ) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -1972,6 +2483,16 @@ fn build_options_json(
                 u64::try_from(wall_clock.as_millis()).unwrap_or(u64::MAX),
             )),
         );
+    }
+    // Preserve yanked provenance from a prior run when resuming from cache.
+    if let Some(prev_obj) = prior.and_then(|m| m.options.as_object()) {
+        for key in ["allow_yanked", "yanked"] {
+            if !extra.contains_key(key)
+                && let Some(val) = prev_obj.get(key)
+            {
+                map.insert(key.to_string(), val.clone());
+            }
+        }
     }
     for (k, v) in extra {
         map.insert(k.clone(), v.clone());
@@ -2867,5 +3388,267 @@ mod tests {
         assert_eq!(cpp_root_rows.len(), 1, "{cpp_root_rows:#?}");
         assert_eq!(cpp_root_rows[0].build_system, Some(BuildSystem::Cmake));
         assert_eq!(cpp_root_rows[0].status, PlanStatus::Skipped);
+    }
+
+    struct NoopSandbox;
+
+    #[async_trait::async_trait]
+    impl Sandbox for NoopSandbox {
+        fn mode(&self) -> crate::sandbox::SandboxMode {
+            crate::sandbox::SandboxMode::Bwrap
+        }
+
+        async fn run(
+            &self,
+            _command: &crate::sandbox::CommandSpec,
+        ) -> Result<crate::sandbox::ProcessOutput, crate::sandbox::SandboxError> {
+            Err(crate::sandbox::SandboxError::InvalidCommand(
+                "NoopSandbox does not launch commands".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn atomic_scc_completion_holds_under_concurrent_wal_check_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root_dir, cyc_a) = make_pkg_dir(tmp.path(), "cyc-a");
+        let (_, cyc_b) = make_pkg_dir(tmp.path(), "cyc-b");
+        let (_, cyc_c) = make_pkg_dir(tmp.path(), "cyc-c");
+
+        let mut adjacency = BTreeMap::new();
+        adjacency.insert(
+            cyc_a.clone(),
+            vec![(cyc_b.clone(), DependencyKind::Development)],
+        );
+        adjacency.insert(cyc_b.clone(), vec![(cyc_c.clone(), DependencyKind::Normal)]);
+        adjacency.insert(cyc_c.clone(), vec![(cyc_a.clone(), DependencyKind::Normal)]);
+
+        let mock = Arc::new(MockGraphAnalyzer {
+            root_id: cyc_a.clone(),
+            adjacency,
+            fail_set: Arc::new(Mutex::new(BTreeSet::new())),
+            calls: Arc::new(Mutex::new(BTreeMap::new())),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            current_in_flight: Arc::new(AtomicUsize::new(0)),
+            observed_started_before_work: Arc::new(AtomicBool::new(false)),
+        });
+
+        let fetched = fetch_path(&root_dir).await.unwrap();
+        let db_path = tmp.path().join("atomic-scc.db");
+        let writer_store = Store::open(&db_path).await.unwrap();
+        let reader_store = Store::open(&db_path).await.unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = done.clone();
+        let reader = tokio::spawn(async move {
+            while !reader_done.load(Ordering::SeqCst) {
+                let integrity = reader_store.check().await.unwrap();
+                assert!(
+                    integrity.is_ok(),
+                    "concurrent WAL reader observed half-completed SCC: {integrity:?}"
+                );
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut cfg = ExpandConfig::new(writer_store.clone(), Cache::new(tmp.path().join("cache")));
+        cfg.analyzers = vec![mock];
+        let report = expand(&fetched, cfg).await.unwrap();
+        done.store(true, Ordering::SeqCst);
+        reader.await.unwrap();
+
+        assert!(report.is_complete());
+        assert_eq!(report.cycles.len(), 1);
+        assert_eq!(report.cycles[0].len(), 3);
+        for pkg in [&cyc_a, &cyc_b, &cyc_c] {
+            assert_eq!(
+                report.analysis.graph.node(pkg).unwrap().status,
+                AnalysisStatus::Complete
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_network_mode_mismatch_and_preserves_yanked_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root_dir, _) = make_pkg_dir(tmp.path(), "yanked-demo");
+        let fetched = fetch_path(&root_dir).await.unwrap();
+        let store = Store::open(&tmp.path().join("mode.db")).await.unwrap();
+        let cache = Cache::new(tmp.path().join("cache"));
+
+        let mut cfg1 = ExpandConfig::new(store.clone(), cache.clone());
+        cfg1.extra_metadata_options
+            .insert("allow_yanked".into(), serde_json::Value::Bool(true));
+        cfg1.extra_metadata_options
+            .insert("yanked".into(), serde_json::Value::Bool(true));
+        let rep1 = expand(&fetched, cfg1).await.unwrap();
+        assert!(rep1.is_complete());
+        assert_eq!(rep1.analysis.metadata.network_mode, "offline");
+        assert_eq!(rep1.analysis.metadata.options["allow_yanked"], true);
+        assert_eq!(rep1.analysis.metadata.options["yanked"], true);
+
+        // Attempting to resume an `"offline"` database in `"allowlist"` mode
+        // must fail with `ResumeMismatch` without relabeling `network_mode`.
+        let mut online_cfg = ExpandConfig::new(store.clone(), cache.clone());
+        online_cfg.network = NetworkAccess::Allowlist(ProxyPolicy::default());
+        online_cfg.sandbox = Some(Arc::new(NoopSandbox));
+        let err = expand(&fetched, online_cfg).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                RobigusError::Store(StoreError::ResumeMismatch(msg))
+                    if msg.contains("network mode mismatch")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            store.metadata().await.unwrap().unwrap().network_mode,
+            "offline"
+        );
+
+        // Resuming in matching `"offline"` mode without re-supplying yanked
+        // extra options preserves `"allow_yanked"` and `"yanked"`.
+        let rep2 = expand(&fetched, ExpandConfig::new(store, cache))
+            .await
+            .unwrap();
+        assert!(rep2.resumed);
+        assert_eq!(rep2.analysis.metadata.options["allow_yanked"], true);
+        assert_eq!(rep2.analysis.metadata.options["yanked"], true);
+    }
+
+    #[tokio::test]
+    async fn fatal_root_analyzer_error_propagates_and_leaves_valid_store() {
+        struct ToolchainFailAnalyzer;
+
+        #[async_trait::async_trait]
+        impl ProjectAnalyzer for ToolchainFailAnalyzer {
+            fn id(&self) -> AnalyzerId {
+                AnalyzerId::Cargo
+            }
+            fn detect(&self, tree: &ProjectTree) -> ModelConfidence {
+                crate::CargoAnalyzer.detect(tree)
+            }
+            async fn seed_roots(
+                &self,
+                ctx: &AnalysisContext<'_>,
+            ) -> Result<Vec<Node>, AnalyzerError> {
+                crate::CargoAnalyzer.seed_roots(ctx).await
+            }
+            async fn analyze(
+                &self,
+                _ctx: &AnalysisContext<'_>,
+            ) -> Result<AnalyzerOutput, AnalyzerError> {
+                Err(AnalyzerError::Toolchain(
+                    "/usr/bin/cargo missing in sandbox".into(),
+                ))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proj, _) = make_pkg_dir(tmp.path(), "toolchain-fail");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("src/lib.rs"), "").unwrap();
+
+        let fetched = fetch_path(&proj).await.unwrap();
+        let store = Store::open(&tmp.path().join("tc.db")).await.unwrap();
+        let mut cfg = ExpandConfig::new(store.clone(), Cache::new(tmp.path().join("cache")));
+        cfg.analyzers = vec![Arc::new(ToolchainFailAnalyzer)];
+
+        let err = expand(&fetched, cfg).await.unwrap_err();
+        assert!(
+            matches!(err, RobigusError::Analyzer(AnalyzerError::Toolchain(_))),
+            "expected fatal Toolchain error, got {err:?}"
+        );
+        assert!(store.check().await.unwrap().is_ok());
+        let plans = store.plan_rows().await.unwrap();
+        assert!(
+            plans.iter().all(|r| r.status != PlanStatus::Running),
+            "no Running plan rows may remain after fatal error: {plans:?}"
+        );
+    }
+
+    #[test]
+    fn git_submodule_url_check_and_symlink_containment_hardening() {
+        let check = build_git_submodule_url_check(Allowlist::default());
+        assert!(check(&Url::parse("https://github.com/example/sub.git").unwrap()).is_ok());
+
+        for (bad_url, needle) in [
+            ("http://github.com/example/sub.git", "only https"),
+            (
+                "https://github.com:8443/example/sub.git",
+                "default https port",
+            ),
+            ("https://127.0.0.1/example/sub.git", "invalid"),
+            ("https://evil.invalid/example/sub.git", "not permitted"),
+        ] {
+            let err = check(&Url::parse(bad_url).unwrap()).unwrap_err();
+            assert!(err.contains(needle), "{bad_url} -> {err}");
+        }
+
+        let cred_err = check(
+            &Url::parse(
+                "https://user:canary_sub_secret@github.com/example/sub.git?tok=canary_sub_secret",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(!cred_err.contains("canary_sub_secret"), "{cred_err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Two distinct inside-source databases with the same filename derive
+        // non-colliding `<cache>/logs/<stem>-<hash>.logs` directories.
+        let ws1 = derive_persistent_workspace(&src.join("a/analysis.db"), &src, &cache);
+        let ws2 = derive_persistent_workspace(&src.join("b/analysis.db"), &src, &cache);
+        assert_ne!(ws1, ws2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // 1. Dangling symlink `--db` pointing into `src` is rejected.
+            let dangling = tmp.path().join("dangling.db");
+            std::os::unix::fs::symlink(src.join("absent_inside.db"), &dangling).unwrap();
+            assert!(matches!(
+                ensure_outside_source_tree_sync(&dangling, &src, "database"),
+                Err(RobigusError::Analyzer(AnalyzerError::InvalidDatabasePath(
+                    _
+                )))
+            ));
+
+            // 2. Directory symlink to `src` + non-existent child + `..` is rejected.
+            let link_to_src = tmp.path().join("link_to_src");
+            std::os::unix::fs::symlink(&src, &link_to_src).unwrap();
+            let dotdot_db = link_to_src.join("newdir/../inside.db");
+            assert!(matches!(
+                ensure_outside_source_tree_sync(&dotdot_db, &src, "database"),
+                Err(RobigusError::Analyzer(AnalyzerError::InvalidDatabasePath(
+                    _
+                )))
+            ));
+
+            // 3. `<db>.logs` is created with `0700` permissions, and a symlink at
+            //    `<db>.logs` is rejected.
+            let secure_logs = tmp.path().join("out.db.logs");
+            ensure_secure_workspace_dir_sync(&secure_logs).unwrap();
+            let mode = std::fs::symlink_metadata(&secure_logs)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 on <db>.logs, got {mode:o}");
+
+            let sym_logs = tmp.path().join("sym.db.logs");
+            std::os::unix::fs::symlink(&secure_logs, &sym_logs).unwrap();
+            assert!(matches!(
+                ensure_secure_workspace_dir_sync(&sym_logs),
+                Err(RobigusError::Analyzer(AnalyzerError::InvalidDatabasePath(
+                    _
+                )))
+            ));
+        }
     }
 }

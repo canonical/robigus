@@ -981,7 +981,7 @@ async fn allowlisted_network_is_mediated_by_the_proxy() {
     fixture.spec.network = NetworkAccess::Allowlist(loopback_policy(port));
     let script = format!(
         r#"
-import os, socket, urllib.request, urllib.error
+import os, socket, ssl, urllib.request, urllib.error
 port = {port}
 results = []
 # The proxy variables are set and point at the in-sandbox listener.
@@ -1010,6 +1010,14 @@ try:
     results.append("rebind=allowed")
 except OSError:
     results.append("rebind=blocked")
+# Host CA certificates are mounted read-only and loadable inside the sandbox.
+ca_loaded = ssl.create_default_context().cert_store_stats()["x509_ca"] > 0
+try:
+    open("/etc/ssl/certs/robigus-write-probe", "wb").close()
+    ca_ro = False
+except OSError:
+    ca_ro = True
+results.append("ca=" + ("ok" if ca_loaded and ca_ro else f"bad({{ca_loaded}},{{ca_ro}})"))
 results.append("fds=" + " ".join(sorted(os.listdir("/proc/self/fd"))))
 print("|".join(results))
 "#
@@ -1020,7 +1028,7 @@ print("|".join(results))
     assert_eq!(
         stdout,
         "env=http://127.0.0.1:3128,http://127.0.0.1:3128|allowed=200:origin|subdomain-denied=403|\
-         unlisted=403|ip-literal=403|direct=blocked|rebind=blocked|fds=0 1 2 3"
+         unlisted=403|ip-literal=403|direct=blocked|rebind=blocked|ca=ok|fds=0 1 2 3"
     );
     assert_eq!(
         served.await.expect("origin task"),
@@ -1224,26 +1232,35 @@ async fn invalid_network_policy_is_rejected_before_launch() {
         return;
     };
     let mut fixture = Fixture::new("printf ROB_UNEXPECTED_LAUNCH_MARKER").await;
-    fixture.spec.network = NetworkAccess::Allowlist(ProxyPolicy {
-        max_connections: 0,
-        ..ProxyPolicy::default()
-    });
-    // The nonexistent program checks validation order; the real shell checks
-    // that a runnable command cannot execute under the rejected policy.
-    for program in [
-        fixture.dir.path().join("does-not-exist"),
-        PathBuf::from("/bin/sh"),
-    ] {
-        fixture.spec.program = program;
-        let error = match sandbox.run(&fixture.spec).await {
-            Ok(_) => panic!("an invalid proxy policy must fail closed before launch"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(&error, SandboxError::InvalidCommand(message) if message.contains("proxy")),
-            "expected an explicit proxy-policy error, got: {error}"
-        );
+    for bad_connections in [0, usize::MAX] {
+        fixture.spec.network = NetworkAccess::Allowlist(ProxyPolicy {
+            max_connections: bad_connections,
+            ..ProxyPolicy::default()
+        });
+        // The nonexistent program checks validation order; the real shell checks
+        // that a runnable command cannot execute under the rejected policy.
+        for program in [
+            fixture.dir.path().join("does-not-exist"),
+            PathBuf::from("/bin/sh"),
+        ] {
+            fixture.spec.program = program;
+            let error = match sandbox.run(&fixture.spec).await {
+                Ok(_) => panic!("an invalid proxy policy must fail closed before launch"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(&error, SandboxError::InvalidCommand(message) if message.contains("proxy")),
+                "expected an explicit proxy-policy error, got: {error}"
+            );
+        }
     }
+    fixture.spec.network = NetworkAccess::Offline;
+    fixture.spec.timeout = Duration::MAX;
+    fixture.spec.program = PathBuf::from("/bin/sh");
+    assert!(matches!(
+        sandbox.run(&fixture.spec).await,
+        Err(SandboxError::InvalidCommand(message)) if message.contains("overflows")
+    ));
     tokio::time::sleep(Duration::from_millis(250)).await;
     for entry in walkdir::WalkDir::new(&fixture.spec.workspace) {
         let entry = entry.expect("inspect workspace");

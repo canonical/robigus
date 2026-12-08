@@ -6,7 +6,10 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::error::InvalidHost;
+use crate::error::{InvalidHost, InvalidProxyPolicy};
+
+/// Upper bound for [`ProxyPolicy::max_connections`].
+pub(crate) const MAX_CONNECTIONS: usize = 4096;
 
 /// Hosts allowed by default, each including all of its subdomains (spec
 /// §10.2, decision 9).
@@ -216,8 +219,8 @@ pub struct ProxyPolicy {
     pub header_timeout: Duration,
     /// Limit for resolving the host and connecting upstream; must be nonzero.
     pub connect_timeout: Duration,
-    /// Most connections served at once; must be nonzero. Further connections
-    /// wait to be accepted.
+    /// Most connections served at once (`1..=4096`); further connections wait
+    /// to be accepted.
     pub max_connections: usize,
     /// Addresses to use instead of DNS for specific hosts, for example a
     /// pinned mirror or a test server. They are trusted: unlike resolved
@@ -241,22 +244,27 @@ impl Default for ProxyPolicy {
 
 impl ProxyPolicy {
     /// Checks the limits documented on each field.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), InvalidProxyPolicy> {
+        let invalid = |reason: String| InvalidProxyPolicy { reason };
         if self.ports.is_empty() || self.ports.contains(&0) {
-            return Err("proxy ports must be nonempty and exclude 0".into());
+            return Err(invalid("proxy ports must be nonempty and exclude 0".into()));
         }
         if self.header_timeout.is_zero() || self.connect_timeout.is_zero() {
-            return Err("proxy timeouts must be nonzero".into());
+            return Err(invalid("proxy timeouts must be nonzero".into()));
         }
-        if self.max_connections == 0 {
-            return Err("proxy max_connections must be nonzero".into());
+        if !(1..=MAX_CONNECTIONS).contains(&self.max_connections) {
+            return Err(invalid(format!(
+                "proxy max_connections must be in 1..={MAX_CONNECTIONS}"
+            )));
         }
         if let Some((host, _)) = self
             .resolve
             .iter()
             .find(|(_, addresses)| addresses.is_empty())
         {
-            return Err(format!("proxy resolve entry for {host} has no addresses"));
+            return Err(invalid(format!(
+                "proxy resolve entry for {host} has no addresses"
+            )));
         }
         Ok(())
     }
@@ -268,7 +276,7 @@ impl ProxyPolicy {
 pub(crate) fn is_public(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_unspecified()
                 || v4.is_loopback()
                 || v4.is_private()
@@ -281,7 +289,9 @@ pub(crate) fn is_public(address: IpAddr) -> bool {
                 // 100.64.0.0/10 shared address space (carrier-grade NAT).
                 || (a == 100 && (64..128).contains(&b))
                 // 192.0.0.0/24 IETF protocol assignments.
-                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+                || (a == 192 && b == 0 && c == 0)
+                // 192.88.99.0/24 deprecated 6to4 relay anycast (RFC 7526).
+                || (a == 192 && b == 88 && c == 99)
                 // 198.18.0.0/15 benchmarking.
                 || (a == 198 && (b == 18 || b == 19)))
         }
@@ -289,19 +299,23 @@ pub(crate) fn is_public(address: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
-            !(v6.is_unspecified()
-                || v6.is_loopback()
-                || v6.is_multicast()
-                // fc00::/7 unique local, fe80::/10 link local, fec0::/10 site local.
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || (first & 0xffc0) == 0xfec0
-                // 2001:db8::/32 documentation, 64:ff9b::/96 NAT64 (may embed a
-                // private IPv4), ::/96 IPv4-compatible.
-                || (first == 0x2001 && v6.segments()[1] == 0x0db8)
-                || (first == 0x0064 && v6.segments()[1] == 0xff9b)
-                || v6.segments()[..6] == [0; 6])
+            let [first, seg1, ..] = v6.segments();
+            // Only IANA Global Unicast Space (2000::/3) may be public; this
+            // excludes ::/8 (unspecified, loopback, IPv4-compatible ::/96, SIIT
+            // ::ffff:0:0:0/96), 64:ff9b::/32 (NAT64 well-known and local-use),
+            // 100::/64 (discard), 5f00::/16 (SRv6), fc00::/7 (ULA), fe80::/10
+            // (link-local), fec0::/10 (site-local), ff00::/8 (multicast), and
+            // all unallocated space.
+            if (first & 0xe000) != 0x2000 {
+                return false;
+            }
+            // Within 2000::/3, exclude 2001::/23 IETF protocol assignments
+            // (Teredo 2001::/32, benchmarking 2001:2::/48, ORCHID 2001:10::/28
+            // and 2001:20::/28), 2001:db8::/32 and 3fff::/20 documentation
+            // (RFC 3849, RFC 9637), and 2002::/16 6to4 (RFC 7526).
+            !((first == 0x2001 && (seg1 < 0x0200 || seg1 == 0x0db8))
+                || first == 0x2002
+                || (first == 0x3fff && (seg1 & 0xf000) == 0))
         }
     }
 }
@@ -393,6 +407,11 @@ mod tests {
     #[test]
     fn policy_validation() {
         assert!(ProxyPolicy::default().validate().is_ok());
+        let max_ok = ProxyPolicy {
+            max_connections: MAX_CONNECTIONS,
+            ..ProxyPolicy::default()
+        };
+        assert!(max_ok.validate().is_ok());
         for change in [
             |p: &mut ProxyPolicy| p.ports.clear(),
             |p: &mut ProxyPolicy| {
@@ -401,13 +420,16 @@ mod tests {
             |p: &mut ProxyPolicy| p.header_timeout = Duration::ZERO,
             |p: &mut ProxyPolicy| p.connect_timeout = Duration::ZERO,
             |p: &mut ProxyPolicy| p.max_connections = 0,
+            |p: &mut ProxyPolicy| p.max_connections = MAX_CONNECTIONS + 1,
+            |p: &mut ProxyPolicy| p.max_connections = usize::MAX,
             |p: &mut ProxyPolicy| {
                 p.resolve.insert("a.example".parse().unwrap(), Vec::new());
             },
         ] {
             let mut policy = ProxyPolicy::default();
             change(&mut policy);
-            assert!(policy.validate().is_err());
+            let error: InvalidProxyPolicy = policy.validate().unwrap_err();
+            assert!(!error.reason.is_empty());
         }
     }
 
@@ -417,6 +439,9 @@ mod tests {
             "151.101.66.137",
             "1.1.1.1",
             "2a04:4e42::649",
+            "2001:4860:4860::8888",
+            "2001:200::1",
+            "3fff:1000::1",
             "::ffff:8.8.8.8",
         ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
@@ -431,6 +456,7 @@ mod tests {
             "169.254.169.254",
             "100.64.0.1",
             "192.0.0.8",
+            "192.88.99.1",
             "198.18.0.1",
             "192.0.2.1",
             "224.0.0.1",
@@ -441,12 +467,27 @@ mod tests {
             "::127.0.0.1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:192.88.99.1",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            "5f00::1",
             "fd00::1",
             "fe80::1",
             "fec0::1",
             "ff02::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:1ff:ffff::1",
             "2001:db8::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "3fff::1",
+            "3fff:fff:ffff::1",
+            "4000::1",
             "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
         ] {
             assert!(!is_public(internal.parse().unwrap()), "{internal}");
         }
