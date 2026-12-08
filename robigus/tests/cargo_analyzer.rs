@@ -712,6 +712,138 @@ async fn acquire_dependency_fetches_git_workspace_at_locked_commit() {
     );
 }
 
+#[tokio::test]
+async fn acquire_dependency_locates_nested_git_workspace_and_vendored_path_crates() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Polyglot git repository whose Cargo workspace lives under `rust/`
+    //    (no root `Cargo.toml`) and whose member inherits `version.workspace = true`.
+    let repo_dir = tmp.path().join("polyglot-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&repo_dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&["init"]);
+    write_file(&repo_dir, "README.md", "# polyglot\n");
+    write_file(
+        &repo_dir,
+        "rust/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/nested-sub\"]\n\
+         [workspace.package]\nversion = \"1.2.3\"\n\
+         [workspace.dependencies]\nitoa = \"1.0\"\n",
+    );
+    write_file(
+        &repo_dir,
+        "rust/crates/nested-sub/Cargo.toml",
+        "[package]\nname = \"nested-sub\"\nversion.workspace = true\nedition = \"2021\"\n\
+         [dependencies]\nitoa.workspace = true\n",
+    );
+    write_file(
+        &repo_dir,
+        "rust/crates/nested-sub/src/lib.rs",
+        "pub fn nested() {}\n",
+    );
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "nested workspace"]);
+    let commit = run_git(&["rev-parse", "HEAD"]);
+
+    let repo_url = url::Url::from_directory_path(&repo_dir).unwrap();
+    let cache = Cache::new(tmp.path().join("cache"));
+    let options = FetchOptions::default();
+    let limits = AnalyzerLimits::default();
+    let test_policy = DependencyFetchPolicy::allow_local_for_tests();
+
+    let nested_pkg = PackageId {
+        name: "nested-sub".into(),
+        version: PackageVersion::SemVer(semver::Version::new(1, 2, 3)),
+        source_id: SourceId {
+            kind: SourceKind::Git {
+                url: repo_url,
+                reference: GitReference::Rev(commit.clone()),
+            },
+            precise: Some(commit),
+        },
+        ecosystem: Ecosystem::Rust,
+    };
+    let resolved = acquire_dependency_with_policy(
+        &nested_pkg,
+        &cache,
+        &options,
+        &[],
+        false,
+        &test_policy,
+        &limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.package_subdir, Path::new("rust/crates/nested-sub"));
+
+    // Verify `analyze_package` also resolves `version.workspace = true` and
+    // `[workspace.dependencies]` from the nested `rust/Cargo.toml`.
+    let store = Store::open(&tmp.path().join("nested.db")).await.unwrap();
+    let config = Configuration::default();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ctx = AnalysisContext {
+        source: &resolved.fetched,
+        root: &resolved.package_subdir,
+        configuration: &config,
+        registries: &[],
+        network: &NetworkAccess::Offline,
+        sandbox: None,
+        store: &store,
+        workspace: &ws,
+        limits,
+    };
+    let pkg_out = CargoAnalyzer
+        .analyze_package(&nested_pkg, &ctx)
+        .await
+        .unwrap();
+    assert!(pkg_out.diagnostics.is_empty(), "{:?}", pkg_out.diagnostics);
+    assert_eq!(pkg_out.nodes.len(), 1);
+    assert_eq!(pkg_out.nodes[0].id.name, "nested-sub");
+
+    // 2. Vendored `SourceKind::Path` crate inside `vendor/` is located by
+    //    `acquire_dependency`.
+    let ws_root = tmp.path().join("path-ws");
+    write_sandboxed_workspace_fixture(&ws_root);
+    let fetched_ws = fetch_path(&ws_root).await.unwrap();
+    let vend_pkg = PackageId {
+        name: "vend".into(),
+        version: PackageVersion::SemVer(semver::Version::new(0, 1, 0)),
+        source_id: fetched_ws.source_id(),
+        ecosystem: Ecosystem::Rust,
+    };
+    let resolved_vend = acquire_dependency(&vend_pkg, &cache, &options, &[], false, &limits)
+        .await
+        .unwrap();
+    assert_eq!(resolved_vend.package_subdir, Path::new("vendor/vend"));
+}
+
 fn write_sandboxed_workspace_fixture(src: &Path) {
     // Deliberately omit `Cargo.lock` on the host so `SourceMount::Scratch` is
     // exercised inside bubblewrap without modifying `src` on the host.
@@ -1182,7 +1314,11 @@ privcrate = { version = "^1.2", registry = "corp" }
             .is_some_and(|d| d.contains("authenticated registry 'corp'"))
     }));
     // No plan row is `Failed`: genuine 401 auth challenges keep ToolIntrospection `Skipped`.
-    assert!(output.plan.iter().all(|r| r.status != PlanStatus::Failed));
+    assert!(
+        output.plan.iter().all(|r| r.status != PlanStatus::Failed),
+        "expected no Failed plan rows for genuine 401 auth challenge, got: {:?}",
+        output.plan
+    );
 
     // Confirm the mock server received NO `Authorization` header from the sandbox.
     for req in server.received_requests().await.unwrap() {
@@ -1410,6 +1546,120 @@ async fn oversized_build_script_marks_plan_failed_offline() {
 }
 
 #[tokio::test]
+async fn online_analyze_refuses_unsafe_or_symlinked_cargo_configs_before_metadata() {
+    use robigus::sandbox::{CommandSpec, ProcessOutput, ProcessStatus, SandboxError, SandboxMode};
+    use std::sync::Mutex;
+
+    struct RecordingSandbox {
+        work_dir: PathBuf,
+        invocations: Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Sandbox for RecordingSandbox {
+        fn mode(&self) -> SandboxMode {
+            SandboxMode::Bwrap
+        }
+
+        async fn run(&self, command: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+            let mut argv = vec![command.program.to_string_lossy().into_owned()];
+            argv.extend(command.args.iter().cloned());
+            assert!(
+                !command.args.iter().any(|a| a == "metadata"),
+                "cargo metadata must NEVER be launched when .cargo/config.toml is unsafe: {argv:?}"
+            );
+            let idx = {
+                let mut guard = self.invocations.lock().unwrap();
+                guard.push(argv);
+                guard.len()
+            };
+            let stdout_path = self.work_dir.join(format!("stdout-{idx}.log"));
+            let stderr_path = self.work_dir.join(format!("stderr-{idx}.log"));
+            std::fs::write(&stdout_path, "cargo 1.97.1\n").unwrap();
+            std::fs::write(&stderr_path, "").unwrap();
+            Ok(ProcessOutput {
+                status: ProcessStatus::Exited(0),
+                stdout_path,
+                stderr_path,
+            })
+        }
+    }
+
+    for (label, bad_config, use_symlink) in [
+        (
+            "env_ld_preload",
+            "[env]\nLD_PRELOAD = { value = \"evil.so\", relative = true, force = true }\n",
+            false,
+        ),
+        (
+            "global_cred_provider",
+            "[registry]\nglobal-credential-providers = [\"/bin/false\"]\n",
+            false,
+        ),
+        ("symlinked_config", "[registries.corp]\n", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("proj");
+        let ws = dir.path().join("work");
+        std::fs::create_dir_all(&ws).unwrap();
+        write_file(
+            &src,
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&src, "src/lib.rs", "");
+        std::fs::create_dir_all(src.join(".cargo")).unwrap();
+        if use_symlink {
+            write_file(&src, "real_cfg.toml", bad_config);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(src.join("real_cfg.toml"), src.join(".cargo/config.toml"))
+                .unwrap();
+        } else {
+            write_file(&src, ".cargo/config.toml", bad_config);
+        }
+
+        let fetched = fetch_path(&src).await.unwrap();
+        let store = Store::open(&dir.path().join("cfg.db")).await.unwrap();
+        let config = Configuration::default();
+        let sb = RecordingSandbox {
+            work_dir: ws.clone(),
+            invocations: Mutex::new(Vec::new()),
+        };
+        let ctx = AnalysisContext {
+            source: &fetched,
+            root: Path::new(""),
+            configuration: &config,
+            registries: &[],
+            network: &NetworkAccess::Allowlist(ProxyPolicy::default()),
+            sandbox: Some(&sb),
+            store: &store,
+            workspace: &ws,
+            limits: AnalyzerLimits::default(),
+        };
+
+        let output = CargoAnalyzer.analyze(&ctx).await.unwrap();
+        let tool_row = output
+            .plan
+            .iter()
+            .find(|r| r.strategy == robigus::AnalysisStrategy::ToolIntrospection)
+            .expect("ToolIntrospection plan row");
+        assert_eq!(
+            tool_row.status,
+            PlanStatus::Failed,
+            "{label}: expected Failed ToolIntrospection row, got {tool_row:?}"
+        );
+        assert!(
+            tool_row
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("refusing to run cargo metadata")),
+            "{label}: unexpected error: {:?}",
+            tool_row.error
+        );
+    }
+}
+
+#[tokio::test]
 async fn sandboxed_metadata_ignores_project_rustc_and_wrapper_config() {
     let test = "sandboxed_metadata_ignores_project_rustc_and_wrapper_config";
     let Some(sandbox) = bwrap_with_cargo(test).await else {
@@ -1426,7 +1676,8 @@ async fn sandboxed_metadata_ignores_project_rustc_and_wrapper_config() {
         ".cargo/config.toml",
         "[build]\nrustc = \"/bin/false\"\nrustc-wrapper = \"/bin/false\"\n\
          rustc-workspace-wrapper = \"/bin/false\"\n\
-         [registry]\nglobal-credential-providers = [\"/bin/false\"]\n",
+         [env]\nSQLX_OFFLINE = \"true\"\n\
+         [registry]\ncredential-provider = [\"/bin/false\"]\n",
     );
     write_file(
         &src,

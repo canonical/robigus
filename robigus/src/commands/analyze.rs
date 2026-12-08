@@ -58,6 +58,11 @@ pub async fn run(
     let registries = config.registries_vec()?;
     let network = if cli.offline {
         NetworkPolicy::Offline
+    } else if config.network.allowlist.is_none()
+        && config.network.allow.is_empty()
+        && config.network.deny.is_empty()
+    {
+        NetworkPolicy::Allowlist
     } else {
         NetworkPolicy::Custom(config.network.proxy_policy()?)
     };

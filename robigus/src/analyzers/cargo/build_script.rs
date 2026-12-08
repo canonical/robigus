@@ -63,12 +63,12 @@ struct Patterns {
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
     let compile = |pattern: &str| Regex::new(pattern).expect("static regex is valid");
     Patterns {
-        // Matches both `cargo:rustc-link-lib=[KIND[:MODIFIERS]=]NAME` and Cargo
-        // 1.77+ `cargo::rustc-link-lib=…`. Rejects format placeholders (`{}` /
-        // `{name}`) and requires a closing delimiter so an unknown `foo=bar`
-        // kind is not partially matched as library `foo`.
+        // Matches both `cargo:rustc-link-lib=[KIND[:MODIFIERS]=]NAME[:RENAME]`
+        // and Cargo 1.77+ `cargo::rustc-link-lib=…`. Rejects format
+        // placeholders (`{}` / `{name}`) and requires a closing delimiter so an
+        // unknown `foo=bar` kind is not partially matched as library `foo`.
         rustc_link_lib: compile(
-            r#"cargo::?rustc-link-lib=(?:(static|dylib|framework|raw-dylib)(?::[^="'\s{}]*)?=)?([A-Za-z0-9_+.-]+)(?:["'\s\\]|$)"#,
+            r#"cargo::?rustc-link-lib=(?:(static|dylib|framework|raw-dylib)(?::[^="'\s{}]*)?=)?([A-Za-z0-9_+.-]+)(?::[A-Za-z0-9_]+)?(?:["'\s\\]|$)"#,
         ),
         pkg_config_fn: compile(r#"\bpkg_config\s*::\s*probe_library\s*\(\s*"([A-Za-z0-9_+.-]+)""#),
         pkg_config_method: compile(r#"\.\s*probe\s*\(\s*"([A-Za-z0-9_+.-]+)""#),
@@ -504,7 +504,9 @@ fn main() {
     std::process::Command::new("ninja").status().unwrap();
     println!("cargo:rustc-link-lib=dylib=crypto");
     println!("cargo::rustc-link-lib=static=bundled");
+    println!("cargo::rustc-link-lib=bz2:renamed_bz2");
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    println!("cargo:rustc-link-lib=unknown=ignored_kind");
     println!("cargo:rustc-link-lib={}", dynamic_var);
 }
 "#;
@@ -526,6 +528,7 @@ fn main() {
                 (RequirementKind::Tool, "ninja", 14),
                 (RequirementKind::Soname, "crypto", 15),
                 (RequirementKind::Generic, "bundled", 16),
+                (RequirementKind::Soname, "bz2", 17),
             ]
         );
         assert_eq!(BUILD_SCRIPT_CONFIDENCE.tier(), ConfidenceTier::L2);

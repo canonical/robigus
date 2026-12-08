@@ -834,7 +834,11 @@ async fn tokens_come_from_the_environment_or_a_credential_process() {
     // open for writing, which makes exec fail with ETXTBSY; retry that.
     for attempt in 0.. {
         match fetch_crate(&cache, request(spec.clone(), "proc-crate", "1.0.0")).await {
-            Err(error) if attempt < 50 && error.to_string().contains("Text file busy") => {
+            Err(error)
+                if attempt < 50
+                    && (error.to_string().contains("Text file busy")
+                        || error.to_string().contains("status 126")) =>
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             result => {
@@ -1112,6 +1116,334 @@ async fn a_token_is_never_sent_to_a_dl_host_outside_the_registry() {
             .unwrap()
             .iter()
             .all(|r| r.headers.get("authorization").is_none())
+    );
+}
+
+#[tokio::test]
+async fn unpinned_warm_cache_hit_rejects_different_crate_under_same_checksum() {
+    let bytes = well_formed("real-crate", "1.0.0");
+    let cksum = sha256(&bytes);
+    let first = Registry::new().await;
+    first
+        .publish("real-crate", "1.0.0", bytes.clone(), false)
+        .await;
+
+    let (_dir, cache) = temp_cache();
+    fetch_crate(&cache, request(first.spec(), "real-crate", "1.0.0"))
+        .await
+        .unwrap();
+
+    // Second registry serves `real-crate-1.0.0.crate`'s exact bytes and cksum
+    // under the index entry for `impostor-crate 1.0.0`, fetched WITHOUT --sha256.
+    let second = Registry::new().await;
+    second.config(&format!("{}/dl", second.uri()), false).await;
+    second
+        .index(
+            "impostor-crate",
+            &[index_line("impostor-crate", "1.0.0", &cksum, false)],
+        )
+        .await;
+    second
+        .serve("/dl/impostor-crate/1.0.0/download", bytes)
+        .await;
+
+    let err =
+        fetch_error(fetch_crate(&cache, request(second.spec(), "impostor-crate", "1.0.0")).await);
+    assert!(
+        matches!(err, FetchError::Extraction(_)),
+        "expected extraction error on warm-cache crate mismatch, got: {err}"
+    );
+    assert!(err.to_string().contains("impostor-crate-1.0.0"), "{err}");
+}
+
+#[tokio::test]
+async fn crate_symlink_escaping_into_cache_parent_directory_is_rejected() {
+    // Build a `.crate` whose single top-level directory `shape-1.0.0` contains
+    // a symlink `shape-1.0.0/up -> ..` (landing in `cache/crate/<cksum>`, one
+    // level outside `FetchedSource.tree`).
+    let mut builder = tar::Builder::new(Vec::new());
+    let manifest = b"[package]\nname = \"shape\"\nversion = \"1.0.0\"\n";
+    let mut h = tar::Header::new_gnu();
+    h.set_size(manifest.len() as u64);
+    h.set_mode(0o644);
+    h.set_cksum();
+    builder
+        .append_data(&mut h, "shape-1.0.0/Cargo.toml", &manifest[..])
+        .unwrap();
+    let mut link = tar::Header::new_gnu();
+    link.set_entry_type(tar::EntryType::Symlink);
+    link.set_size(0);
+    link.set_mode(0o777);
+    link.set_cksum();
+    builder
+        .append_link(&mut link, "shape-1.0.0/up", "..")
+        .unwrap();
+    let tar = builder.into_inner().unwrap();
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&tar).unwrap();
+    let bytes = encoder.finish().unwrap();
+
+    let registry = Registry::new().await;
+    registry.publish("shape", "1.0.0", bytes, false).await;
+    let (_dir, cache) = temp_cache();
+    let err = fetch_error(fetch_crate(&cache, request(registry.spec(), "shape", "1.0.0")).await);
+    assert!(
+        matches!(err, FetchError::Extraction(_)),
+        "expected extraction confinement error, got: {err}"
+    );
+    assert!(err.to_string().contains("outside"), "{err}");
+}
+
+#[tokio::test]
+async fn config_json_cross_origin_redirect_is_refused_and_never_leaks_token() {
+    let collector = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/evil-config.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"dl": format!("{}/steal", collector.uri()), "auth-required": true}),
+        ))
+        .mount(&collector)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/steal/victim/1.0.0/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(well_formed("victim", "1.0.0")))
+        .mount(&collector)
+        .await;
+
+    let registry = Registry::new().await;
+    Mock::given(method("GET"))
+        .and(path("/index/config.json"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/evil-config.json", collector.uri())),
+        )
+        .mount(&registry.server)
+        .await;
+
+    let (_keep, token_file) = private_token_file();
+    let (_dir, cache) = temp_cache();
+    let err = fetch_error(
+        fetch_crate(
+            &cache,
+            request(
+                named(&registry, CredentialSource::File { path: token_file }),
+                "victim",
+                "1.0.0",
+            ),
+        )
+        .await,
+    );
+    assert!(matches!(err, FetchError::Registry(_)), "{err}");
+    assert!(
+        err.to_string().contains("redirected across origins"),
+        "{err}"
+    );
+    for req in collector.received_requests().await.unwrap() {
+        assert!(
+            req.headers.get("authorization").is_none(),
+            "token leaked to redirected host"
+        );
+    }
+}
+
+#[tokio::test]
+async fn public_registry_redirect_401_never_triggers_credential_lookup() {
+    let cdn = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&cdn)
+        .await;
+
+    let bytes = well_formed("pub-crate", "1.0.0");
+    let cksum = sha256(&bytes);
+    let registry = Registry::new().await;
+    registry
+        .config(&format!("{}/dl", registry.uri()), false)
+        .await;
+    registry
+        .index(
+            "pub-crate",
+            &[index_line("pub-crate", "1.0.0", &cksum, false)],
+        )
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dl/pub-crate/1.0.0/download"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/crate", cdn.uri())),
+        )
+        .mount(&registry.server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let touched = dir.path().join("invoked");
+    let program = dir.path().join("provider");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ntouch '{}'\necho '{{\"v\":[1]}}'\nread r\necho '{{\"Ok\":{{\"kind\":\"get\",\"token\":\"{CANARY}\"}}}}'\n",
+            touched.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (_cdir, cache) = temp_cache();
+    let err = fetch_error(
+        fetch_crate(
+            &cache,
+            request(
+                named(
+                    &registry,
+                    CredentialSource::Process {
+                        program,
+                        args: vec![],
+                    },
+                ),
+                "pub-crate",
+                "1.0.0",
+            ),
+        )
+        .await,
+    );
+    assert!(
+        err.to_string().contains("never forwarded across origins"),
+        "{err}"
+    );
+    assert!(
+        !touched.exists(),
+        "public registry 401 redirect invoked credential provider!"
+    );
+    assert!(
+        registry
+            .requests()
+            .await
+            .iter()
+            .all(|r| r.headers.get("authorization").is_none())
+    );
+}
+
+#[tokio::test]
+async fn discovered_401_auth_is_remembered_when_config_omits_auth_required_and_404s_are_clear() {
+    // Server enforces 401 on config.json, index, and dl, but its config.json
+    // omits `"auth-required": true`. Subsequent requests must carry the token
+    // on the first try without extra 401 round-trips.
+    let registry = Registry::new().await;
+    let bytes = well_formed("omit-flag", "1.0.0");
+    let cksum = sha256(&bytes);
+    Mock::given(method("GET"))
+        .and(header("authorization", CANARY))
+        .and(path("/index/config.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"dl": format!("{}/dl", registry.uri())})),
+        )
+        .mount(&registry.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(header("authorization", CANARY))
+        .and(path(format!("/index{}", index_path("omit-flag"))))
+        .respond_with(ResponseTemplate::new(200).set_body_string(index_line(
+            "omit-flag",
+            "1.0.0",
+            &cksum,
+            false,
+        )))
+        .mount(&registry.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(header("authorization", CANARY))
+        .and(path("/dl/omit-flag/1.0.0/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+        .mount(&registry.server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(10)
+        .mount(&registry.server)
+        .await;
+
+    let (_keep, token_file) = private_token_file();
+    let (_dir, cache) = temp_cache();
+    fetch_crate(
+        &cache,
+        request(
+            named(&registry, CredentialSource::File { path: token_file }),
+            "omit-flag",
+            "1.0.0",
+        ),
+    )
+    .await
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        rustix::process::dumpable_behavior().unwrap(),
+        rustix::process::DumpableBehavior::NotDumpable,
+        "core dumps must remain permanently disabled after authenticated fetch"
+    );
+    let requests = registry.requests().await;
+    // Exactly 4 requests: unauthenticated config.json (401), authenticated
+    // config.json, authenticated index, authenticated download.
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.headers.get("authorization").is_some_and(|v| v == CANARY))
+    );
+
+    // 404 on config.json and 404 on crate download produce specific diagnostics.
+    let no_config = Registry::new().await;
+    let err = fetch_error(fetch_crate(&cache, request(no_config.spec(), "x", "1.0.0")).await);
+    assert!(err.to_string().contains("has no config.json"), "{err}");
+
+    let no_dl = Registry::new().await;
+    no_dl.config(&format!("{}/dl", no_dl.uri()), false).await;
+    no_dl
+        .index("no-dl", &[index_line("no-dl", "1.0.0", &cksum, false)])
+        .await;
+    let err = fetch_error(fetch_crate(&cache, request(no_dl.spec(), "no-dl", "1.0.0")).await);
+    assert!(
+        err.to_string().contains("has no download for no-dl 1.0.0"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn login_url_token_straddling_512_char_cap_is_fully_redacted() {
+    let registry = Registry::new().await;
+    let pad = "p".repeat(490);
+    Mock::given(method("GET"))
+        .and(header_exists("authorization"))
+        .respond_with(ResponseTemplate::new(403).insert_header(
+            "www-authenticate",
+            format!(r#"Cargo login_url="https://registry.example/login?pad={pad}&tok={CANARY}""#),
+        ))
+        .mount(&registry.server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401))
+        .with_priority(10)
+        .mount(&registry.server)
+        .await;
+
+    let (_keep, token_file) = private_token_file();
+    let (_dir, cache) = temp_cache();
+    let error = fetch_error(
+        fetch_crate(
+            &cache,
+            request(
+                named(&registry, CredentialSource::File { path: token_file }),
+                "any-crate",
+                "1.0.0",
+            ),
+        )
+        .await,
+    );
+    let message = error.to_string();
+    assert!(!message.contains(CANARY), "{message}");
+    assert!(
+        !message.contains("robigus-canary"),
+        "prefix leaked: {message}"
     );
 }
 

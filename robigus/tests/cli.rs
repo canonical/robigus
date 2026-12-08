@@ -821,7 +821,8 @@ fn analyze_offline_end_to_end_resume_limits_mismatch_and_print_why() {
         stdout(with_db(&dir, &db).args(["print", "--arch", "amd64", "--feature", "app/fast"]));
     assert_names(&amd64_feat_out, &["app", "helper", "x86dep", "itoa"], &[]);
 
-    // 4. Node limit (`--max-nodes 1` on a 2-crate workspace) -> exit 5, non-Complete nodes queryable!
+    // 4. Node limit (`--max-nodes 1` on a 2-crate workspace) -> exit 5, non-Complete nodes queryable,
+    //    and `Not_Started` `helper` has zero `Complete` package plan rows!
     let lim_db = dir.path().join("limited.db");
     with_db(&dir, &lim_db)
         .args(["--offline", "analyze", "--max-nodes", "1"])
@@ -832,6 +833,18 @@ fn analyze_offline_end_to_end_resume_limits_mismatch_and_print_why() {
     with_db(&dir, &lim_db).arg("check").assert().success();
     let not_started = print(&dir, &lim_db, "text", &["--status", "not-started"]);
     assert_names(&not_started, &["helper"], &[]);
+    let lim_export: Value = serde_json::from_slice(&stdout(
+        with_db(&dir, &lim_db).args(["--format", "json", "export"]),
+    ))
+    .expect("limited export json");
+    assert!(
+        !lim_export["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| { p["row"]["subject"]["package"]["name"] == "helper" }),
+        "Not_Started helper must not carry completed package plan rows"
+    );
 
     // 5. Mutating source tree against existing DB -> resume identity mismatch -> exit 3!
     fs::write(

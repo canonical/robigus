@@ -305,6 +305,14 @@ pub struct InvalidHost {
     pub reason: &'static str,
 }
 
+/// An invalid [`crate::ProxyPolicy`] configuration (spec §10.2, §18).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct InvalidProxyPolicy {
+    /// Which proxy-policy constraint was violated.
+    pub reason: String,
+}
+
 /// One failed sandbox-establishment attempt.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{mechanism}: {cause}")]

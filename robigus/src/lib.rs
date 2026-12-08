@@ -45,23 +45,28 @@ pub use detect::{
 };
 pub use error::{
     AnalyzerError, ClockError, DetectError, DpkgError, FetchError, IncompleteError,
-    IncompleteReason, InvalidHost, PredicateError, RobigusError, SandboxAttempt,
-    SandboxUnavailable, StoreError,
+    IncompleteReason, InvalidHost, InvalidProxyPolicy, PredicateError, RobigusError,
+    SandboxAttempt, SandboxUnavailable, StoreError,
 };
 pub use expand::{
     AnalysisOptions, ExpandConfig, ExpansionLimits, ExpansionReport, NetworkPolicy, analyze,
     analyze_with_report, expand,
 };
+/// Alias for [`ExpansionLimits`] matching the spec §15 summary name.
+pub type Limits = ExpansionLimits;
+/// Crate-wide result alias defaulting to [`RobigusError`] (spec §15).
+pub type Result<T, E = RobigusError> = std::result::Result<T, E>;
 pub use feature::{FeatureExpr, FeatureExprError};
 pub use fetch::{
-    Cache, DownloadLimits, ExtractionLimits, FetchOptions, FetchedSource, GitOptions, Provenance,
-    RegistryCrate, RegistrySource, SourceInput, UrlCheck, fetch_offline,
+    Cache, DnsPolicy, DownloadLimits, ExtractionLimits, FetchOptions, FetchedSource, GitOptions,
+    Provenance, RegistryCrate, RegistrySource, SourceInput, UrlCheck, fetch_offline,
 };
 pub use model::{
     AnalysisStatus, AnalysisStrategy, AnalyzerId, BuildSystem, ConfidenceTier, Conflict,
     Dependency, DependencyGraph, DependencyKind, Edge, Evidence, EvidenceMethod, MachineArch, Node,
     PackageId, PlanRow, PlanStatus, PlanSubject, Provide, Requirement, RequirementKind, SourceId,
     SourceKind, Target, TargetKind, VersionConstraint, path_tree_digest,
+    path_tree_digest_with_limits,
 };
 pub use predicate::{Atom, Configuration, DEFAULT_DNF_TERM_CAP, DnfError, Evaluator, Predicate};
 pub use registry::{CRATES_IO_INDEX, IndexRecord, RegistryClient, RegistrySpec};
@@ -70,6 +75,7 @@ pub use sandbox::{
     CommandSpec, NetworkAccess, ProcessOutput, ProcessStatus, Sandbox, SandboxError, SandboxMode,
     SandboxPreference, SourceMount, establish_sandbox,
 };
+pub use solver::DependencyProvider;
 pub use store::{
     Analysis, AnalysisMetadata, AnalysisSnapshot, IntegrityReport, SnapshotEdge,
     SnapshotInvocation, SnapshotNode, SnapshotPlan, Store, ToolInvocation,

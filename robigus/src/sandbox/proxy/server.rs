@@ -39,12 +39,16 @@ pub(crate) struct ProxyLog {
 }
 
 impl ProxyLog {
-    /// Creates the log; fails if `path` already exists.
+    /// Creates the log (`0600` on Unix); fails if `path` already exists.
     pub(crate) fn create(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         Ok(Self {
             path: path.to_owned(),
             file: std::sync::Mutex::new(file),
@@ -176,7 +180,8 @@ pub(crate) async fn serve(
     log: Arc<ProxyLog>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let permits = Arc::new(Semaphore::new(policy.max_connections.max(1)));
+    let max_permits = policy.max_connections.clamp(1, Semaphore::MAX_PERMITS);
+    let permits = Arc::new(Semaphore::new(max_permits));
     let mut connections = JoinSet::new();
     let mut next_id = 0_u64;
     loop {
@@ -381,17 +386,33 @@ impl Connection {
             Kind::Tunnel => self.tunnel(client, upstream, address, &request).await,
             Kind::Http { origin } => {
                 self.log_allowed(&request, address);
+                let mut counted_upstream = CountingStream::new(&mut upstream);
                 let head = origin_request(&request, origin);
-                if upstream.write_all(&head).await.is_err() {
+                if counted_upstream.write_all(&head).await.is_err() {
                     respond(&mut client, 502).await;
-                    self.log_close(&request, address, 0, 0);
+                    self.log_close(
+                        &request,
+                        address,
+                        counted_upstream.written,
+                        counted_upstream.read,
+                    );
                     return;
                 }
-                let from = tokio::io::copy(&mut upstream, &mut client)
+                if tokio::io::copy(&mut counted_upstream, &mut client)
                     .await
-                    .unwrap_or(0);
-                let _ = client.shutdown().await;
-                self.log_close(&request, address, head.len() as u64, from);
+                    .is_err()
+                    && counted_upstream.read == 0
+                {
+                    respond(&mut client, 502).await;
+                } else {
+                    let _ = client.shutdown().await;
+                }
+                self.log_close(
+                    &request,
+                    address,
+                    counted_upstream.written,
+                    counted_upstream.read,
+                );
             }
         }
     }
@@ -434,14 +455,85 @@ impl Connection {
             }
         };
         self.log_allowed(request, address);
-        if upstream.write_all(&hello).await.is_err() {
-            self.log_close(request, address, 0, 0);
+        let mut counted_upstream = CountingStream::new(&mut upstream);
+        if counted_upstream.write_all(&hello).await.is_err() {
+            self.log_close(
+                request,
+                address,
+                counted_upstream.written,
+                counted_upstream.read,
+            );
             return;
         }
-        let (to, from) = tokio::io::copy_bidirectional(&mut client, &mut upstream)
-            .await
-            .unwrap_or((0, 0));
-        self.log_close(request, address, hello.len() as u64 + to, from);
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut counted_upstream).await;
+        self.log_close(
+            request,
+            address,
+            counted_upstream.written,
+            counted_upstream.read,
+        );
+    }
+}
+
+/// Wraps an upstream [`TcpStream`] to accumulate exact byte counts across
+/// reads and writes even when a subsequent operation ends with `ECONNRESET`.
+struct CountingStream<'a> {
+    stream: &'a mut TcpStream,
+    read: u64,
+    written: u64,
+}
+
+impl<'a> CountingStream<'a> {
+    fn new(stream: &'a mut TcpStream) -> Self {
+        Self {
+            stream,
+            read: 0,
+            written: 0,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for CountingStream<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = std::pin::Pin::new(&mut *self.stream).poll_read(cx, buf);
+        if matches!(poll, std::task::Poll::Ready(Ok(()))) {
+            let delta = buf.filled().len().saturating_sub(before);
+            self.read = self.read.saturating_add(delta as u64);
+        }
+        poll
+    }
+}
+
+impl tokio::io::AsyncWrite for CountingStream<'_> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut *self.stream).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(count)) = poll {
+            self.written = self.written.saturating_add(count as u64);
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut *self.stream).poll_shutdown(cx)
     }
 }
 
@@ -608,7 +700,11 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
             "host" => {
                 host_headers += 1;
                 let value = std::str::from_utf8(header.value).unwrap_or("").trim();
-                let matches = split_authority(value, Some(port)).ok().is_some_and(
+                let host_default_port = match kind {
+                    Kind::Tunnel => Some(port),
+                    Kind::Http { .. } => Some(80),
+                };
+                let matches = split_authority(value, host_default_port).ok().is_some_and(
                     |(header_host, header_port)| {
                         header_port == port
                             && header_host
@@ -787,8 +883,9 @@ async fn read_client_hello(
     client: &mut TcpStream,
     mut buffer: Vec<u8>,
 ) -> Result<(Vec<u8>, Option<String>), Refusal> {
+    let mut inspector = tls::Inspector::default();
     loop {
-        match tls::inspect(&buffer) {
+        match inspector.inspect(&buffer) {
             Ok(tls::Inspection::ClientHello { server_name }) => return Ok((buffer, server_name)),
             Ok(tls::Inspection::Incomplete) => {}
             Err(tls::Malformed(reason)) => return Err(Refusal::rejected(400, reason)),
@@ -820,6 +917,11 @@ fn check_server_name(server_name: Option<&str>, host: &HostName) -> Result<(), R
     let Some(name) = server_name else {
         return Err(Refusal::denied("TLS ClientHello has no server name (SNI)"));
     };
+    if name.ends_with('.') {
+        return Err(Refusal::denied(
+            "invalid TLS server name: trailing dot is not permitted in SNI",
+        ));
+    }
     match name.parse::<HostName>() {
         Ok(sni) if &sni == host => Ok(()),
         Ok(sni) => Err(Refusal::denied(format!(
@@ -883,8 +985,9 @@ mod tests {
 
     #[test]
     fn parses_connect_and_absolute_http_requests() {
-        let connect =
-            parse("CONNECT index.crates.io:443 HTTP/1.1\r\nHost: index.crates.io:443\r\n\r\nEXTRA");
+        let connect = parse(
+            "CONNECT Index.Crates.IO.:443 HTTP/1.1\r\nHost: index.crates.io:443\r\n\r\nEXTRA",
+        );
         assert_eq!(connect.kind, Kind::Tunnel);
         assert_eq!(connect.host.as_str(), "index.crates.io");
         assert_eq!(connect.port, 443);
@@ -967,6 +1070,10 @@ mod tests {
             ),
             (
                 "GET http://a.example/ HTTP/1.1\r\nHost: a.example:81\r\n\r\n",
+                400,
+            ),
+            (
+                "GET http://a.example:8080/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
                 400,
             ),
             (
@@ -1054,11 +1161,13 @@ mod tests {
 
     #[test]
     fn server_name_must_match_connect_host() {
-        let host: HostName = "index.crates.io".parse().unwrap();
+        let host: HostName = "index.crates.io.".parse().unwrap();
         assert!(check_server_name(Some("index.crates.io"), &host).is_ok());
-        assert!(check_server_name(Some("INDEX.crates.io."), &host).is_ok());
+        assert!(check_server_name(Some("INDEX.crates.io"), &host).is_ok());
         for sni in [
             None,
+            Some("INDEX.crates.io."),
+            Some("index.crates.io."),
             Some("static.crates.io"),
             Some("example.org"),
             Some("127.0.0.1"),
@@ -1486,6 +1595,66 @@ mod tests {
         let records = proxy.wait_for_records(2).await;
         assert_eq!(records[0]["decision"], "failed");
         assert_eq!(records[1]["decision"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn preserves_byte_counts_on_tunnel_reset_and_clamps_max_connections() {
+        let (origin, _received) = echo_origin().await;
+        let mut policy = pinned("index.crates.io", &[origin.port()]);
+        // Even if a caller bypasses `ProxyPolicy::validate()`, `serve()` clamps
+        // `max_connections` to `Semaphore::MAX_PERMITS` rather than panicking.
+        policy.max_connections = usize::MAX;
+        let proxy = Harness::start(policy).await;
+        let connect = format!(
+            "CONNECT index.crates.io:{0} HTTP/1.1\r\nHost: index.crates.io:{0}\r\n\r\n",
+            origin.port()
+        );
+        let body = tls::build::hello_body(Some(&[(
+            0,
+            tls::build::sni_extension(&["index.crates.io"]),
+        )]));
+        let split_hello = tls::build::records(&body, 3);
+        let payload = b"payload-before-reset";
+
+        let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+        stream.write_all(connect.as_bytes()).await.unwrap();
+        let mut established = [0_u8; 39];
+        stream.read_exact(&mut established).await.unwrap();
+        assert!(established.starts_with(b"HTTP/1.1 200"));
+
+        // Drip-feed the fragmented ClientHello a few bytes at a time to
+        // exercise incremental deframing in `read_client_hello`.
+        for chunk in split_hello.chunks(7) {
+            stream.write_all(chunk).await.unwrap();
+        }
+        stream.write_all(payload).await.unwrap();
+
+        let expected_len = split_hello.len() + payload.len();
+        let mut echoed = vec![0_u8; expected_len];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Force an immediate TCP RST (`SO_LINGER` = 0) instead of a clean FIN.
+        #[cfg(unix)]
+        rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO)).unwrap();
+        drop(stream);
+
+        let records = proxy.wait_for_records(2).await;
+        assert_eq!(records[0]["event"], "request");
+        assert_eq!(records[0]["decision"], "allowed");
+        assert_eq!(records[1]["event"], "close");
+        assert_eq!(
+            records[1]["bytes_to_upstream"].as_u64(),
+            Some(expected_len as u64),
+            "{records:?}"
+        );
+        assert_eq!(
+            records[1]["bytes_from_upstream"].as_u64(),
+            Some(expected_len as u64),
+            "{records:?}"
+        );
     }
 
     #[test]

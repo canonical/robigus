@@ -5,8 +5,8 @@ use std::fmt::Write;
 
 use robigus::{
     Analysis, AnalysisStatus, Atom, Confidence, Configuration, DEFAULT_DNF_TERM_CAP,
-    DependencyGraph, DependencyKind, Edge, Evaluator, Evidence, MachineArch, PackageId, Predicate,
-    Requirement,
+    DependencyGraph, DependencyKind, Edge, Evaluator, Evidence, FeatureExpr, MachineArch,
+    PackageId, Predicate, Requirement,
 };
 use serde::Serialize;
 
@@ -476,11 +476,15 @@ fn build_evaluator(
         .unwrap_or_else(|| recorded_config.clone());
 
     // Seed per-package unified `active_features` from the graph for packages
-    // not explicitly listed in `cfg.features`.
+    // not explicitly listed in `cfg.features`, unioning across side-by-side
+    // SemVer versions of the same crate name.
+    let preconfigured_pkgs: BTreeSet<String> = cfg.features.keys().cloned().collect();
     for (_, node) in graph.nodes() {
-        if !node.active_features.is_empty() && !cfg.features.contains_key(&node.id.name) {
+        if !node.active_features.is_empty() && !preconfigured_pkgs.contains(&node.id.name) {
             cfg.features
-                .insert(node.id.name.clone(), node.active_features.clone());
+                .entry(node.id.name.clone())
+                .or_default()
+                .extend(node.active_features.iter().cloned());
         }
     }
 
@@ -488,23 +492,24 @@ fn build_evaluator(
         cfg.platform = platform.clone();
         match platform.as_str() {
             "linux" => {
-                cfg.target_cfg
-                    .insert("target_os".to_string(), "linux".to_string());
-                cfg.target_cfg
-                    .insert("target_family".to_string(), "unix".to_string());
+                let current_arches = cfg.arches.clone();
+                cfg.set_arches(current_arches);
             }
             "windows" => {
                 cfg.target_cfg
                     .insert("target_os".to_string(), "windows".to_string());
                 cfg.target_cfg
                     .insert("target_family".to_string(), "windows".to_string());
-                cfg.target_cfg.remove("target");
+                for key in ["target", "target_env", "target_vendor"] {
+                    cfg.target_cfg.remove(key);
+                }
             }
             other => {
                 cfg.target_cfg
                     .insert("target_os".to_string(), other.to_string());
-                cfg.target_cfg.remove("target_family");
-                cfg.target_cfg.remove("target");
+                for key in ["target_family", "target", "target_env", "target_vendor"] {
+                    cfg.target_cfg.remove(key);
+                }
             }
         }
     }
@@ -674,13 +679,31 @@ fn render_why(
         }
         let mut visited = BTreeSet::from([from_id]);
         let mut rev_hops = vec![u_edge];
-        if root_set.contains(from_id) || incoming.get(from_id).is_none_or(Vec::is_empty) {
-            if chains.len() < MAX_WHY_CHAINS {
-                chains.push(build_why_chain(&rev_hops, &root_set, &root_names));
-            } else {
-                truncated = true;
+        if root_set.contains(from_id) {
+            if let Some(chain) = build_why_chain(&rev_hops, &root_set, &root_names) {
+                if chains.len() < MAX_WHY_CHAINS {
+                    chains.push(chain);
+                } else {
+                    truncated = true;
+                }
             }
-        } else if args.depth.is_none_or(|limit| limit > 1) {
+            if incoming.get(from_id).is_some_and(|edges| !edges.is_empty())
+                && args.depth.is_none_or(|limit| limit > 1)
+            {
+                walk_reverse_chains(
+                    from_id,
+                    &incoming,
+                    &root_set,
+                    &root_names,
+                    args.depth,
+                    &mut visited,
+                    &mut rev_hops,
+                    &mut visits,
+                    &mut truncated,
+                    &mut chains,
+                );
+            }
+        } else {
             walk_reverse_chains(
                 from_id,
                 &incoming,
@@ -729,14 +752,26 @@ fn walk_reverse_chains<'a>(
         return;
     }
     let Some(in_edges) = incoming.get(current) else {
-        if !rev_hops.is_empty() {
-            out.push(build_why_chain(rev_hops, root_set, root_names));
+        if !rev_hops.is_empty()
+            && let Some(chain) = build_why_chain(rev_hops, root_set, root_names)
+        {
+            if out.len() < MAX_WHY_CHAINS {
+                out.push(chain);
+            } else {
+                *truncated = true;
+            }
         }
         return;
     };
     if in_edges.is_empty() {
-        if !rev_hops.is_empty() {
-            out.push(build_why_chain(rev_hops, root_set, root_names));
+        if !rev_hops.is_empty()
+            && let Some(chain) = build_why_chain(rev_hops, root_set, root_names)
+        {
+            if out.len() < MAX_WHY_CHAINS {
+                out.push(chain);
+            } else {
+                *truncated = true;
+            }
         }
         return;
     }
@@ -762,7 +797,19 @@ fn walk_reverse_chains<'a>(
         rev_hops.push(edge);
 
         if root_set.contains(parent) {
-            out.push(build_why_chain(rev_hops, root_set, root_names));
+            if let Some(chain) = build_why_chain(rev_hops, root_set, root_names) {
+                if out.len() < MAX_WHY_CHAINS {
+                    out.push(chain);
+                } else {
+                    *truncated = true;
+                }
+            }
+            if incoming.get(parent).is_some_and(|edges| !edges.is_empty()) {
+                walk_reverse_chains(
+                    parent, incoming, root_set, root_names, max_depth, visited, rev_hops, visits,
+                    truncated, out,
+                );
+            }
         } else {
             walk_reverse_chains(
                 parent, incoming, root_set, root_names, max_depth, visited, rev_hops, visits,
@@ -777,8 +824,17 @@ fn walk_reverse_chains<'a>(
     // Only emit a truncated chain when `--depth` stopped further reverse
     // traversal; when all incoming edges were skipped as cycle back-edges,
     // `current` is part of an already-visited cycle, not an independent origin.
-    if !progressed && hit_depth_cap && !rev_hops.is_empty() && !root_set.contains(current) {
-        out.push(build_why_chain(rev_hops, root_set, root_names));
+    if !progressed
+        && hit_depth_cap
+        && !rev_hops.is_empty()
+        && !root_set.contains(current)
+        && let Some(chain) = build_why_chain(rev_hops, root_set, root_names)
+    {
+        if out.len() < MAX_WHY_CHAINS {
+            out.push(chain);
+        } else {
+            *truncated = true;
+        }
     }
 }
 
@@ -786,7 +842,10 @@ fn build_why_chain(
     rev_hops: &[&Edge],
     root_set: &BTreeSet<&PackageId>,
     root_names: &BTreeSet<&str>,
-) -> WhyChain {
+) -> Option<WhyChain> {
+    let any_literal_false = rev_hops
+        .iter()
+        .any(|edge| edge.predicate.canonicalized() == Predicate::FALSE);
     let mut hops = Vec::with_capacity(rev_hops.len());
     let mut qualified_preds = Vec::with_capacity(rev_hops.len());
     for &edge in rev_hops.iter().rev() {
@@ -812,8 +871,13 @@ fn build_why_chain(
         Predicate::and(qualified_preds).canonicalized()
     };
 
+    let dnf_result = combined.dnf(DEFAULT_DNF_TERM_CAP);
+    if !any_literal_false && matches!(dnf_result, Ok(Predicate::FALSE)) {
+        return None;
+    }
+
     let expanded_clauses = if predicate_contains_feature(&combined) {
-        match combined.dnf(DEFAULT_DNF_TERM_CAP) {
+        match dnf_result {
             Ok(Predicate::Or(disjuncts)) => {
                 let mut clauses: Vec<Predicate> =
                     disjuncts.into_iter().map(|d| d.canonicalized()).collect();
@@ -830,18 +894,85 @@ fn build_why_chain(
 
     let mut required_set = BTreeSet::new();
     let mut root_feat_set = BTreeSet::new();
+    let mut required_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for clause in &expanded_clauses {
-        collect_positive_features(clause, root_names, &mut required_set, &mut root_feat_set);
+        collect_positive_features(
+            clause,
+            root_names,
+            &mut required_set,
+            &mut root_feat_set,
+            &mut required_by_pkg,
+        );
     }
 
-    WhyChain {
+    // Propagate downstream `feature("<to>/<dst_feat>")` requirements backward
+    // across hops (`rev_hops` runs from leaf-ward edge to root-ward edge) using
+    // recorded Cargo feature-forwarding rules (`<src_feat> -> <dep>[?]/<dst_feat>`).
+    for &edge in rev_hops {
+        let to_pkg = edge
+            .to
+            .as_ref()
+            .map(|id| id.name.as_str())
+            .unwrap_or(edge.requirement.name.as_str());
+        let Some(needed_on_to) = required_by_pkg.get(to_pkg).cloned() else {
+            continue;
+        };
+        let fwd = parse_feature_forwarding(edge);
+        if fwd.is_empty() {
+            continue;
+        }
+        for dst_feat in needed_on_to {
+            if let Some(src_feats) = fwd.get(&dst_feat) {
+                for src_feat in src_feats {
+                    required_by_pkg
+                        .entry(edge.from.name.clone())
+                        .or_default()
+                        .insert(src_feat.clone());
+                    let qualified = format!("{}/{src_feat}", edge.from.name);
+                    if root_names.contains(edge.from.name.as_str()) {
+                        root_feat_set.insert(qualified.clone());
+                    }
+                    required_set.insert(qualified);
+                }
+            }
+        }
+    }
+
+    Some(WhyChain {
         root,
         hops,
         predicate: combined,
         expanded_clauses,
         required_features: required_set.into_iter().collect(),
         root_features: root_feat_set.into_iter().collect(),
+    })
+}
+
+fn parse_feature_forwarding(edge: &Edge) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for ev in &edge.evidence {
+        let Some(detail) = &ev.detail else {
+            continue;
+        };
+        let Some((_, tail)) = detail.split_once("feature forwarding:") else {
+            continue;
+        };
+        let rules = tail.split(';').next().unwrap_or(tail);
+        for item in rules.split(',') {
+            let Some((src_raw, rhs_raw)) = item.trim().split_once("->") else {
+                continue;
+            };
+            let src_feat = src_raw.trim();
+            if src_feat.is_empty() {
+                continue;
+            }
+            if let Ok(FeatureExpr::DepFeature { feature, .. }) = FeatureExpr::parse(rhs_raw.trim())
+            {
+                map.entry(feature).or_default().insert(src_feat.to_string());
+            }
+        }
     }
+    map
 }
 
 fn qualify_predicate(predicate: &Predicate, pkg_name: &str) -> Predicate {
@@ -875,17 +1006,19 @@ fn collect_positive_features(
     root_names: &BTreeSet<&str>,
     required: &mut BTreeSet<String>,
     root_feats: &mut BTreeSet<String>,
+    by_pkg: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     match predicate {
         Predicate::And(ops) | Predicate::Or(ops) => {
             for op in ops {
-                collect_positive_features(op, root_names, required, root_feats);
+                collect_positive_features(op, root_names, required, root_feats, by_pkg);
             }
         }
         Predicate::Not(_) => {}
         Predicate::Atom(Atom::Feature { package, name }) => {
             let formatted = match package {
                 Some(pkg) => {
+                    by_pkg.entry(pkg.clone()).or_default().insert(name.clone());
                     let q = format!("{pkg}/{name}");
                     if root_names.contains(pkg.as_str()) {
                         root_feats.insert(q.clone());
@@ -1608,5 +1741,318 @@ mod tests {
         assert_eq!(doc["truncated"], true);
         let text = render(&graph, &args, false).unwrap();
         assert!(text.contains("truncated"), "{text}");
+    }
+
+    #[test]
+    fn why_propagates_cross_package_feature_forwarding_and_omits_contradictions() {
+        use robigus::EvidenceMethod;
+
+        let mut graph = DependencyGraph::new();
+        for name in ["app", "mid", "codec", "contra"] {
+            let mut n = Node::new(id(name));
+            n.status = AnalysisStatus::Complete;
+            graph.add_node(n);
+        }
+        graph.add_root(id("app"));
+
+        // `app -> mid` (unconditional dep) forwards `hw -> mid/accel` and `full -> mid/accel`.
+        let mut e_app_mid = edge("app", Some("mid"), "mid", &[DependencyKind::Normal]);
+        e_app_mid.evidence = vec![Evidence {
+            method: EvidenceMethod::Manifest,
+            confidence: Confidence::new(75),
+            location: None,
+            detail: Some("feature forwarding: hw -> mid/accel, full -> mid?/accel".into()),
+        }];
+        graph.add_edge(e_app_mid);
+
+        // `mid -> codec` forwards `accel -> codec/asm`.
+        let mut e_mid_codec = edge("mid", Some("codec"), "codec", &[DependencyKind::Normal]);
+        e_mid_codec.evidence = vec![Evidence {
+            method: EvidenceMethod::Manifest,
+            confidence: Confidence::new(75),
+            location: None,
+            detail: Some("feature forwarding: accel -> codec/asm".into()),
+        }];
+        graph.add_edge(e_mid_codec);
+
+        // `codec -> unresolved(nasm)` gated on `feature("asm")`.
+        graph.add_edge(Edge {
+            from: id("codec"),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Tool,
+                name: "nasm".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::parse(r#"feature("asm")"#).unwrap(),
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        });
+
+        // Unsatisfiable contradictory path: `app -> contra` (`feature("x")`) ->
+        // `unresolved(nasm)` (`!feature("app/x")`) must be omitted!
+        let mut e_contra1 = edge("app", Some("contra"), "contra", &[DependencyKind::Normal]);
+        e_contra1.predicate = Predicate::parse(r#"feature("x")"#).unwrap();
+        graph.add_edge(e_contra1);
+        graph.add_edge(Edge {
+            from: id("contra"),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Tool,
+                name: "nasm".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::parse(r#"!feature("app/x")"#).unwrap(),
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        });
+
+        let doc: Value = serde_json::from_str(
+            &render(
+                &graph,
+                &PrintArgs {
+                    why: Some("nasm".into()),
+                    ..PrintArgs::default()
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let chains = doc["chains"].as_array().unwrap();
+        assert_eq!(
+            chains.len(),
+            1,
+            "contradictory chain must be omitted: {chains:?}"
+        );
+        assert_eq!(
+            chains[0]["root_features"],
+            serde_json::json!(["app/full", "app/hw"])
+        );
+        assert_eq!(
+            chains[0]["required_features"],
+            serde_json::json!(["app/full", "app/hw", "codec/asm", "mid/accel"])
+        );
+    }
+
+    #[test]
+    fn why_walks_across_multiple_roots_and_emits_depth_one_unresolved_chains() {
+        let mut graph = DependencyGraph::new();
+        for name in ["cli-bin", "core-lib", "leaf-crate", "nonroot-mid"] {
+            let mut n = Node::new(id(name));
+            n.status = AnalysisStatus::Complete;
+            graph.add_node(n);
+        }
+        graph.add_root(id("cli-bin"));
+        graph.add_root(id("core-lib"));
+
+        let mut e_roots = edge(
+            "cli-bin",
+            Some("core-lib"),
+            "core-lib",
+            &[DependencyKind::Normal],
+        );
+        e_roots.predicate = Predicate::parse(r#"feature("zlib-backend")"#).unwrap();
+        graph.add_edge(e_roots);
+        graph.add_edge(edge(
+            "core-lib",
+            Some("leaf-crate"),
+            "leaf-crate",
+            &[DependencyKind::Normal],
+        ));
+        graph.add_edge(Edge {
+            from: id("core-lib"),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::PkgConfig,
+                name: "zlib".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        });
+
+        // Both `(root core-lib)` AND `(root cli-bin -> core-lib)` chains must appear
+        // for resolved `leaf-crate` and unresolved `zlib`.
+        for query in ["leaf-crate", "zlib"] {
+            let doc: Value = serde_json::from_str(
+                &render(
+                    &graph,
+                    &PrintArgs {
+                        why: Some(query.into()),
+                        ..PrintArgs::default()
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let chains = doc["chains"].as_array().unwrap();
+            assert_eq!(chains.len(), 2, "query={query}: {chains:?}");
+            assert!(
+                chains
+                    .iter()
+                    .any(|c| c["root_features"] == serde_json::json!(["cli-bin/zlib-backend"])),
+                "missing multi-root chain for {query}: {chains:?}"
+            );
+        }
+
+        // Non-root `nonroot-mid` with incoming edge from `cli-bin` and unresolved
+        // `libssl`: `--why libssl --depth 1` must emit the 1-hop depth-capped chain.
+        graph.add_edge(edge(
+            "cli-bin",
+            Some("nonroot-mid"),
+            "nonroot-mid",
+            &[DependencyKind::Normal],
+        ));
+        graph.add_edge(Edge {
+            from: id("nonroot-mid"),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::PkgConfig,
+                name: "libssl".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(50),
+            evidence: Vec::new(),
+        });
+        let depth1_doc: Value = serde_json::from_str(
+            &render(
+                &graph,
+                &PrintArgs {
+                    why: Some("libssl".into()),
+                    depth: Some(1),
+                    ..PrintArgs::default()
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let d1_chains = depth1_doc["chains"].as_array().unwrap();
+        assert_eq!(d1_chains.len(), 1, "{d1_chains:?}");
+        assert_eq!(d1_chains[0]["hops"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn side_by_side_active_features_union_and_platform_target_cfg_cleanup() {
+        use robigus::AnalysisMetadata;
+        use robigus::model::{Ecosystem, PackageVersion, SourceId, SourceKind};
+        use ubuntu_info_rust::Architecture;
+
+        let semver_pkg = |name: &str, ver: &str| PackageId {
+            name: name.into(),
+            version: PackageVersion::SemVer(ver.parse().unwrap()),
+            ecosystem: Ecosystem::Rust,
+            source_id: SourceId {
+                kind: SourceKind::Path { path: name.into() },
+                precise: None,
+            },
+        };
+
+        let app = semver_pkg("app", "0.1.0");
+        let syn1 = semver_pkg("syn", "1.0.0");
+        let syn2 = semver_pkg("syn", "2.0.0");
+        let gnu_only = semver_pkg("gnu-only", "0.1.0");
+
+        let mut graph = DependencyGraph::new();
+        graph.add_root(app.clone());
+
+        let mut app_node = Node::new(app.clone());
+        app_node.status = AnalysisStatus::Complete;
+        graph.add_node(app_node);
+
+        let mut syn1_node = Node::new(syn1.clone());
+        syn1_node.status = AnalysisStatus::Complete;
+        syn1_node.active_features = BTreeSet::from(["derive".into()]);
+        graph.add_node(syn1_node);
+
+        let mut syn2_node = Node::new(syn2.clone());
+        syn2_node.status = AnalysisStatus::Complete;
+        syn2_node.active_features = BTreeSet::from(["full".into()]);
+        graph.add_node(syn2_node);
+
+        let mut gnu_node = Node::new(gnu_only.clone());
+        gnu_node.status = AnalysisStatus::Complete;
+        graph.add_node(gnu_node);
+
+        for (target, pred_str) in [
+            (&syn1, r#"feature("syn/derive")"#),
+            (&syn2, r#"feature("syn/full")"#),
+            (&gnu_only, r#"cfg("target_env" = "gnu")"#),
+        ] {
+            graph.add_edge(Edge {
+                from: app.clone(),
+                to: Some(target.clone()),
+                requirement: Requirement {
+                    kind: RequirementKind::Crate,
+                    name: target.name.clone(),
+                    version_req: None,
+                },
+                kinds: BTreeSet::from([DependencyKind::Normal]),
+                predicate: Predicate::parse(pred_str).unwrap(),
+                confidence: Confidence::new(90),
+                evidence: Vec::new(),
+            });
+        }
+
+        let analysis = Analysis {
+            metadata: AnalysisMetadata {
+                robigus_version: "0.1.0".into(),
+                project_name: "app".into(),
+                project_version: "0.1.0".into(),
+                source_kind: "path".into(),
+                source_uri: "app".into(),
+                source_digest: "abc".into(),
+                configuration: Configuration::default_analysis(),
+                toolchain: BTreeMap::new(),
+                network_mode: "offline".into(),
+                sandbox_mode: "offline".into(),
+                options: serde_json::json!({}),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            },
+            graph,
+        };
+
+        // Both `syn 1.0` (`derive`) and `syn 2.0` (`full`) stay visible on Linux!
+        let linux_doc: Value = serde_json::from_str(
+            &render_analysis(
+                &analysis,
+                None,
+                &PrintArgs {
+                    arches: vec![MachineArch::Ubuntu(Architecture::Amd64)],
+                    depth: Some(1),
+                    ..PrintArgs::default()
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nodes(&linux_doc), vec!["app", "gnu-only", "syn", "syn"]);
+
+        // `--platform windows` clears `target_env = "gnu"`, filtering out `gnu-only`.
+        let win_doc: Value = serde_json::from_str(
+            &render_analysis(
+                &analysis,
+                None,
+                &PrintArgs {
+                    platform: Some("windows".into()),
+                    depth: Some(1),
+                    ..PrintArgs::default()
+                },
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(nodes(&win_doc), vec!["app", "syn", "syn"]);
     }
 }

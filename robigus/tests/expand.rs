@@ -307,3 +307,67 @@ async fn expand_acquires_registry_dependency_scans_build_script_merges_edges_and
             && matches!(&r.subject, PlanSubject::Package(id) if id == &dep_id)
     }));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn expand_creates_0700_workspace_and_rejects_symlink_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    struct DummySandbox;
+
+    #[async_trait::async_trait]
+    impl robigus::Sandbox for DummySandbox {
+        fn mode(&self) -> robigus::SandboxMode {
+            robigus::SandboxMode::Bwrap
+        }
+        async fn run(
+            &self,
+            _command: &robigus::CommandSpec,
+        ) -> Result<robigus::ProcessOutput, robigus::SandboxError> {
+            Err(robigus::SandboxError::InvalidCommand("unused".into()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("demo");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("src/lib.rs"), "").unwrap();
+
+    let fetched = fetch_path(&proj).await.unwrap();
+    let store = Store::open(&dir.path().join("demo.db")).await.unwrap();
+    let ws_dir = dir.path().join("demo.db.logs");
+
+    let mut cfg = ExpandConfig::new(store, Cache::new(dir.path().join("cache")));
+    cfg.sandbox = Some(Arc::new(DummySandbox));
+    cfg.workspace = Some(ws_dir.clone());
+    expand(&fetched, cfg).await.unwrap();
+
+    let mode = std::fs::symlink_metadata(&ws_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+
+    // Pre-existing symlink at workspace path must be rejected!
+    let sym_ws = dir.path().join("symlink.logs");
+    std::os::unix::fs::symlink(&ws_dir, &sym_ws).unwrap();
+    let store2 = Store::open(&dir.path().join("demo2.db")).await.unwrap();
+    let mut bad_cfg = ExpandConfig::new(store2, Cache::new(dir.path().join("cache")));
+    bad_cfg.sandbox = Some(Arc::new(DummySandbox));
+    bad_cfg.workspace = Some(sym_ws);
+    let err = expand(&fetched, bad_cfg).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            robigus::RobigusError::Analyzer(robigus::AnalyzerError::InvalidDatabasePath(_))
+        ),
+        "{err:?}"
+    );
+}

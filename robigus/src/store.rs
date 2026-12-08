@@ -514,6 +514,98 @@ fn parse_status(text: &str) -> Result<AnalysisStatus, StoreError> {
     }
 }
 
+fn update_status_on_conn(
+    conn: &rusqlite::Connection,
+    identity: &PackageIdentity,
+    status: AnalysisStatus,
+) -> Result<(), StoreError> {
+    let current: String = match conn.query_row(
+        "SELECT status FROM package
+             WHERE name = ?1 AND version = ?2 AND ecosystem = ?3
+               AND source_kind = ?4 AND source_uri = ?5 AND source_precise = ?6",
+        params![
+            identity.name,
+            identity.version,
+            identity.ecosystem,
+            identity.source_kind,
+            identity.source_uri,
+            identity.source_precise,
+        ],
+        |row| row.get(0),
+    ) {
+        Ok(status) => status,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err(StoreError::PackageNotFound(identity.name.clone()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if current == status.as_str() {
+        return Ok(());
+    }
+    let plan_filter = match status {
+        AnalysisStatus::Started => Some(("", "at least one analysis_plan row")),
+        AnalysisStatus::Error => Some((
+            " AND ap.error IS NOT NULL",
+            "an analysis_plan row with a recorded error",
+        )),
+        _ => None,
+    };
+    if let Some((filter, requirement)) = plan_filter {
+        let has_rows: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS (
+                     SELECT 1 FROM analysis_plan ap JOIN package p ON p.id = ap.package_id
+                     WHERE p.name = ?1 AND p.version = ?2 AND p.ecosystem = ?3
+                       AND p.source_kind = ?4 AND p.source_uri = ?5
+                       AND p.source_precise = ?6{filter})"
+            ),
+            params![
+                identity.name,
+                identity.version,
+                identity.ecosystem,
+                identity.source_kind,
+                identity.source_uri,
+                identity.source_precise,
+            ],
+            |row| row.get(0),
+        )?;
+        if !has_rows {
+            return Err(StoreError::Invariant(format!(
+                "{} requires {requirement} for package '{}'",
+                status.as_str(),
+                identity.name
+            )));
+        }
+    }
+    let allowed = matches!(
+        (current.as_str(), status),
+        ("Not_Started", AnalysisStatus::Started)
+            | ("Started", AnalysisStatus::Complete | AnalysisStatus::Error)
+            | ("Error", AnalysisStatus::Started)
+    );
+    if !allowed {
+        return Err(StoreError::InvalidTransition {
+            from: current,
+            to: status.as_str().to_string(),
+        });
+    }
+    conn.execute(
+        "UPDATE package SET status = ?1
+             WHERE name = ?2 AND version = ?3 AND ecosystem = ?4
+               AND source_kind = ?5 AND source_uri = ?6 AND source_precise = ?7",
+        params![
+            status.as_str(),
+            identity.name,
+            identity.version,
+            identity.ecosystem,
+            identity.source_kind,
+            identity.source_uri,
+            identity.source_precise,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) the database at `path`, applies pending
     /// migrations, and applies the §11.1 pragmas. Opening a database with a
@@ -540,10 +632,10 @@ impl Store {
     /// # }
     /// ```
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
-        ensure_parent_dir(path)?;
         let path = path.to_path_buf();
         let conn =
             tokio::task::spawn_blocking(move || -> Result<rusqlite::Connection, StoreError> {
+                ensure_parent_dir(&path)?;
                 let mut conn = rusqlite::Connection::open(&path)?;
                 // Fails (rather than reading as version 0) when the file is
                 // not a SQLite database.
@@ -953,90 +1045,37 @@ impl Store {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let conn = lock(&conn)?;
-            let current: String = match conn.query_row(
-                "SELECT status FROM package
-                     WHERE name = ?1 AND version = ?2 AND ecosystem = ?3
-                       AND source_kind = ?4 AND source_uri = ?5 AND source_precise = ?6",
-                params![
-                    identity.name,
-                    identity.version,
-                    identity.ecosystem,
-                    identity.source_kind,
-                    identity.source_uri,
-                    identity.source_precise,
-                ],
-                |row| row.get(0),
-            ) {
-                Ok(status) => status,
-                Err(rusqlite::Error::QueryReturnedNoRows) => {
-                    return Err(StoreError::PackageNotFound(identity.name));
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if current == status.as_str() {
-                return Ok(());
+            update_status_on_conn(&conn, &identity, status)
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    /// Updates the [`AnalysisStatus`] of every package in `packages` inside a
+    /// single SQLite transaction, enforcing the same transition and plan
+    /// invariants as [`Store::update_status`].
+    ///
+    /// Used by strongly connected component (cycle) completion so concurrent
+    /// WAL readers (`tsp-analyzer check`) never observe a `Complete` member
+    /// pointing at a `Started` peer, and a mid-batch failure rolls back
+    /// atomically.
+    pub async fn update_statuses(
+        &self,
+        packages: &[PackageId],
+        status: AnalysisStatus,
+    ) -> Result<(), StoreError> {
+        if packages.is_empty() {
+            return Ok(());
+        }
+        let identities: Vec<_> = packages.iter().map(PackageIdentity::of).collect();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = lock(&conn)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for identity in &identities {
+                update_status_on_conn(&tx, identity, status)?;
             }
-            let plan_filter = match status {
-                AnalysisStatus::Started => Some(("", "at least one analysis_plan row")),
-                AnalysisStatus::Error => Some((
-                    " AND ap.error IS NOT NULL",
-                    "an analysis_plan row with a recorded error",
-                )),
-                _ => None,
-            };
-            if let Some((filter, requirement)) = plan_filter {
-                let has_rows: bool = conn.query_row(
-                    &format!(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM analysis_plan ap JOIN package p ON p.id = ap.package_id
-                             WHERE p.name = ?1 AND p.version = ?2 AND p.ecosystem = ?3
-                               AND p.source_kind = ?4 AND p.source_uri = ?5
-                               AND p.source_precise = ?6{filter})"
-                    ),
-                    params![
-                        identity.name,
-                        identity.version,
-                        identity.ecosystem,
-                        identity.source_kind,
-                        identity.source_uri,
-                        identity.source_precise,
-                    ],
-                    |row| row.get(0),
-                )?;
-                if !has_rows {
-                    return Err(StoreError::Invariant(format!(
-                        "{} requires {requirement} for package '{}'",
-                        status.as_str(),
-                        identity.name
-                    )));
-                }
-            }
-            let allowed = matches!(
-                (current.as_str(), status),
-                ("Not_Started", AnalysisStatus::Started)
-                    | ("Started", AnalysisStatus::Complete | AnalysisStatus::Error)
-                    | ("Error", AnalysisStatus::Started)
-            );
-            if !allowed {
-                return Err(StoreError::InvalidTransition {
-                    from: current,
-                    to: status.as_str().to_string(),
-                });
-            }
-            conn.execute(
-                "UPDATE package SET status = ?1
-                     WHERE name = ?2 AND version = ?3 AND ecosystem = ?4
-                       AND source_kind = ?5 AND source_uri = ?6 AND source_precise = ?7",
-                params![
-                    status.as_str(),
-                    identity.name,
-                    identity.version,
-                    identity.ecosystem,
-                    identity.source_kind,
-                    identity.source_uri,
-                    identity.source_precise,
-                ],
-            )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -3460,5 +3499,58 @@ mod tests {
 
         let analysis = store.load().await.unwrap();
         assert_eq!(analysis.graph.node_count(), 30);
+    }
+
+    #[tokio::test]
+    async fn update_statuses_is_atomic_across_cycle_members() {
+        let (store, _dir) = open_test_store().await;
+        store.write_metadata(&test_metadata()).await.unwrap();
+        let a = test_id("a");
+        let b = test_id("b");
+        store.upsert_node(&Node::new(a.clone())).await.unwrap();
+        store.upsert_node(&Node::new(b.clone())).await.unwrap();
+        store
+            .upsert_plan_rows(&[package_plan_row(&a, PlanStatus::Complete, None)])
+            .await
+            .unwrap();
+        store
+            .update_status(&a, AnalysisStatus::Started)
+            .await
+            .unwrap();
+
+        // B is still Not_Started, so completing [A, B] must fail and roll back A.
+        let err = store
+            .update_statuses(&[a.clone(), b.clone()], AnalysisStatus::Complete)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidTransition { .. }));
+        let loaded = store.load().await.unwrap();
+        assert_eq!(
+            loaded.graph.node(&a).unwrap().status,
+            AnalysisStatus::Started
+        );
+
+        // Once B is Started too, completing [A, B] commits in one transaction.
+        store
+            .upsert_plan_rows(&[package_plan_row(&b, PlanStatus::Complete, None)])
+            .await
+            .unwrap();
+        store
+            .update_status(&b, AnalysisStatus::Started)
+            .await
+            .unwrap();
+        store
+            .update_statuses(&[a.clone(), b.clone()], AnalysisStatus::Complete)
+            .await
+            .unwrap();
+        let loaded = store.load().await.unwrap();
+        assert_eq!(
+            loaded.graph.node(&a).unwrap().status,
+            AnalysisStatus::Complete
+        );
+        assert_eq!(
+            loaded.graph.node(&b).unwrap().status,
+            AnalysisStatus::Complete
+        );
     }
 }
