@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates; remote CI on M2 and Milestone M3 remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), and WP-3.3 (sandboxed `pkg-config` resolution) are implemented and pass local gates; WP-3.4–WP-3.7 and remote CI remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -586,37 +586,54 @@ Goal (spec §21): `cpp` analyzer (CMake/Meson/Autotools/Make strategies), sandbo
 
 **Spec refs:** §7.3, §8.2.
 
-Files: `robigus/src/analyzers/cpp.rs` (+ `cpp/{cmake,meson,autotools,make}.rs`).
+Files: `robigus/src/analyzers/cpp.rs`, `robigus/src/analyzers/cpp/{cmake,meson,autotools,make}.rs`, `robigus/tests/cpp_analyzer.rs`, `robigus/tests/fixtures/cpp_{cmake,meson,autotools,make}/**`, `robigus/tests/snapshots/wp31_*.snap`.
 
 Tasks:
 
-- [ ] CMake: `find_package`, `target_link_libraries`, `pkg_check_modules`.
-- [ ] Meson: `dependency()`, `find_library`.
-- [ ] Autotools: `configure.ac` `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_CHECK_HEADERS`.
-- [ ] Make: `-l` flags, `pkg-config` invocations.
-- [ ] Output: unresolved `Requirement` edges (`PkgConfig`/`Header`/`Soname`/`Tool`/`Generic`) with `SourceScan` evidence at L2; wire the §7.3 detection markers to these strategies.
+- [x] CMake: `find_package`, `target_link_libraries` / `link_libraries` (filtering in-tree `add_library`/`add_executable` targets and deduplicating `<Pkg>::<Target>` against `find_package(<Pkg>)`), `pkg_check_modules` / `pkg_search_module`, `find_library`, `find_program`, `check_include_file*`.
+- [x] Meson: `dependency()`, `find_library` (including `has_headers`), `find_program`, `check_header` / `has_header` (linear-time `O(N)` delimiter matching).
+- [x] Autotools: `configure.ac` / `configure.in` `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_SEARCH_LIBS`, `AC_CHECK_HEADERS` / `AC_CHECK_HEADER`, `AC_CHECK_PROG*` / `AC_PATH_PROG*` including nested M4 macros (`AS_IF`, `AC_ARG_WITH`, etc.), plus standalone `configure` fallback when no `configure.ac`/`configure.in` is present.
+- [x] Make: `-l` flags (scoped to linker variable assignments and compiler/linker invocations with `\` continuation joining and local `lib*.a`/`lib*.so` target filtering), `pkg-config` / `$(PKG_CONFIG)` invocations (`GNUmakefile`, `makefile`, `Makefile`).
+- [x] Output: unresolved `Requirement` edges (`PkgConfig`/`Header`/`Soname`/`Tool`/`Generic`) with `SourceScan` evidence at L2 (`50`); wire the §7.3 detection markers to `CppAnalyzer` (`seed_roots`, `analyze`, `analyze_package`) for standalone `SystemC` roots, polyglot Cargo+C/C++ roots (including per-member virtual `[workspace]` attribution), and expanded dependency crates.
 
-Tests: per-strategy fixtures; snapshots.
+Tests: per-strategy fixtures; snapshots; `proptest` property tests; `cargo-fuzz` `cpp_scanners` target.
 
 Acceptance: every §8.2 parse target is covered by a fixture.
+
+**Status: met locally.** Tests: unit and `proptest` tests in `cpp`, 4 fixtures (`cpp_cmake`, `cpp_meson`, `cpp_autotools`, `cpp_make`) with redacted `insta` snapshots (`wp31_cpp_*.snap`) plus updated polyglot `wp24_mixed_c.snap` in `robigus/tests/fixtures_snapshots.rs`, `fuzz/fuzz_targets/cpp_scanners.rs`, and containment/monorepo/oversized/leaf-symlink/regression tests in `robigus/tests/cpp_analyzer.rs`. Not yet run in CI.
 
 ### WP-3.2 — Header scanning (S, ~1d)
 
 **Spec refs:** §8.2.
 
+Files: `robigus/src/analyzers/cpp/headers.rs`, `robigus/src/analyzers/cpp.rs` (`scan_headers`).
+
 Tasks:
 
-- [ ] Scan `#include <...>` over project sources (skip `vendor/`, `target/`); de-duplicate; emit `Header` requirements with L2 evidence.
+- [x] Scan `#include <...>` and `#include_next <...>` over C/C++/preprocessed-assembly project sources (skip `vendor/`, `target/`, `node_modules/`, `.git/`, nested separate `ProjectRoot`s, and plain `#include <...>` resolving to in-tree headers while retaining `#include_next <...>`; strip `//`, `/* ... */`, and string literals while preserving 1-based line numbers); de-duplicate; emit `Header` requirements with L2 (`45`) `SourceScan` evidence.
 
-Tests: mixed-C fixture.
+Tests: mixed-C fixture (`mixed_c` snapshot) + `header_scan_skips_vendor_target_in_tree_headers_and_handles_non_utf8_sources` in `robigus/tests/cpp_analyzer.rs` + `scan_headers` doctest.
+
+**Status: met locally.** Not yet run in CI.
 
 ### WP-3.3 — pkg-config resolution (S, ~1d)
 
 **Spec refs:** §8.2, §10.
 
+Files: `robigus/src/analyzers/cpp/pkg_config.rs`, `robigus/src/sandbox.rs`.
+
 Tasks:
 
-- [ ] Run `pkg-config --exists`/`--modversion` inside the sandbox for discovered modules (`PKG_CONFIG_PATH` pointed at fixture `.pc` files in tests); `ToolOutput` evidence; the unresolved requirement is retained regardless of resolution.
+- [x] Run `/usr/bin/pkg-config --exists`/`--modversion` inside the sandbox (`NetworkAccess::Offline`, `SourceMount::ReadOnly`, bounded per-probe timeout and 64-module cap, rejecting `.pc` suffixes, with `PKG_CONFIG_PATH` / `PKG_CONFIG_LIBDIR` allowed on `CommandSpec` exclusively for `/usr/bin/pkg-config` and translated safely into sandbox paths); record `pkg-config` in `toolchain` and `tool_invocation`; attach tier-L3 `ToolOutput` evidence (`75` when version constraint is satisfied, `70` when installed version differs; never self-certifying L4 from untrusted `.pc` files); degrade timeouts/sandbox errors to `PlanStatus::Skipped` with diagnostics; retain the unresolved requirement (`to = None`) regardless of resolution.
+
+Tests: `pkg_config_resolves_at_l3_cap_rejects_pc_suffix_and_retains_unresolved`, `pkg_config_timeout_or_sandbox_error_degrades_to_skipped_without_failing_node`, and `sandboxed_bwrap_pkg_config_resolves_fixture_pc_files` in `robigus/tests/cpp_analyzer.rs` (wired into the `ROB_REQUIRE_BWRAP=1` sandbox CI job).
+
+**Status: met locally.**
+
+**Code-review fixes (applied across WP-3.1–WP-3.3):**
+- **Panic & complexity hardening (`autotools.rs`, `meson.rs`, `cpp.rs`):** fixed 1-byte quote panics in `unquote_shell` (`PACKAGE_NAME='`), replaced quadratic `O(N²)` Meson/M4 parenthesis scans with single-pass `O(N)` precomputed delimiter tables, decoded build files with lossy UTF-8 so Latin-1 comments do not fail nodes, enforced a 5,000-finding per-package cap and 64-module `pkg-config` probe cap, and added `proptest` property tests plus `fuzz/fuzz_targets/cpp_scanners.rs`.
+- **Polyglot `Error` preservation & virtual workspaces (`expand.rs`, `cpp.rs`, `cargo/manifest.rs`):** `persist_output_with_limits` preserves prior `AnalysisStatus::Error` nodes on polyglot roots instead of resetting them to `Started` when `CppAnalyzer` succeeds; `CppAnalyzer` attributes C/C++ files inside virtual Cargo workspaces (`[workspace]`) to their nearest enclosing member crate without creating phantom `SystemC` roots; `seed_roots` and `analyze` share identical `configure.ac`/`configure.in` filtering and clean name/version validators (rejecting M4 macro calls such as `m4_esyscmd(...)`).
+- **Strategy & `pkg-config` precision (`cmake.rs`, `autotools.rs`, `make.rs`, `headers.rs`, `pkg_config.rs`, `detect.rs`, `sandbox.rs`):** added nested M4 macro scanning (`AS_IF`, `AC_ARG_WITH`, …) and legacy `configure.in` detection; eliminated Make `-l` false positives on shell utilities (`ls -la`, `grep -lr`), duplicate CMake `<Pkg>::<Target>` edges, and in-tree `#include <...>` false positives (while keeping `#include_next <...>`); rejected `.pc` module-name suffixes, scoped `PKG_CONFIG_*` env vars to `/usr/bin/pkg-config` only, capped `pkg-config` `ToolOutput` confidence at tier L3 (`75`/`70`), and degraded `pkg-config` probe timeouts/errors to `Skipped` with diagnostics. Not yet run in CI.
 
 ### WP-3.4 — Build observation (L, ~4d)
 
@@ -702,8 +719,8 @@ Tests: fixture with a known divergence between methods.
 | Unit tests | WP-1.2, WP-1.3, WP-1.4 |
 | Fixtures | WP-1.6, WP-2.4, WP-3.1 |
 | Snapshot tests (insta, redacted) | WP-2.2, WP-2.4, WP-3.1 |
-| Property tests (proptest) | WP-1.2 (dpkg), WP-1.3 (predicates) |
-| Fuzzing (cargo-fuzz, nightly) | Predicate and dpkg comparator targets configured; remote runs unverified |
+| Property tests (proptest) | WP-1.2 (dpkg), WP-1.3 (predicates), WP-3.1 (`cpp` parsers) |
+| Fuzzing (cargo-fuzz, nightly) | Predicate, dpkg comparator, and `cpp_scanners` targets configured; remote runs unverified |
 | Differential dpkg vs `dpkg --compare-versions` | WP-1.2 — implemented; skips with reason if dpkg unavailable |
 | Store: migrations, round-trip, idempotent upsert | WP-1.4 |
 | Resume / status transitions | WP-2.3, WP-2.5 |

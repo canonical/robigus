@@ -37,6 +37,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "cpp_scanners"
+path = "fuzz_targets/cpp_scanners.rs"
+test = false
+doc = false
+bench = false
+
 # Prevent this crate from interfering with the parent workspace.
 [workspace]
 members = ["."]

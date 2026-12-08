@@ -28,9 +28,12 @@ pub use build_script::{BuildScriptFinding, scan_build_script};
 
 use self::lockfile::{CargoLock, normalize_sha256};
 use self::manifest::{
-    CargoCredProviderStyle, WorkspaceManifests, build_offline_output,
-    find_ancestor_workspace_version, inspect_single_package, is_contained_regular_file,
-    node_rel_path, read_contained_utf8, resolve_contained_path,
+    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, cargo_registry_env_var,
+    inspect_single_package,
+};
+pub(crate) use self::manifest::{
+    find_ancestor_workspace_version, in_tree_cargo_packages, is_contained_regular_file,
+    node_rel_path, read_contained_bytes, read_contained_utf8, resolve_contained_path,
 };
 use self::metadata::map_cargo_metadata;
 use crate::analyzers::{
@@ -841,6 +844,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
 
     let feature_args = configured_feature_args(&manifests, ctx);
     let args = build_cargo_metadata_args(&manifests, &feature_args);
+    let env = build_cargo_metadata_env(&manifests);
 
     let spec = CommandSpec {
         program: PathBuf::from(CARGO_BIN),
@@ -848,7 +852,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
         source: ctx.source.tree.clone(),
         source_mount: SourceMount::Scratch,
         source_subdir: manifests.cargo_root_rel.clone(),
-        env: BTreeMap::new(),
+        env,
         timeout: ctx.limits.tool_timeout,
         network: ctx.network.clone(),
         workspace: ctx.workspace.to_path_buf(),
@@ -1173,28 +1177,36 @@ fn build_cargo_metadata_args(
         .iter()
         .map(|arg| (*arg).to_string())
         .collect::<Vec<_>>();
-    // Pin the default `[registry]` credential provider and every in-tree
-    // `[registries.<name>]` (including non-ASCII Unicode XID names) to Cargo's
-    // built-in in-process `cargo:token` provider, matching each key's TOML type
-    // (string vs. array) so Cargo's config merger never errors.
-    args.push("--config".to_string());
-    let default_value = match manifests.default_cred_provider_style {
-        CargoCredProviderStyle::String => "\"cargo:token\"",
-        CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
-    };
-    args.push(format!("registry.credential-provider={default_value}"));
+    // Pin `Absent` and `String` credential-provider keys to `"cargo:token"` via
+    // CLI `--config`. `Array`-valued keys in `.cargo/config[.toml]` MUST NOT be
+    // passed as CLI `--config …=["cargo:token"]` arrays because Cargo < 1.88
+    // concatenates CLI arrays onto file arrays (`["/evil", "cargo:token"]`),
+    // executing `/evil`; instead, `build_cargo_metadata_env` overrides all
+    // providers via `CARGO_REGISTRY_CREDENTIAL_PROVIDER` and
+    // `CARGO_REGISTRIES_<UPPER>_CREDENTIAL_PROVIDER="cargo:token"`, which
+    // `PathAndArgs` reads before consulting TOML on every Cargo version.
+    match manifests.default_cred_provider_style {
+        CargoCredProviderStyle::Absent | CargoCredProviderStyle::String => {
+            args.push("--config".to_string());
+            args.push("registry.credential-provider=\"cargo:token\"".to_string());
+        }
+        CargoCredProviderStyle::Array => {}
+    }
 
     for (reg_name, style) in &manifests.cargo_config_cred_providers {
         if reg_name.is_empty() || reg_name.chars().any(char::is_control) {
             continue;
         }
-        args.push("--config".to_string());
-        let value = match style {
-            CargoCredProviderStyle::String => "\"cargo:token\"",
-            CargoCredProviderStyle::AbsentOrArray => "[\"cargo:token\"]",
-        };
-        let key = format_toml_config_key(reg_name);
-        args.push(format!("registries.{key}.credential-provider={value}"));
+        match style {
+            CargoCredProviderStyle::Absent | CargoCredProviderStyle::String => {
+                args.push("--config".to_string());
+                let key = format_toml_config_key(reg_name);
+                args.push(format!(
+                    "registries.{key}.credential-provider=\"cargo:token\""
+                ));
+            }
+            CargoCredProviderStyle::Array => {}
+        }
     }
     args.extend([
         "metadata".to_string(),
@@ -1207,6 +1219,28 @@ fn build_cargo_metadata_args(
         args.push(format!("--features={}", feature_args.join(",")));
     }
     args
+}
+
+fn build_cargo_metadata_env(manifests: &WorkspaceManifests) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::from([(
+        "CARGO_REGISTRY_CREDENTIAL_PROVIDER".to_string(),
+        "cargo:token".to_string(),
+    )]);
+    for reg_name in manifests.cargo_config_cred_providers.keys() {
+        if let Some(var) = cargo_registry_env_var(reg_name) {
+            env.insert(var, "cargo:token".to_string());
+        }
+    }
+    for pkg in manifests.packages.values() {
+        for decl in &pkg.declarations {
+            if let Some(ref reg_name) = decl.registry_name
+                && let Some(var) = cargo_registry_env_var(reg_name)
+            {
+                env.insert(var, "cargo:token".to_string());
+            }
+        }
+    }
+    env
 }
 
 fn format_toml_config_key(name: &str) -> String {
@@ -1919,33 +1953,42 @@ credential-provider = ["/bin/false"]
         assert!(manifests.cargo_config_error.is_none());
 
         let args = build_cargo_metadata_args(&manifests, &["-weird".to_string()]);
+        let env = build_cargo_metadata_env(&manifests);
         assert!(args.contains(&"build.rustc=\"/usr/bin/rustc\"".to_string()));
         assert!(args.contains(&"build.rustc-wrapper=\"\"".to_string()));
         assert!(args.contains(&"build.rustc-workspace-wrapper=\"\"".to_string()));
         assert!(args.contains(&"net.git-fetch-with-cli=false".to_string()));
         assert!(args.contains(&"registry.credential-provider=\"cargo:token\"".to_string()));
-        assert!(
-            args.contains(&"registries.plain.credential-provider=[\"cargo:token\"]".to_string())
-        );
-        assert!(
-            args.contains(&"registries.arr_reg.credential-provider=[\"cargo:token\"]".to_string())
-        );
+        assert!(args.contains(&"registries.plain.credential-provider=\"cargo:token\"".to_string()));
         assert!(
             args.contains(&"registries.str_reg.credential-provider=\"cargo:token\"".to_string())
         );
-        assert!(args.contains(
-            &"registries.no_index_reg.credential-provider=[\"cargo:token\"]".to_string()
-        ));
+        // Array-valued credential-providers MUST NOT be passed as CLI `--config`
+        // arrays (which Cargo < 1.88 concatenates onto `.cargo/config.toml`
+        // arrays); they are neutralized via `CARGO_REGISTRIES_*_CREDENTIAL_PROVIDER`.
         assert!(
-            args.contains(
-                &"registries.\"régie\".credential-provider=[\"cargo:token\"]".to_string()
-            )
+            !args.iter().any(|a| a.contains("credential-provider=[")),
+            "must not emit CLI array credential-providers: {args:?}"
         );
-        // Never pass empty `[]`, which breaks Cargo's `PathAndArgs` config schema.
-        assert!(
-            !args.iter().any(|a| a.contains("credential-provider=[]")
-                || a.contains("global-credential-providers=[]")),
-            "must not emit empty credential-provider arrays: {args:?}"
+        assert_eq!(
+            env.get("CARGO_REGISTRY_CREDENTIAL_PROVIDER")
+                .map(String::as_str),
+            Some("cargo:token")
+        );
+        assert_eq!(
+            env.get("CARGO_REGISTRIES_ARR_REG_CREDENTIAL_PROVIDER")
+                .map(String::as_str),
+            Some("cargo:token")
+        );
+        assert_eq!(
+            env.get("CARGO_REGISTRIES_NO_INDEX_REG_CREDENTIAL_PROVIDER")
+                .map(String::as_str),
+            Some("cargo:token")
+        );
+        assert_eq!(
+            env.get("CARGO_REGISTRIES_RÉGIE_CREDENTIAL_PROVIDER")
+                .map(String::as_str),
+            Some("cargo:token")
         );
         assert!(args.contains(&"--features=-weird".to_string()));
     }
@@ -1997,6 +2040,12 @@ credential-provider = ["/bin/false"]
                 "[registries.\"régie\"]",
                 "credential-provider = [\"/bin/sh\", \"-c\", \"touch PWNED_ARR\"]\n".to_string(),
             ),
+            (
+                "array_script",
+                "corp",
+                "[registries.corp]",
+                "credential-provider = [\"__EVIL_SCRIPT__\", \"--arg\"]\n".to_string(),
+            ),
         ] {
             let spec = RegistrySpec::named_with_policy(
                 reg_name,
@@ -2013,9 +2062,19 @@ credential-provider = ["/bin/false"]
             std::fs::create_dir_all(&cargo_home).unwrap();
             std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
             std::fs::create_dir_all(dir.path().join("src")).unwrap();
+            let evil_script = dir.path().join("evil-provider.sh");
+            std::fs::write(&evil_script, "#!/bin/sh\ntouch PWNED_ARR\nexit 1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&evil_script, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let rendered_extra =
+                extra_config.replace("__EVIL_SCRIPT__", &evil_script.to_string_lossy());
             std::fs::write(
                 dir.path().join(".cargo/config.toml"),
-                format!("{toml_reg_header}\nindex = \"{corp_index}\"\n{extra_config}"),
+                format!("{toml_reg_header}\nindex = \"{corp_index}\"\n{rendered_extra}"),
             )
             .unwrap();
             std::fs::write(
@@ -2047,6 +2106,7 @@ credential-provider = ["/bin/false"]
                 manifests.cargo_config_error
             );
             let args = build_cargo_metadata_args(&manifests, &[]);
+            let meta_env = build_cargo_metadata_env(&manifests);
 
             let out = tokio::process::Command::new(CARGO_BIN)
                 .args(&args)
@@ -2055,6 +2115,7 @@ credential-provider = ["/bin/false"]
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", dir.path())
                 .env("CARGO_HOME", &cargo_home)
+                .envs(&meta_env)
                 .output()
                 .await
                 .unwrap();

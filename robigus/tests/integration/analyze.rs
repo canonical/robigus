@@ -1101,8 +1101,9 @@ async fn e2e_sandbox_fail_closed_exit_4_and_unsupported_trees() {
         "empty source tree failure must not leave an empty database file behind"
     );
 
-    // 3. Unshipped-ecosystem-only (`package.json`) and CMake-only (pre-WP-3.1)
-    //    trees finish with exit code 5 (`tsp_analyzer::incomplete`) and valid `check`.
+    // 3. Unshipped-ecosystem-only (`package.json`) trees finish with exit code 5
+    //    (`tsp_analyzer::incomplete`) and valid `check`, whereas standalone CMake
+    //    trees succeed via `CppAnalyzer` (WP-3.1).
     let node_only = tmp.path().join("node_only");
     std::fs::create_dir_all(&node_only).unwrap();
     std::fs::write(
@@ -1129,7 +1130,7 @@ async fn e2e_sandbox_fail_closed_exit_4_and_unsupported_trees() {
     std::fs::create_dir_all(&cmake_only).unwrap();
     std::fs::write(
         cmake_only.join("CMakeLists.txt"),
-        "cmake_minimum_required(VERSION 3.16)\nproject(only_c C)\n",
+        "cmake_minimum_required(VERSION 3.16)\nproject(only_c VERSION 0.2.0 C)\n",
     )
     .unwrap();
     let cmake_db = tmp.path().join("cmake.db");
@@ -1137,9 +1138,8 @@ async fn e2e_sandbox_fail_closed_exit_4_and_unsupported_trees() {
         .args(["--offline", "analyze"])
         .arg(&cmake_only)
         .assert()
-        .code(5)
-        .stderr(predicate::str::contains("tsp_analyzer::incomplete"))
-        .stderr(predicate::str::contains("WP-3.1"));
+        .success()
+        .stdout(predicate::str::contains("project: only_c 0.2.0"));
     cli_with_db(tmp.path(), &cmake_db)
         .arg("check")
         .assert()

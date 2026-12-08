@@ -878,14 +878,40 @@ async fn receive_listener(
         .map_err(|error| format!("cannot register proxy listener: {error}"))
 }
 
-/// Environment keys permitted from the caller. None may override the fixed
-/// sandbox paths or proxy variables, or inject a dynamic linker, shell, or
-/// Cargo configuration.
-fn allowed_env(key: &str) -> bool {
+/// Environment keys and values permitted from the caller. None may override the
+/// fixed sandbox paths or proxy variables, or inject a dynamic linker, shell,
+/// or registry token. `PKG_CONFIG_PATH` and `PKG_CONFIG_LIBDIR` are permitted
+/// exclusively for `/usr/bin/pkg-config`; `CARGO_REGISTRY_CREDENTIAL_PROVIDER`
+/// and `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` are permitted exclusively
+/// for `/usr/bin/cargo` and ONLY with the literal built-in value `"cargo:token"`.
+fn allowed_env(program: &Path, key: &str, value: &str) -> bool {
+    if value.contains('\0') {
+        return false;
+    }
+    if matches!(key, "PKG_CONFIG_PATH" | "PKG_CONFIG_LIBDIR") {
+        return program == Path::new("/usr/bin/pkg-config");
+    }
+    if key == "CARGO_REGISTRY_CREDENTIAL_PROVIDER" || is_cargo_registries_cred_provider_env_key(key)
+    {
+        return program == Path::new("/usr/bin/cargo") && value == "cargo:token";
+    }
     matches!(
         key,
         "LANG" | "LC_ALL" | "RUST_BACKTRACE" | "CARGO_NET_OFFLINE" | "SOURCE_DATE_EPOCH"
     )
+}
+
+fn is_cargo_registries_cred_provider_env_key(key: &str) -> bool {
+    let Some(mid) = key
+        .strip_prefix("CARGO_REGISTRIES_")
+        .and_then(|rest| rest.strip_suffix("_CREDENTIAL_PROVIDER"))
+    else {
+        return false;
+    };
+    !mid.is_empty()
+        && mid
+            .chars()
+            .all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn clean_relative(path: &Path) -> bool {
@@ -1000,7 +1026,7 @@ impl Sandbox for BwrapSandbox {
             ));
         }
         for (key, value) in &spec.env {
-            if !allowed_env(key) || value.contains('\0') {
+            if !allowed_env(&spec.program, key, value) {
                 return Err(SandboxError::InvalidCommand(format!(
                     "environment variable {key:?} is not allowed"
                 )));
@@ -1386,8 +1412,56 @@ mod tests {
         assert_eq!(proxy::SANDBOX_PROXY_URL, format!("http://{address}"));
         assert_ne!(CONTROL_FD, crate::sandbox_seccomp::FILTER_FD);
         for key in PROXY_ENV {
-            assert!(!allowed_env(key));
+            assert!(!allowed_env(Path::new("/bin/true"), key, "x"));
+            assert!(!allowed_env(Path::new("/usr/bin/pkg-config"), key, "x"));
         }
+        assert!(!allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "PKG_CONFIG_PATH",
+            "/source"
+        ));
+        assert!(!allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "PKG_CONFIG_LIBDIR",
+            "/source"
+        ));
+        assert!(allowed_env(
+            Path::new("/usr/bin/pkg-config"),
+            "PKG_CONFIG_PATH",
+            "/source"
+        ));
+        assert!(allowed_env(
+            Path::new("/usr/bin/pkg-config"),
+            "PKG_CONFIG_LIBDIR",
+            "/source"
+        ));
+        assert!(allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+            "cargo:token"
+        ));
+        assert!(allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "CARGO_REGISTRIES_RÉGIE_CREDENTIAL_PROVIDER",
+            "cargo:token"
+        ));
+        // Any value other than `"cargo:token"`, any `*_TOKEN` variable, or any
+        // non-cargo executable must be rejected.
+        assert!(!allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "CARGO_REGISTRIES_CORP_CREDENTIAL_PROVIDER",
+            "/bin/sh"
+        ));
+        assert!(!allowed_env(
+            Path::new("/usr/bin/cargo"),
+            "CARGO_REGISTRIES_CORP_TOKEN",
+            "secret"
+        ));
+        assert!(!allowed_env(
+            Path::new("/bin/true"),
+            "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+            "cargo:token"
+        ));
     }
 
     #[test]

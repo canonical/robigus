@@ -14,7 +14,11 @@ This directory contains integration tests, canonical project fixtures (`fixtures
 | `path_dep/` | In-tree `path = "subcrate"` normal and build dependencies with omitted vs. explicit SemVer constraints. |
 | `path_escape/` | Negative containment fixture (`path = "../../outside_crate"` and `build = "../../outside_build.rs"`), tested against materialized outside canary targets to verify lexical containment rejection, `PlanStatus::Failed`, `AnalysisStatus::Error`, and CLI exit code `5`. |
 | `vendored_crate/` | `.cargo/config.toml` source replacement + `[patch.crates-io]` referencing `vendor/mini_sys` alongside unreferenced `vendor/unused_extra` (never rooted or expanded). |
-| `mixed_c/` | Polyglot Rust + CMake/C project (`Cargo.toml`, `build.rs` with `cc` + `cmake`, `native/CMakeLists.txt` with `enable_testing()` and `find_package(ZLIB)`). |
+| `mixed_c/` | Polyglot Rust + CMake/C project (`Cargo.toml`, `build.rs` with `cc` + `cmake`, `native/CMakeLists.txt` with `enable_testing()` and `find_package(ZLIB)`, `native/shim.c` with `#include <zlib.h>`). |
+| `cpp_cmake/` | Standalone CMake C project covering `project(... VERSION ...)`, `find_package`, `pkg_check_modules`, `target_link_libraries` (with internal `add_library` filtering), and `#include <...>` header scanning. |
+| `cpp_meson/` | Standalone Meson C project covering `project(..., version: ...)`, `dependency()`, `cc.find_library(..., has_headers: ...)`, `find_program()`, and `#include <...>`. |
+| `cpp_autotools/` | Standalone Autotools C project covering `AC_INIT`, `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_CHECK_HEADERS`, and `#include <...>`. |
+| `cpp_make/` | Standalone Make C project covering `-l` link flags, `pkg-config` invocations, `#include <...>`, and a fixture `pkgconfig/zlib.pc` file for sandboxed `PKG_CONFIG_PATH` resolution. |
 
 ## Redaction Rules (`tests/common/mod.rs`)
 

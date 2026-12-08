@@ -28,7 +28,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -75,7 +75,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -122,7 +122,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -168,7 +168,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -213,7 +213,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -258,7 +258,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -278,6 +278,97 @@ expression: redacted
         "to": null
       },
       "id": 6
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "find_package(ZLIB) in CMakeLists.txt",
+            "location": {
+              "end_line": 4,
+              "path": "native/CMakeLists.txt",
+              "start_line": 4
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "mixed-c-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "generic",
+          "name": "ZLIB",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 7
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "#include <zlib.h>",
+            "location": {
+              "end_line": 2,
+              "path": "native/shim.c",
+              "start_line": 2
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "rust",
+          "name": "mixed-c-demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
+          },
+          "version": {
+            "SemVer": "0.1.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "header",
+          "name": "zlib.h",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 8
     }
   ],
   "invocations": [],
@@ -327,7 +418,7 @@ expression: redacted
     "project_version": "0.1.0",
     "robigus_version": "<VER>",
     "sandbox_mode": "offline",
-    "source_digest": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72",
+    "source_digest": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8",
     "source_kind": "path",
     "source_uri": "<TMP>",
     "toolchain": {},
@@ -348,7 +439,7 @@ expression: redacted
                 "path": "<TMP>"
               }
             },
-            "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+            "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
           },
           "version": {
             "SemVer": "0.1.0"
@@ -410,9 +501,9 @@ expression: redacted
         "analyzer": "cpp",
         "attempts": 1,
         "build_system": "cmake",
-        "detail": "cpp analyzer lands in WP-3.1",
+        "detail": null,
         "error": null,
-        "status": "Skipped",
+        "status": "Complete",
         "strategy": "manifest",
         "subject": {
           "root": ""
@@ -440,7 +531,7 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+              "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
             },
             "version": {
               "SemVer": "0.1.0"
@@ -470,7 +561,7 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+              "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
             },
             "version": {
               "SemVer": "0.1.0"
@@ -500,7 +591,67 @@ expression: redacted
                   "path": "<TMP>"
                 }
               },
-              "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+              "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 7,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "mixed-c-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
+            },
+            "version": {
+              "SemVer": "0.1.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 8,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 1,
+        "build_system": "cmake",
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "rust",
+            "name": "mixed-c-demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
             },
             "version": {
               "SemVer": "0.1.0"
@@ -521,7 +672,7 @@ expression: redacted
             "path": "<TMP>"
           }
         },
-        "precise": "0a0ad4a0c00ad96f265aa68495925a850e721b721dd3bfabca652d8aaa56fe72"
+        "precise": "d9c7423cda23188ef7490e5fb107a7e769db68fd7e0a59b0ea2d18d7d7675db8"
       },
       "version": {
         "SemVer": "0.1.0"

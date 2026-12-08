@@ -371,8 +371,8 @@ pub enum IncompleteReason {
         packages: Vec<String>,
     },
     /// Every detected analyzer for the project is unimplemented/unsupported
-    /// (for example a C/C++-only project before WP-3.1), leaving no analyzed
-    /// packages.
+    /// (for example a Python-, Go-, or Node-only project in v1), leaving no
+    /// analyzed packages.
     UnsupportedAnalyzers {
         /// Descriptions of the skipped analyzers.
         analyzers: Vec<String>,

@@ -8,6 +8,7 @@
 //! recorded for an `Error` node (spec §5.1, §22.19).
 
 pub mod cargo;
+pub mod cpp;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,6 +21,7 @@ pub use cargo::{
     BuildScriptFinding, DependencyFetchPolicy, ResolvedDependencySource, acquire_dependency,
     acquire_dependency_with_policy, scan_build_script,
 };
+pub use cpp::{CppFinding, fuzz_cpp_parsers, scan_headers};
 
 use crate::credentials::CredentialSource;
 use crate::error::StoreError;

@@ -12,7 +12,7 @@ use robigus::fetch::fetch_path;
 use robigus::model::{Ecosystem, PackageVersion};
 use robigus::registry::{IndexUrlPolicy, RegistrySpec};
 use robigus::{
-    AnalysisMetadata, AnalysisStatus, AnalysisStrategy, AnalyzerId, Cache, Confidence,
+    AnalysisMetadata, AnalysisStatus, AnalysisStrategy, AnalyzerId, BuildSystem, Cache, Confidence,
     Configuration, DependencyFetchPolicy, DependencyKind, Edge, Evidence, EvidenceMethod,
     ExpandConfig, Node, PackageId, PlanRow, PlanStatus, PlanSubject, Predicate, Requirement,
     RequirementKind, SourceId, SourceKind, Store, expand,
@@ -35,8 +35,8 @@ fn build_crate_with_build_script(
             ("Cargo.toml", cargo_toml.as_bytes()),
             ("src/lib.rs", b"pub fn sys() {}\n"),
             ("build.rs", build_rs.as_bytes()),
-            // Polyglot CMakeLists.txt inside the crate: `CppAnalyzer` is still
-            // `Unsupported` in M2 and must be recorded as `Skipped`, not `Failed`.
+            // Polyglot CMakeLists.txt inside the crate: `CppAnalyzer` runs
+            // alongside `CargoAnalyzer` on the expanded dependency package.
             ("CMakeLists.txt", b"cmake_minimum_required(VERSION 3.16)\n"),
         ] {
             let mut header = tar::Header::new_gnu();
@@ -299,11 +299,12 @@ async fn expand_acquires_registry_dependency_scans_build_script_merges_edges_and
     assert_eq!(merged_links.confidence.value(), 50);
     assert_eq!(merged_links.evidence.len(), 2);
 
-    // `CMakeLists.txt` inside `zlibsys` produced a `Skipped` Cpp plan row, not `Failed`.
+    // `CMakeLists.txt` inside `zlibsys` was analyzed by `CppAnalyzer` and marked `Complete`.
     let plans = store.plan_rows().await.unwrap();
     assert!(plans.iter().any(|r| {
         r.analyzer == AnalyzerId::Cpp
-            && r.status == PlanStatus::Skipped
+            && r.build_system == Some(BuildSystem::Cmake)
+            && r.status == PlanStatus::Complete
             && matches!(&r.subject, PlanSubject::Package(id) if id == &dep_id)
     }));
 }

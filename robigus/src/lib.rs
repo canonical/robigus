@@ -34,8 +34,8 @@ pub mod store;
 
 pub use analyzers::{
     AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, BuildScriptFinding,
-    DependencyFetchPolicy, ExpansionTask, NetworkMode, ResolvedDependencySource,
-    acquire_dependency, acquire_dependency_with_policy, scan_build_script,
+    CppFinding, DependencyFetchPolicy, ExpansionTask, NetworkMode, ResolvedDependencySource,
+    acquire_dependency, acquire_dependency_with_policy, scan_build_script, scan_headers,
 };
 pub use credentials::CredentialSource;
 pub use detect::{

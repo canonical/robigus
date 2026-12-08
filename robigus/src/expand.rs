@@ -1727,7 +1727,16 @@ async fn expand_with_workspace(
         }
     }
 
-    // Update final metadata (toolchain & network_mode).
+    // Update final metadata (toolchain, network_mode, and non-Cargo single-root
+    // project identity when detection had no Cargo manifest).
+    if !resumed && detection.characteristics.name.is_none() {
+        let current = config.store.load().await?;
+        let mut roots_iter = current.graph.roots().iter();
+        if let (Some(only_root), None) = (roots_iter.next(), roots_iter.next()) {
+            metadata.project_name = only_root.name.clone();
+            metadata.project_version = only_root.version.to_string();
+        }
+    }
     metadata.toolchain = toolchain;
     metadata.network_mode = network_mode_str.to_string();
     config.store.write_metadata(&metadata).await?;
@@ -2068,17 +2077,27 @@ async fn persist_output_with_limits(
             store.upsert_plan_rows(&[fallback]).await?;
         }
 
-        store
-            .update_status(&pkg_id, AnalysisStatus::Started)
-            .await?;
-
         let has_failed = output.plan.iter().any(|r| {
             matches!(&r.subject, PlanSubject::Package(id) if id == &pkg_id)
                 && r.status == PlanStatus::Failed
                 && r.error.is_some()
         });
+
+        // If an earlier analyzer on the same polyglot root already marked
+        // `pkg_id` as `Error`, preserve that `Error` state rather than
+        // resetting it to `Started` when a subsequent analyzer succeeds.
+        if error_nodes.contains(&pkg_id) {
+            locally_analyzed_ok.remove(&pkg_id);
+            continue;
+        }
+
+        store
+            .update_status(&pkg_id, AnalysisStatus::Started)
+            .await?;
+
         if has_failed {
             store.update_status(&pkg_id, AnalysisStatus::Error).await?;
+            locally_analyzed_ok.remove(&pkg_id);
             error_nodes.insert(pkg_id);
         } else {
             locally_analyzed_ok.insert(pkg_id);
@@ -3204,18 +3223,24 @@ mod tests {
         assert!(store.check().await.unwrap().is_ok());
     }
 
-    /// Regression (M5): a C/C++-only project whose detected analyzers are all
-    /// `Unsupported` reports `IncompleteReason::UnsupportedAnalyzers` instead
-    /// of claiming complete success with 0 nodes.
+    /// Regression (M5): an unshipped-ecosystem-only project (`pyproject.toml`)
+    /// whose detected analyzers are all unimplemented reports
+    /// `IncompleteReason::UnsupportedAnalyzers` instead of claiming complete
+    /// success with 0 nodes, while a standalone CMake project succeeds via
+    /// `CppAnalyzer`.
     #[tokio::test]
     async fn unsupported_only_project_reports_incomplete_instead_of_empty_success() {
         let tmp = tempfile::tempdir().unwrap();
-        let proj = tmp.path().join("cmake-only");
+        let proj = tmp.path().join("py-only");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("CMakeLists.txt"), "project(demo C)\n").unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
 
         let fetched = fetch_path(&proj).await.unwrap();
-        let store = Store::open(&tmp.path().join("cmake.db")).await.unwrap();
+        let store = Store::open(&tmp.path().join("py.db")).await.unwrap();
         let cfg = ExpandConfig::new(store.clone(), Cache::new(tmp.path().join("cache")));
 
         let report = expand(&fetched, cfg).await.unwrap();
@@ -3233,6 +3258,32 @@ mod tests {
             RobigusError::Incomplete(_)
         ));
         assert!(store.check().await.unwrap().is_ok());
+
+        // Standalone CMake project now completes cleanly with 1 SystemC root node.
+        let cmake_proj = tmp.path().join("cmake-only");
+        std::fs::create_dir_all(&cmake_proj).unwrap();
+        std::fs::write(
+            cmake_proj.join("CMakeLists.txt"),
+            "project(demo_c VERSION 1.2.0 C)\n",
+        )
+        .unwrap();
+        let cmake_fetched = fetch_path(&cmake_proj).await.unwrap();
+        let cmake_store = Store::open(&tmp.path().join("cmake.db")).await.unwrap();
+        let cmake_report = expand(
+            &cmake_fetched,
+            ExpandConfig::new(cmake_store.clone(), Cache::new(tmp.path().join("cache2"))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            cmake_report.is_complete(),
+            "{:?}",
+            cmake_report.incomplete_reasons
+        );
+        assert_eq!(cmake_report.analysis.metadata.project_name, "demo_c");
+        assert_eq!(cmake_report.analysis.metadata.project_version, "1.2.0");
+        assert_eq!(cmake_report.analysis.graph.node_count(), 1);
+        assert!(cmake_store.check().await.unwrap().is_ok());
     }
 
     /// Regression (M3): `derive_persistent_workspace` places logs alongside the
@@ -3387,7 +3438,7 @@ mod tests {
             .collect();
         assert_eq!(cpp_root_rows.len(), 1, "{cpp_root_rows:#?}");
         assert_eq!(cpp_root_rows[0].build_system, Some(BuildSystem::Cmake));
-        assert_eq!(cpp_root_rows[0].status, PlanStatus::Skipped);
+        assert_eq!(cpp_root_rows[0].status, PlanStatus::Complete);
     }
 
     struct NoopSandbox;
