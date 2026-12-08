@@ -918,7 +918,8 @@ impl ProjectAnalyzer for CargoAnalyzer {
     }
 }
 
-/// The C/C++ analyzer (spec §8.2; implementation lands in WP-3.1).
+/// The C/C++ analyzer (spec §8.2; CMake, Meson, Autotools, Make, header
+/// scanning, and sandboxed `pkg-config` resolution).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CppAnalyzer;
 
@@ -932,13 +933,26 @@ impl ProjectAnalyzer for CppAnalyzer {
         analyzer_confidence(tree, AnalyzerId::Cpp)
     }
 
+    async fn seed_roots(
+        &self,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<Vec<crate::model::Node>, crate::error::AnalyzerError> {
+        crate::analyzers::cpp::seed_roots(ctx).await
+    }
+
     async fn analyze(
         &self,
-        _ctx: &crate::analyzers::AnalysisContext<'_>,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
     ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError> {
-        Err(crate::error::AnalyzerError::Unsupported(
-            "cpp analyzer lands in WP-3.1".to_string(),
-        ))
+        crate::analyzers::cpp::analyze(ctx).await
+    }
+
+    async fn analyze_package(
+        &self,
+        package: &crate::model::PackageId,
+        ctx: &crate::analyzers::AnalysisContext<'_>,
+    ) -> Result<crate::analyzers::AnalyzerOutput, crate::error::AnalyzerError> {
+        crate::analyzers::cpp::analyze_package(package, ctx).await
     }
 }
 

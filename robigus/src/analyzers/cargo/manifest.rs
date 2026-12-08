@@ -48,7 +48,7 @@ const MEMBER_GLOB: glob::MatchOptions = glob::MatchOptions {
 /// escaping symlink followed by `..` (`escape_link/..`) cannot cancel out
 /// lexically. Returns the normalized tree-relative path (empty for the tree
 /// root itself).
-pub(super) fn resolve_contained_path(
+pub(crate) fn resolve_contained_path(
     canonical_tree_root: &Path,
     base_rel: &Path,
     raw: &Path,
@@ -148,7 +148,7 @@ fn resolve_contained_path_with_display(
 
 /// Converts a tree-relative directory (`""` for top level) to the non-empty
 /// [`Node::path`] form accepted by the store (`"."` for top level).
-pub(super) fn node_rel_path(rel_dir: &Path) -> PathBuf {
+pub(crate) fn node_rel_path(rel_dir: &Path) -> PathBuf {
     if rel_dir.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -163,7 +163,7 @@ pub(super) fn node_rel_path(rel_dir: &Path) -> PathBuf {
 /// so escaping directories and symlinks are rejected, while the leaf stays
 /// unexpanded so [`read_contained_utf8`] / `openat(O_NOFOLLOW)` can refuse any
 /// leaf symlink (even intra-tree) uniformly.
-pub(super) fn resolve_contained_file_path(
+pub(crate) fn resolve_contained_file_path(
     canonical_tree_root: &Path,
     base_rel: &Path,
     raw_rel: &Path,
@@ -205,20 +205,30 @@ pub(super) fn resolve_contained_file_path(
 /// below; the non-Linux fallback checks components lexically and verifies the
 /// opened file through its file descriptor, which closes the leaf-symlink
 /// race but cannot make opening a FIFO non-blocking.
-pub(super) fn read_contained_utf8(
+pub(crate) fn read_contained_utf8(
     canonical_tree_root: &Path,
     base_rel: &Path,
     raw_rel: &Path,
     max_bytes: u64,
 ) -> Result<String, String> {
+    let bytes = read_contained_bytes(canonical_tree_root, base_rel, raw_rel, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())
+}
+
+pub(crate) fn read_contained_bytes(
+    canonical_tree_root: &Path,
+    base_rel: &Path,
+    raw_rel: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
     let rel_file = resolve_contained_file_path(canonical_tree_root, base_rel, raw_rel)?;
-    open_and_read_regular_utf8(canonical_tree_root, &rel_file, max_bytes)
+    open_and_read_regular_bytes(canonical_tree_root, &rel_file, max_bytes)
 }
 
 /// True when `rel_path` (under `canonical_tree_root`) is a contained,
 /// non-symlink regular file, verified without blocking or following a leaf
 /// symlink.
-pub(super) fn is_contained_regular_file(canonical_tree_root: &Path, rel_path: &Path) -> bool {
+pub(crate) fn is_contained_regular_file(canonical_tree_root: &Path, rel_path: &Path) -> bool {
     let Ok(clean) = resolve_contained_file_path(canonical_tree_root, Path::new(""), rel_path)
     else {
         return false;
@@ -227,11 +237,11 @@ pub(super) fn is_contained_regular_file(canonical_tree_root: &Path, rel_path: &P
 }
 
 #[cfg(target_os = "linux")]
-fn open_and_read_regular_utf8(
+fn open_and_read_regular_bytes(
     canonical_tree_root: &Path,
     clean_rel: &Path,
     max_bytes: u64,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
     use rustix::io::Errno;
 
@@ -297,7 +307,7 @@ fn open_and_read_regular_utf8(
     if bytes.len() as u64 > max_bytes {
         return Err(format!("file exceeds {max_bytes}-byte limit while reading"));
     }
-    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())
+    Ok(bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -343,11 +353,11 @@ fn check_regular_file_nofollow(canonical_tree_root: &Path, clean_rel: &Path) -> 
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open_and_read_regular_utf8(
+fn open_and_read_regular_bytes(
     canonical_tree_root: &Path,
     clean_rel: &Path,
     max_bytes: u64,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let mut probe = canonical_tree_root.to_path_buf();
     for component in clean_rel.components() {
         let Component::Normal(name) = component else {
@@ -383,7 +393,7 @@ fn open_and_read_regular_utf8(
     if bytes.len() as u64 > max_bytes {
         return Err(format!("file exceeds {max_bytes}-byte limit while reading"));
     }
-    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".to_string())
+    Ok(bytes)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2174,7 +2184,7 @@ pub(super) fn find_ancestor_workspace_doc(
 
 /// Resolves `[workspace.package] version` from the nearest enclosing
 /// `[workspace]` `Cargo.toml` above `pkg_rel_dir`.
-pub(super) fn find_ancestor_workspace_version(
+pub(crate) fn find_ancestor_workspace_version(
     canonical_tree_root: &Path,
     pkg_rel_dir: &Path,
     pkg_doc: &toml_edit::Document<String>,
@@ -2406,6 +2416,7 @@ fn is_forbidden_cargo_env_key(key: &str) -> bool {
         || upper.starts_with("CARGO")
         || upper.starts_with("SSL_")
         || upper.starts_with("GIT_")
+        || upper.starts_with("PKG_CONFIG")
         || upper.contains("PROXY")
         || matches!(
             upper.as_str(),

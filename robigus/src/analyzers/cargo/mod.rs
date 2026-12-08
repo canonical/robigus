@@ -28,9 +28,11 @@ pub use build_script::{BuildScriptFinding, scan_build_script};
 
 use self::lockfile::{CargoLock, normalize_sha256};
 use self::manifest::{
-    CargoCredProviderStyle, WorkspaceManifests, build_offline_output,
-    find_ancestor_workspace_version, inspect_single_package, is_contained_regular_file,
-    node_rel_path, read_contained_utf8, resolve_contained_path,
+    CargoCredProviderStyle, WorkspaceManifests, build_offline_output, inspect_single_package,
+};
+pub(crate) use self::manifest::{
+    find_ancestor_workspace_version, is_contained_regular_file, node_rel_path,
+    read_contained_bytes, read_contained_utf8, resolve_contained_file_path, resolve_contained_path,
 };
 use self::metadata::map_cargo_metadata;
 use crate::analyzers::{

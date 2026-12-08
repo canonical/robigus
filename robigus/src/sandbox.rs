@@ -884,7 +884,13 @@ async fn receive_listener(
 fn allowed_env(key: &str) -> bool {
     matches!(
         key,
-        "LANG" | "LC_ALL" | "RUST_BACKTRACE" | "CARGO_NET_OFFLINE" | "SOURCE_DATE_EPOCH"
+        "LANG"
+            | "LC_ALL"
+            | "RUST_BACKTRACE"
+            | "CARGO_NET_OFFLINE"
+            | "SOURCE_DATE_EPOCH"
+            | "PKG_CONFIG_PATH"
+            | "PKG_CONFIG_LIBDIR"
     )
 }
 

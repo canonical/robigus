@@ -286,10 +286,35 @@ async fn fixture_mixed_c_polyglot_snapshot() {
     );
 
     let (redacted, report) = run_offline_fixture_snapshot("mixed_c", true).await;
-    // Cargo succeeds while `CppAnalyzer` transitions its detected CMake root
-    // plan row to `Skipped` until WP-3.1.
+    // Both `CargoAnalyzer` and `CppAnalyzer` complete cleanly on the polyglot
+    // root, discovering `ZLIB` (`native/CMakeLists.txt`) and `zlib.h`
+    // (`native/shim.c`) alongside `build.rs` findings.
     assert!(report.is_complete());
+    assert!(report.analysis.graph.unresolved().iter().any(|e| {
+        e.requirement.kind == robigus::RequirementKind::Generic && e.requirement.name == "ZLIB"
+    }));
+    assert!(report.analysis.graph.unresolved().iter().any(|e| {
+        e.requirement.kind == robigus::RequirementKind::Header && e.requirement.name == "zlib.h"
+    }));
     assert_fixture_json_snapshot!("wp24_mixed_c", redacted);
+}
+
+#[tokio::test]
+async fn fixture_cpp_strategies_snapshots() {
+    for (fixture, snap_name) in [
+        ("cpp_cmake", "wp31_cpp_cmake"),
+        ("cpp_meson", "wp31_cpp_meson"),
+        ("cpp_autotools", "wp31_cpp_autotools"),
+        ("cpp_make", "wp31_cpp_make"),
+    ] {
+        let (redacted, report) = run_offline_fixture_snapshot(fixture, true).await;
+        assert!(
+            report.is_complete(),
+            "{fixture}: expected complete report, got {:?}",
+            report.incomplete_reasons
+        );
+        assert_fixture_json_snapshot!(snap_name, redacted);
+    }
 }
 
 /// Root-only Cargo analyzer wrapper for the offline git-dependency fixture
@@ -740,6 +765,17 @@ fn fixture_directory_tree_has_no_stray_or_untracked_files() {
         "build_script_cc/build.rs",
         "build_script_cc/native/shim.c",
         "build_script_cc/src/lib.rs",
+        "cpp_autotools/configure.ac",
+        "cpp_autotools/src/main.c",
+        "cpp_cmake/CMakeLists.txt",
+        "cpp_cmake/src/internal.c",
+        "cpp_cmake/src/internal.h",
+        "cpp_cmake/src/main.c",
+        "cpp_make/Makefile",
+        "cpp_make/pkgconfig/zlib.pc",
+        "cpp_make/src/main.c",
+        "cpp_meson/meson.build",
+        "cpp_meson/src/lib.c",
         "feature_gated/Cargo.toml",
         "feature_gated/src/lib.rs",
         "git_dep/Cargo.lock",

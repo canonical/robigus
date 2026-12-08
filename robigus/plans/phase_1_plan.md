@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates; remote CI on M2 and Milestone M3 remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), and WP-3.3 (sandboxed `pkg-config` resolution) are implemented and pass local gates; WP-3.4–WP-3.7 and remote CI remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -586,37 +586,49 @@ Goal (spec §21): `cpp` analyzer (CMake/Meson/Autotools/Make strategies), sandbo
 
 **Spec refs:** §7.3, §8.2.
 
-Files: `robigus/src/analyzers/cpp.rs` (+ `cpp/{cmake,meson,autotools,make}.rs`).
+Files: `robigus/src/analyzers/cpp.rs`, `robigus/src/analyzers/cpp/{cmake,meson,autotools,make}.rs`, `robigus/tests/cpp_analyzer.rs`, `robigus/tests/fixtures/cpp_{cmake,meson,autotools,make}/**`, `robigus/tests/snapshots/wp31_*.snap`.
 
 Tasks:
 
-- [ ] CMake: `find_package`, `target_link_libraries`, `pkg_check_modules`.
-- [ ] Meson: `dependency()`, `find_library`.
-- [ ] Autotools: `configure.ac` `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_CHECK_HEADERS`.
-- [ ] Make: `-l` flags, `pkg-config` invocations.
-- [ ] Output: unresolved `Requirement` edges (`PkgConfig`/`Header`/`Soname`/`Tool`/`Generic`) with `SourceScan` evidence at L2; wire the §7.3 detection markers to these strategies.
+- [x] CMake: `find_package`, `target_link_libraries` / `link_libraries` (filtering in-tree `add_library`/`add_executable` targets), `pkg_check_modules` / `pkg_search_module`, `find_library`, `find_program`, `check_include_file*`.
+- [x] Meson: `dependency()`, `find_library` (including `has_headers`), `find_program`, `check_header` / `has_header`.
+- [x] Autotools: `configure.ac` `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_SEARCH_LIBS`, `AC_CHECK_HEADERS` / `AC_CHECK_HEADER`, `AC_CHECK_PROG*` / `AC_PATH_PROG*` (plus standalone `configure` fallback when no `configure.ac` is present).
+- [x] Make: `-l` flags (with `\` continuation joining and local `lib*.a`/`lib*.so` target filtering), `pkg-config` / `$(PKG_CONFIG)` invocations (`GNUmakefile`, `makefile`, `Makefile`).
+- [x] Output: unresolved `Requirement` edges (`PkgConfig`/`Header`/`Soname`/`Tool`/`Generic`) with `SourceScan` evidence at L2 (`50`); wire the §7.3 detection markers to `CppAnalyzer` (`seed_roots`, `analyze`, `analyze_package`) for standalone `SystemC` roots, polyglot Cargo+C/C++ roots, and expanded dependency crates.
 
 Tests: per-strategy fixtures; snapshots.
 
 Acceptance: every §8.2 parse target is covered by a fixture.
 
+**Status: met locally.** Tests: unit tests in `cpp::{cmake,meson,autotools,make}`, 4 new fixtures (`cpp_cmake`, `cpp_meson`, `cpp_autotools`, `cpp_make`) with redacted `insta` snapshots (`wp31_cpp_*.snap`) plus updated polyglot `wp24_mixed_c.snap` in `robigus/tests/fixtures_snapshots.rs`, and containment/monorepo/oversized/leaf-symlink tests in `robigus/tests/cpp_analyzer.rs`. Not yet run in CI.
+
 ### WP-3.2 — Header scanning (S, ~1d)
 
 **Spec refs:** §8.2.
 
+Files: `robigus/src/analyzers/cpp/headers.rs`, `robigus/src/analyzers/cpp.rs` (`scan_headers`).
+
 Tasks:
 
-- [ ] Scan `#include <...>` over project sources (skip `vendor/`, `target/`); de-duplicate; emit `Header` requirements with L2 evidence.
+- [x] Scan `#include <...>` and `#include_next <...>` over C/C++/preprocessed-assembly project sources (skip `vendor/`, `target/`, `node_modules/`, `.git/`, and nested separate `ProjectRoot`s; strip `//`, `/* ... */`, and string literals while preserving 1-based line numbers); de-duplicate; emit `Header` requirements with L2 (`45`) `SourceScan` evidence.
 
-Tests: mixed-C fixture.
+Tests: mixed-C fixture (`mixed_c` snapshot) + `header_scan_skips_vendor_target_and_handles_non_utf8_sources` in `robigus/tests/cpp_analyzer.rs` + `scan_headers` doctest.
+
+**Status: met locally.** Not yet run in CI.
 
 ### WP-3.3 — pkg-config resolution (S, ~1d)
 
 **Spec refs:** §8.2, §10.
 
+Files: `robigus/src/analyzers/cpp/pkg_config.rs`, `robigus/src/sandbox.rs`.
+
 Tasks:
 
-- [ ] Run `pkg-config --exists`/`--modversion` inside the sandbox for discovered modules (`PKG_CONFIG_PATH` pointed at fixture `.pc` files in tests); `ToolOutput` evidence; the unresolved requirement is retained regardless of resolution.
+- [x] Run `/usr/bin/pkg-config --exists`/`--modversion` inside the sandbox (`NetworkAccess::Offline`, `SourceMount::ReadOnly`) for discovered `PkgConfig` modules (`PKG_CONFIG_PATH` / `PKG_CONFIG_LIBDIR` translated safely into sandbox paths and pointed at fixture `.pc` files in tests); record `pkg-config` in `toolchain` and `tool_invocation`; attach `ToolOutput` evidence (`80` L4 when cross-validating `SourceScan` with satisfied version constraint, `75` L3 when installed version differs); retain the unresolved requirement (`to = None`) regardless of resolution.
+
+Tests: `pkg_config_resolves_fixture_pc_files_and_retains_unresolved_requirements` and `sandboxed_bwrap_pkg_config_resolves_fixture_pc_files` in `robigus/tests/cpp_analyzer.rs` (wired into the `ROB_REQUIRE_BWRAP=1` sandbox CI job).
+
+**Status: met locally.** Not yet run in CI.
 
 ### WP-3.4 — Build observation (L, ~4d)
 

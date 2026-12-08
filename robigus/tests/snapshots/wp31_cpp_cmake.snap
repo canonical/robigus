@@ -1,0 +1,587 @@
+---
+source: robigus/tests/fixtures_snapshots.rs
+expression: redacted
+---
+{
+  "edges": [
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "target_link_libraries(OpenSSL::SSL) imported target in CMakeLists.txt",
+            "location": {
+              "end_line": 17,
+              "path": "CMakeLists.txt",
+              "start_line": 10
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "generic",
+          "name": "OpenSSL",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 1
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "find_package(OpenSSL) in CMakeLists.txt",
+            "location": {
+              "end_line": 5,
+              "path": "CMakeLists.txt",
+              "start_line": 5
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "generic",
+          "name": "OpenSSL",
+          "version_req": {
+            "Debian": {
+              "op": "Ge",
+              "target_version": "3.0"
+            }
+          }
+        },
+        "to": null
+      },
+      "id": 2
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "#include <openssl/ssl.h>",
+            "location": {
+              "end_line": 2,
+              "path": "src/main.c",
+              "start_line": 2
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "header",
+          "name": "openssl/ssl.h",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 3
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "#include <stdint.h>",
+            "location": {
+              "end_line": 2,
+              "path": "src/internal.c",
+              "start_line": 2
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "header",
+          "name": "stdint.h",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 4
+    },
+    {
+      "edge": {
+        "confidence": 45,
+        "evidence": [
+          {
+            "confidence": 45,
+            "detail": "#include <zlib.h>",
+            "location": {
+              "end_line": 3,
+              "path": "src/main.c",
+              "start_line": 3
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "header",
+          "name": "zlib.h",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 5
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "pkg_check_modules(zlib) in CMakeLists.txt",
+            "location": {
+              "end_line": 6,
+              "path": "CMakeLists.txt",
+              "start_line": 6
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "normal",
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "pkg_config",
+          "name": "zlib",
+          "version_req": {
+            "Debian": {
+              "op": "Ge",
+              "target_version": "1.2.11"
+            }
+          }
+        },
+        "to": null
+      },
+      "id": 6
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "target_link_libraries(m) in CMakeLists.txt",
+            "location": {
+              "end_line": 17,
+              "path": "CMakeLists.txt",
+              "start_line": 10
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "normal"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "soname",
+          "name": "m",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 7
+    },
+    {
+      "edge": {
+        "confidence": 50,
+        "evidence": [
+          {
+            "confidence": 50,
+            "detail": "find_package(PkgConfig) in CMakeLists.txt",
+            "location": {
+              "end_line": 4,
+              "path": "CMakeLists.txt",
+              "start_line": 4
+            },
+            "method": "source_scan"
+          }
+        ],
+        "from": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "kinds": [
+          "build"
+        ],
+        "predicate": {
+          "Atom": "True"
+        },
+        "requirement": {
+          "kind": "tool",
+          "name": "pkg-config",
+          "version_req": null
+        },
+        "to": null
+      },
+      "id": 8
+    }
+  ],
+  "invocations": [],
+  "metadata": {
+    "configuration": {
+      "arches": [
+        {
+          "Ubuntu": "amd64"
+        },
+        {
+          "Ubuntu": "amd64v3"
+        },
+        {
+          "Ubuntu": "arm64"
+        },
+        {
+          "Ubuntu": "armhf"
+        },
+        {
+          "Ubuntu": "ppc64el"
+        },
+        {
+          "Ubuntu": "riscv64"
+        },
+        {
+          "Ubuntu": "s390x"
+        }
+      ],
+      "build_profiles": [],
+      "env": {},
+      "features": {},
+      "platform": "linux",
+      "series": null,
+      "target_cfg": {
+        "target_env": "gnu",
+        "target_family": "unix",
+        "target_os": "linux",
+        "target_vendor": "unknown"
+      }
+    },
+    "created_at": "<TIME>",
+    "network_mode": "offline",
+    "options": {
+      "jobs": 1
+    },
+    "project_name": "cpp_cmake_demo",
+    "project_version": "1.3.0",
+    "robigus_version": "<VER>",
+    "sandbox_mode": "offline",
+    "source_digest": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9",
+    "source_kind": "path",
+    "source_uri": "<TMP>",
+    "toolchain": {},
+    "updated_at": "<TIME>"
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "node": {
+        "active_features": [],
+        "conflicts": [],
+        "id": {
+          "ecosystem": "system_c",
+          "name": "cpp_cmake_demo",
+          "source_id": {
+            "kind": {
+              "Path": {
+                "path": "<TMP>"
+              }
+            },
+            "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+          },
+          "version": {
+            "Opaque": "1.3.0"
+          }
+        },
+        "path": ".",
+        "provides": [],
+        "status": "Complete",
+        "targets": []
+      }
+    }
+  ],
+  "plans": [
+    {
+      "id": 1,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 1,
+        "build_system": "cmake",
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "root": ""
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 2,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 1,
+        "build_system": null,
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "system_c",
+            "name": "cpp_cmake_demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+            },
+            "version": {
+              "Opaque": "1.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 3,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 1,
+        "build_system": "cmake",
+        "detail": null,
+        "error": null,
+        "status": "Complete",
+        "strategy": "manifest",
+        "subject": {
+          "package": {
+            "ecosystem": "system_c",
+            "name": "cpp_cmake_demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+            },
+            "version": {
+              "Opaque": "1.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    },
+    {
+      "id": 4,
+      "row": {
+        "analyzer": "cpp",
+        "attempts": 0,
+        "build_system": null,
+        "detail": "offline mode: pkg-config introspection skipped",
+        "error": null,
+        "status": "Skipped",
+        "strategy": "tool_introspection",
+        "subject": {
+          "package": {
+            "ecosystem": "system_c",
+            "name": "cpp_cmake_demo",
+            "source_id": {
+              "kind": {
+                "Path": {
+                  "path": "<TMP>"
+                }
+              },
+              "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+            },
+            "version": {
+              "Opaque": "1.3.0"
+            }
+          }
+        }
+      },
+      "updated_at": "<TIME>"
+    }
+  ],
+  "roots": [
+    {
+      "ecosystem": "system_c",
+      "name": "cpp_cmake_demo",
+      "source_id": {
+        "kind": {
+          "Path": {
+            "path": "<TMP>"
+          }
+        },
+        "precise": "323b59aceaa7ed5b02f838be547dbc5510509f472e31f54a273cc32132933ab9"
+      },
+      "version": {
+        "Opaque": "1.3.0"
+      }
+    }
+  ]
+}
