@@ -645,6 +645,10 @@ fn config_rejects_unknown_fields_and_invalid_limits() {
         "[limits.extraction]\nmax_entries = 0\n",
         "[limits.extraction]\nmax_total_size = 0\n",
         "[limits.git]\ntimeout = 0\n",
+        "[limits.sandbox]\nmemory_max = 1024\n",
+        "[limits.sandbox]\npids_max = 2\n",
+        "[limits.sandbox]\ncpu_quota_percent = 0\n",
+        "[limits.sandbox]\nmax_open_files = 8\n",
     ] {
         fs::write(&config, contents).expect("invalid config fixture");
         cli(&dir)
@@ -741,17 +745,51 @@ async fn status_filter_does_not_stop_depth_traversal() {
 }
 
 #[test]
-fn analyze_fails_closed_when_native_sandbox_is_requested() {
+fn analyze_respects_sandbox_native_flag_or_fails_closed_when_unavailable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let source = source_fixture(&dir);
+    fs::write(
+        source.join("CMakeLists.txt"),
+        "project(cli_native_check VERSION 1.0.0 C)\n",
+    )
+    .expect("write CMakeLists.txt");
     let db = dir.path().join("native.db");
-    with_db(&dir, &db)
-        .args(["--sandbox", "native", "analyze"])
-        .arg(&source)
-        .assert()
-        .code(4)
-        .stderr(predicate::str::contains("no sandbox available"));
-    assert!(!db.exists());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let native_available = rt
+        .block_on(robigus::establish_sandbox(
+            robigus::SandboxPreference::Native,
+        ))
+        .is_ok();
+    if !native_available {
+        with_db(&dir, &db)
+            .args(["--sandbox", "native", "analyze"])
+            .arg(&source)
+            .assert()
+            .code(4)
+            .stderr(predicate::str::contains("no sandbox available"));
+        assert!(!db.exists());
+    } else {
+        with_db(&dir, &db)
+            .args(["--sandbox", "native", "--format", "json", "analyze"])
+            .arg(&source)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"sandbox_mode\": \"native\""));
+    }
+    // Also verify `--sandbox bwrap` fails closed with exit 4 when `/usr/bin/bwrap` is absent.
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        let bwrap_db = dir.path().join("bwrap_absent.db");
+        with_db(&dir, &bwrap_db)
+            .args(["--sandbox", "bwrap", "analyze"])
+            .arg(&source)
+            .assert()
+            .code(4)
+            .stderr(predicate::str::contains("no sandbox available"));
+        assert!(!bwrap_db.exists());
+    }
 }
 
 #[test]

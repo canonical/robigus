@@ -30,14 +30,24 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn skip_sandbox(test: &str, reason: &str) {
     assert!(
-        std::env::var_os("ROB_REQUIRE_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1")),
+        std::env::var_os("ROB_REQUIRE_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("ROB_REQUIRE_NATIVE").as_deref() != Some(std::ffi::OsStr::new("1")),
         "{test}: required sandbox test cannot run: {reason}"
     );
     let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {reason}");
 }
 
 async fn bwrap_with_cargo(test: &str) -> Option<Box<dyn Sandbox>> {
-    let sandbox = match establish_sandbox(SandboxPreference::Bwrap).await {
+    let pref = if std::env::var_os("ROB_REQUIRE_BWRAP").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        SandboxPreference::Bwrap
+    } else if std::env::var_os("ROB_REQUIRE_NATIVE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        SandboxPreference::Native
+    } else {
+        SandboxPreference::Auto
+    };
+    let sandbox = match establish_sandbox(pref).await {
         Ok(sb) => sb,
         Err(error) => {
             skip_sandbox(test, &format!("{error}; attempts: {:?}", error.attempts));
@@ -1001,7 +1011,7 @@ async fn sandboxed_workspace_analysis_snapshot() {
             configuration: config.clone(),
             toolchain: output.toolchain.clone(),
             network_mode: output.network_mode.as_str().into(),
-            sandbox_mode: "bwrap".into(),
+            sandbox_mode: sandbox.mode().as_str().into(),
             options: serde_json::json!({}),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -1390,7 +1400,7 @@ privcrate = { version = "^1.2", registry = "corp", optional = true }
             configuration: config.clone(),
             toolchain: output.toolchain.clone(),
             network_mode: output.network_mode.as_str().into(),
-            sandbox_mode: "bwrap".into(),
+            sandbox_mode: sandbox.mode().as_str().into(),
             options: serde_json::json!({}),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),

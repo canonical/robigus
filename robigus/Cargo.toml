@@ -69,5 +69,15 @@ wiremock = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 command-fds = "0.3"
+landlock = "0.4"
 libc = "0.2"
+nix = { version = "0.32", default-features = false, features = [
+    "fs",
+    "mount",
+    "process",
+    "resource",
+    "sched",
+    "signal",
+    "user",
+] }
 seccompiler = "0.5"

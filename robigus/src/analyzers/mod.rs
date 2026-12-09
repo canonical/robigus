@@ -32,7 +32,7 @@ use crate::model::{
 };
 use crate::predicate::Configuration;
 use crate::registry::{CRATES_IO_INDEX, RegistrySpec};
-use crate::sandbox::{NetworkAccess, Sandbox};
+use crate::sandbox::{NetworkAccess, ResourceLimits, Sandbox};
 use crate::store::Store;
 
 /// Bounds on one analyzer run. The defaults cover large workspaces while
@@ -50,6 +50,9 @@ pub struct AnalyzerLimits {
     pub max_file_bytes: u64,
     /// Most in-tree manifests read for one root (default 10,000).
     pub max_manifests: usize,
+    /// Per-invocation sandbox memory, PID, CPU, and file-descriptor bounds
+    /// (spec §10.2; WP-3.5).
+    pub resource_limits: ResourceLimits,
 }
 
 impl Default for AnalyzerLimits {
@@ -59,6 +62,7 @@ impl Default for AnalyzerLimits {
             max_tool_output: 128 * 1024 * 1024,
             max_file_bytes: 1024 * 1024,
             max_manifests: 10_000,
+            resource_limits: ResourceLimits::default(),
         }
     }
 }

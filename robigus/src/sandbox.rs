@@ -1,10 +1,14 @@
-//! Fail-closed sandbox (spec §10; WP-1.7, WP-2.1).
+//! Fail-closed sandbox (spec §10; WP-1.7, WP-2.1, WP-3.5).
 //!
-//! Only bubblewrap is available; the native backend is deliberately
-//! unavailable until WP-3.5. Network access is offline by default and
-//! otherwise mediated by the allowlisting [`proxy`].
+//! Two backends are provided: bubblewrap (`/usr/bin/bwrap` ≥ 0.11, preferred by
+//! [`SandboxPreference::Auto`]) and the native Linux backend (`Landlock` +
+//! `seccomp` + namespaces, [`SandboxPreference::Native`]). Network access is
+//! offline by default and otherwise mediated by the allowlisting [`proxy`].
 
+mod native;
 pub mod proxy;
+
+pub use native::{ResourceLimits, ResourceLimitsMode, ResourceLimitsStatus};
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -21,14 +25,14 @@ use crate::error::{SandboxAttempt, SandboxUnavailable, StoreError};
 use crate::model::PackageId;
 use crate::store::{Store, ToolInvocation};
 
-/// Available sandbox mechanisms. Native is reserved for WP-3.5.
+/// Available sandbox mechanisms (spec §10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxMode {
     /// Bubblewrap (`/usr/bin/bwrap`, version 0.11 or newer) with user, mount,
     /// PID, network, IPC and UTS namespaces and a seccomp filter.
     Bwrap,
-    /// Landlock, seccomp and namespaces without bubblewrap. Reserved for
-    /// WP-3.5; no established sandbox reports this mode yet.
+    /// Native Linux namespaces, OverlayFS, Landlock, and seccomp without
+    /// bubblewrap (WP-3.5).
     Native,
 }
 
@@ -50,8 +54,8 @@ pub enum SandboxPreference {
     Auto,
     /// Bubblewrap only; fails if it cannot be established.
     Bwrap,
-    /// Native only. Until WP-3.5 this always fails with
-    /// [`SandboxUnavailable`].
+    /// Native Landlock + seccomp + namespaces backend only; fails if it cannot
+    /// be established.
     Native,
 }
 
@@ -100,14 +104,19 @@ pub enum SourceMount {
 /// (with no route off the host) and fixed-peer Unix stream/seqpacket pairs,
 /// and denies io_uring and the kernel keyring syscalls (the host session
 /// keyring is not namespaced); named Unix sockets are unavailable even inside
-/// the sandbox. Inherited descriptors other than stdio are closed before
-/// bubblewrap starts. With [`NetworkAccess::Allowlist`], the proxy
+/// the sandbox. The native backend adds a `HardRequirement` Landlock filesystem
+/// ruleset. Inherited descriptors other than stdio are closed before workload
+/// execution. Cgroup v2 limits (`memory.max`, `pids.max`, `cpu.max`) are
+/// enforced when cgroup delegation is available, falling back to wall-clock
+/// timeouts and per-process `rlimit` bounds (`RLIMIT_CORE = 0`, `RLIMIT_CPU`,
+/// `RLIMIT_NOFILE`, `RLIMIT_AS`). With [`NetworkAccess::Allowlist`], the proxy
 /// environment variables point at the in-sandbox proxy listener and the
 /// host's `/etc/ssl/certs` is added as a read-only overlay so TLS clients can
-/// verify servers. Not covered here: resource limits (WP-3.5).
+/// verify servers.
 ///
-/// Bubblewrap uses a fixed shell wrapper to restore stdin; failure to execute
-/// the requested program is reported as the shell's exit status (126 or 127).
+/// Both backends use a fixed shell wrapper to restore `/dev/null` stdin; failure
+/// to execute the requested program is reported as the shell's exit status (126
+/// or 127).
 #[derive(Debug, Clone)]
 pub struct CommandSpec {
     /// Absolute path, inside the sandbox, of the executable to run (for
@@ -124,11 +133,16 @@ pub struct CommandSpec {
     /// Working directory relative to `source` (empty for `source` itself). It
     /// must contain no `..` and must resolve to a directory inside `source`.
     pub source_subdir: PathBuf,
-    /// Additional environment variables. Only `LANG`, `LC_ALL`,
-    /// `RUST_BACKTRACE`, `CARGO_NET_OFFLINE` and `SOURCE_DATE_EPOCH` are
-    /// accepted, with values free of NUL bytes; any other key rejects the
-    /// command. They extend the fixed sandbox environment (`PATH`, `HOME`,
-    /// `CARGO_HOME`, `CARGO_TARGET_DIR`, `TMPDIR`, `PWD`, and for
+    /// Additional environment variables. `LANG`, `LC_ALL`, `RUST_BACKTRACE`,
+    /// `CARGO_NET_OFFLINE`, and `SOURCE_DATE_EPOCH` are accepted generally;
+    /// `PKG_CONFIG_PATH` and `PKG_CONFIG_LIBDIR` are accepted only when
+    /// `program` is `/usr/bin/pkg-config`; and
+    /// `CARGO_REGISTRY_CREDENTIAL_PROVIDER` /
+    /// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` are accepted only when
+    /// `program` is `/usr/bin/cargo` with value `"cargo:token"`. Values must be
+    /// free of NUL bytes; any other key rejects the command. They extend the
+    /// fixed sandbox environment (`PATH`, `HOME`, `CARGO_HOME`,
+    /// `CARGO_TARGET_DIR`, `TMPDIR`, `PWD`, and for
     /// [`NetworkAccess::Allowlist`] the proxy variables) and are recorded
     /// with it.
     pub env: BTreeMap<String, String>,
@@ -200,6 +214,15 @@ pub enum SandboxError {
         /// Host path of the complete stderr log.
         stderr_path: PathBuf,
     },
+    /// The native sandbox backend was selected, but setup or supervision did
+    /// not complete.
+    #[error("native sandbox setup or supervision failed: {cause} (stderr log: {})", stderr_path.display())]
+    NativeSetup {
+        /// What failed, possibly followed by a bounded excerpt of the stderr log.
+        cause: String,
+        /// Host path of the complete stderr log.
+        stderr_path: PathBuf,
+    },
     /// The [`CommandSpec`] was rejected before launch; the message says why.
     #[error("invalid sandbox command: {0}")]
     InvalidCommand(String),
@@ -225,6 +248,11 @@ pub trait Sandbox: Send + Sync {
     fn sandbox_source_root(&self) -> Option<&Path> {
         None
     }
+    /// Observed resource-limit enforcement posture (cgroup v2 vs. `rlimit`
+    /// fallback) for recording in `AnalysisMetadata` (spec §10.2; WP-3.5).
+    fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
+        None
+    }
     /// Runs `command` to completion or timeout, capturing its output to
     /// files and recording the invocation in [`CommandSpec::store`].
     ///
@@ -237,15 +265,18 @@ pub trait Sandbox: Send + Sync {
 #[derive(Debug)]
 struct BwrapSandbox {
     executable: PathBuf,
+    cgroups: native::CgroupManager,
 }
 
 /// Probes the selected mechanism and returns every failure when none works.
-/// This performs a real namespace setup, not just an executable lookup.
-/// The native mechanism is deliberately unavailable until WP-3.5.
+/// This performs a real namespace, overlay, and seccomp/Landlock setup probe,
+/// not just an executable lookup.
 ///
-/// Fails closed: bubblewrap counts as unavailable when robigus runs as root,
-/// `/usr/bin/bwrap` is missing or older than 0.11, or the probe fails, and
-/// there is never an unsandboxed fallback.
+/// With [`SandboxPreference::Auto`], bubblewrap (`/usr/bin/bwrap` ≥ 0.11) is
+/// tried first, falling back to the native Linux backend (`Landlock` +
+/// `seccomp` + namespaces) when bubblewrap is absent or unusable. Fails closed
+/// when robigus runs as root or when no requested backend can establish its
+/// complete isolation policy; there is never an unsandboxed fallback.
 ///
 /// # Examples
 ///
@@ -259,7 +290,7 @@ struct BwrapSandbox {
 ///
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// // Requires unprivileged user namespaces and bubblewrap 0.11 or newer.
+/// // Requires unprivileged user namespaces (bubblewrap >= 0.11 or Landlock).
 /// let sandbox = establish_sandbox(SandboxPreference::Auto).await?;
 ///
 /// let dir = tempfile::tempdir()?;
@@ -293,13 +324,53 @@ struct BwrapSandbox {
 pub async fn establish_sandbox(
     preference: SandboxPreference,
 ) -> Result<Box<dyn Sandbox>, SandboxUnavailable> {
+    establish_sandbox_with_limits(preference, ResourceLimits::default()).await
+}
+
+/// Like [`establish_sandbox`], applying explicit [`ResourceLimits`] for cgroup
+/// v2 and `rlimit` enforcement (spec §10.2; WP-3.5).
+///
+/// # Examples
+///
+/// ```no_run
+/// use robigus::{ResourceLimits, SandboxPreference, establish_sandbox_with_limits};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let limits = ResourceLimits {
+///     memory_max_bytes: Some(2 * 1024 * 1024 * 1024),
+///     pids_max: Some(256),
+///     ..ResourceLimits::default()
+/// };
+/// let sandbox = establish_sandbox_with_limits(SandboxPreference::Native, limits).await?;
+/// assert!(sandbox.resource_limits_status().is_some());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn establish_sandbox_with_limits(
+    preference: SandboxPreference,
+    limits: ResourceLimits,
+) -> Result<Box<dyn Sandbox>, SandboxUnavailable> {
+    if let Err(cause) = limits.validate() {
+        return Err(SandboxUnavailable {
+            attempts: vec![SandboxAttempt {
+                mechanism: "resource limits validation".into(),
+                cause,
+            }],
+        });
+    }
     let mut attempts = Vec::new();
     if matches!(
         preference,
         SandboxPreference::Auto | SandboxPreference::Bwrap
     ) {
         match probe_bwrap().await {
-            Ok(executable) => return Ok(Box::new(BwrapSandbox { executable })),
+            Ok(executable) => {
+                return Ok(Box::new(BwrapSandbox {
+                    executable,
+                    cgroups: native::CgroupManager::detect(limits),
+                }));
+            }
             Err(cause) => attempts.push(SandboxAttempt {
                 mechanism: "bubblewrap (user, mount, PID and network namespaces)".into(),
                 cause,
@@ -310,10 +381,13 @@ pub async fn establish_sandbox(
         preference,
         SandboxPreference::Auto | SandboxPreference::Native
     ) {
-        attempts.push(SandboxAttempt {
-            mechanism: "native (Landlock, seccomp and namespaces)".into(),
-            cause: "native sandbox backend is not implemented yet (WP-3.5)".into(),
-        });
+        match native::probe_native(limits).await {
+            Ok(sandbox) => return Ok(Box::new(sandbox)),
+            Err(cause) => attempts.push(SandboxAttempt {
+                mechanism: "native (Landlock, seccomp and namespaces)".into(),
+                cause,
+            }),
+        }
     }
     Err(SandboxUnavailable { attempts })
 }
@@ -336,6 +410,11 @@ async fn probe_bwrap() -> Result<PathBuf, String> {
         if !Path::new(SANITIZER).is_file() {
             return Err(format!(
                 "{SANITIZER} is required to close inherited descriptors before bubblewrap"
+            ));
+        }
+        if !Path::new(PRLIMIT).is_file() {
+            return Err(format!(
+                "{PRLIMIT} is required to enforce per-namespace process limits inside bubblewrap"
             ));
         }
         check_bwrap_version(&executable).await?;
@@ -365,6 +444,9 @@ async fn probe_bwrap() -> Result<PathBuf, String> {
             Stdio::null(),
             Stdio::piped(),
             None,
+            None,
+            ResourceLimits::default(),
+            Duration::from_secs(10),
         )?;
         cmd.args(["/usr/bin/true"]);
         let result = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
@@ -453,33 +535,44 @@ fn parse_bwrap_version(reported: &str) -> Option<(u64, u64)> {
     Some((major, minor))
 }
 
-/// Bubblewrap emits JSON objects for setup and, only after successful setup and
-/// exec, a final shell-encoded exit code. Unknown objects/fields are allowed.
-fn check_bwrap_completion(report: &[u8], status: std::process::ExitStatus) -> Result<i32, String> {
+/// Supervisor (`bubblewrap` or `native`) emits JSON objects for setup and, only
+/// after successful setup and exec, a final shell-encoded exit code. Unknown
+/// objects/fields are allowed.
+fn check_supervisor_completion(
+    label: &str,
+    report: &[u8],
+    status: std::process::ExitStatus,
+) -> Result<i32, String> {
     let mut exit_code = None;
     for value in serde_json::Deserializer::from_slice(report).into_iter::<serde_json::Value>() {
-        let value = value.map_err(|error| format!("invalid bubblewrap status: {error}"))?;
+        let value = value.map_err(|error| format!("invalid {label} status: {error}"))?;
         let object = value
             .as_object()
-            .ok_or("invalid bubblewrap status: expected an object")?;
+            .ok_or_else(|| format!("invalid {label} status: expected an object"))?;
         if let Some(code) = object.get("exit-code") {
             if exit_code.is_some() {
-                return Err("invalid bubblewrap status: duplicate exit-code".into());
+                return Err(format!("invalid {label} status: duplicate exit-code"));
             }
             exit_code = Some(
                 code.as_i64()
                     .filter(|code| (0..=255).contains(code))
-                    .ok_or("invalid bubblewrap status: invalid exit-code")? as i32,
+                    .ok_or_else(|| format!("invalid {label} status: invalid exit-code"))?
+                    as i32,
             );
         }
     }
-    let code = exit_code.ok_or("bubblewrap did not report command completion")?;
+    let code = exit_code.ok_or_else(|| format!("{label} did not report command completion"))?;
     if status.code() != Some(code) {
         return Err(format!(
-            "bubblewrap status exit-code {code} disagrees with supervisor status {status}"
+            "{label} status exit-code {code} disagrees with supervisor status {status}"
         ));
     }
     Ok(code)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn check_bwrap_completion(report: &[u8], status: std::process::ExitStatus) -> Result<i32, String> {
+    check_supervisor_completion("bubblewrap", report, status)
 }
 
 async fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -530,13 +623,20 @@ fn open_new_log_file(path: &Path) -> std::io::Result<std::fs::File> {
 const SANITIZER: &str = "/usr/bin/bash";
 
 /// The sanitizer script. It receives no untrusted text: `$1` is the
-/// space-separated list of descriptors to keep, built by robigus from
-/// constants, and the remaining words are bubblewrap and its arguments,
-/// passed as separate words and never evaluated. Descriptor numbers come
-/// from `/proc/self/fd` and are checked to be numeric before use. Closing
-/// happens in a single-threaded process, so no descriptor can be opened
-/// concurrently; the final check fails closed if any survives.
-const SANITIZE_FDS: &str = r#"keep=" $1 "; shift
+/// space-separated list of descriptors to keep, `$2` is the optional
+/// `cgroup.procs` descriptor for pre-exec cgroup v2 enrollment, `$3`–`$5` are
+/// numeric process `rlimit` bounds (`RLIMIT_CPU` seconds, `RLIMIT_NOFILE`,
+/// `RLIMIT_AS` KiB), built by robigus from constants, and the remaining words
+/// are bubblewrap and its arguments, passed as separate words and never
+/// evaluated. Descriptor numbers come from `/proc/self/fd` and are checked to
+/// be numeric before use. Closing happens in a single-threaded process, so no
+/// descriptor can be opened concurrently; every `ulimit` and descriptor check
+/// fails closed on error.
+const SANITIZE_FDS: &str = r#"keep=" $1 "; cgfd="$2"; cpu="$3"; nofile="$4"; vmem="$5"; shift 5
+if [ -n "$cgfd" ]; then
+  printf '0\n' >&"$cgfd" || { echo "robigus: failed to enroll in cgroup" >&2; exit 125; }
+  exec {cgfd}>&-
+fi
 for entry in /proc/self/fd/*; do
   fd=${entry##*/}
   case $fd in ''|*[!0-9]*) echo "robigus: unexpected descriptor entry" >&2; exit 125;; esac
@@ -551,10 +651,40 @@ for entry in /proc/self/fd/*; do
     case $target in /proc/*/fd) ;; *) echo "robigus: descriptor $fd survived sanitation" >&2; exit 125;; esac
   fi
 done
+set_lim() {
+  flag="$1"; want="$2"
+  [ -n "$want" ] || return 0
+  hard=$(ulimit -H "$flag") || { echo "robigus: ulimit $flag query failed" >&2; exit 125; }
+  if [ "$hard" != "unlimited" ] && [ "$want" -gt "$hard" ]; then want="$hard"; fi
+  ulimit -S "$flag" "$want" || { echo "robigus: ulimit -S $flag failed" >&2; exit 125; }
+  ulimit -H "$flag" "$want" || { echo "robigus: ulimit -H $flag failed" >&2; exit 125; }
+}
+set_lim -c 0
+set_lim -t "$cpu"
+set_lim -n "$nofile"
+set_lim -v "$vmem"
 exec "$@""#;
 
 /// Descriptor number of the proxy control socket inside the sandbox.
 const CONTROL_FD: i32 = 4;
+
+/// Descriptor number of the `cgroup.procs` handle passed to [`SANITIZE_FDS`].
+#[cfg(target_os = "linux")]
+const CGROUP_PROCS_FD: i32 = 5;
+
+/// Fixed `util-linux` helper used inside `bubblewrap`'s user namespace to
+/// enforce per-userns `RLIMIT_NPROC` (`--nproc`) without invoking `bash`
+/// (which would inject `SHLVL` into the clean workload environment).
+const PRLIMIT: &str = "/usr/bin/prlimit";
+
+#[cfg(target_os = "linux")]
+fn clamped_nproc(desired: u64) -> u64 {
+    let current = rustix::process::getrlimit(rustix::process::Resource::Nproc);
+    match current.maximum {
+        Some(max) => desired.min(max),
+        None => desired,
+    }
+}
 
 /// Longest wait for the bootstrap to hand over the proxy listener.
 const PROXY_SETUP_LIMIT: Duration = Duration::from_secs(30);
@@ -677,15 +807,22 @@ fn isolated_command(
     stdout: Stdio,
     stderr: Stdio,
     network: Option<(std::os::fd::OwnedFd, &Path)>,
+    cgroup_procs: Option<std::fs::File>,
+    limits: ResourceLimits,
+    timeout: Duration,
 ) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     let filter = crate::sandbox_seccomp::filter_file()?;
     #[cfg(not(target_os = "linux"))]
-    return Err("bubblewrap sandboxing requires Linux".into());
+    {
+        let _ = cgroup_procs;
+        return Err("bubblewrap sandboxing requires Linux".into());
+    }
 
     #[cfg(target_os = "linux")]
     {
         use command_fds::{CommandFdExt, FdMapping};
+        limits.validate()?;
         let filter_fd = crate::sandbox_seccomp::FILTER_FD;
         let mut mappings = vec![FdMapping {
             parent_fd: filter.into(),
@@ -702,6 +839,15 @@ fn isolated_command(
         } else {
             None
         };
+        let cgfd_arg = if let Some(cg_file) = cgroup_procs {
+            mappings.push(FdMapping {
+                parent_fd: cg_file.into(),
+                child_fd: CGROUP_PROCS_FD,
+            });
+            CGROUP_PROCS_FD.to_string()
+        } else {
+            String::new()
+        };
         let mut cmd = Command::new(SANITIZER);
         cmd.env_clear()
             .kill_on_drop(true)
@@ -713,6 +859,12 @@ fn isolated_command(
         cmd.as_std_mut()
             .fd_mappings(mappings)
             .map_err(|error| format!("cannot map sandbox descriptors: {error}"))?;
+        let eff = limits.effective_rlimits(timeout);
+        let nofile_arg = eff.nofile.map(|n| n.to_string()).unwrap_or_default();
+        let vmem_kib_arg = eff
+            .as_bytes
+            .map(|b| (b / 1024).max(1).to_string())
+            .unwrap_or_default();
         cmd.args([
             "--noprofile",
             "--norc",
@@ -721,6 +873,10 @@ fn isolated_command(
             "robigus-fd-sanitizer",
         ])
         .arg(keep)
+        .arg(cgfd_arg)
+        .arg(eff.cpu_secs.to_string())
+        .arg(nofile_arg)
+        .arg(vmem_kib_arg)
         .arg(executable)
         .args([
             "--unshare-user",
@@ -732,6 +888,7 @@ fn isolated_command(
             "--unshare-net",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--die-with-parent",
             "--new-session",
             "--cap-drop",
@@ -743,22 +900,12 @@ fn isolated_command(
         ])
         .arg(filter_fd.to_string());
         mount_runtime(&mut cmd, empty)?;
-        cmd.args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--tmpfs",
-            "/output",
-            "--tmpfs",
-            "/cargo",
-            "--tmpfs",
-            "/home",
-            "--dir",
-            "/home/sandbox",
-        ]);
+        let scratch_size = limits.scratch_tmpfs_bytes().to_string();
+        cmd.args(["--proc", "/proc", "--dev", "/dev"]);
+        for dir in ["/tmp", "/output", "/cargo", "/home"] {
+            cmd.args(["--size", &scratch_size, "--tmpfs", dir]);
+        }
+        cmd.args(["--dir", "/home/sandbox"]);
         match source_mount {
             SourceMount::ReadOnly => overlay_tree(&mut cmd, source, empty, Path::new("/source")),
             SourceMount::Scratch => {
@@ -957,415 +1104,580 @@ impl Sandbox for BwrapSandbox {
         Some(Path::new("/source"))
     }
 
+    fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
+        Some(self.cgroups.status())
+    }
+
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
-        let network_config = match &spec.network {
-            NetworkAccess::Offline => None,
-            NetworkAccess::Allowlist(policy) => {
-                policy
-                    .validate()
-                    .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
-                if !cfg!(target_os = "linux") {
-                    return Err(SandboxError::NetworkUnavailable(
-                        "the sandbox proxy requires Linux".into(),
-                    ));
+        let limits = self.cgroups.limits();
+        run_supervised(
+            SandboxMode::Bwrap,
+            &self.cgroups,
+            spec,
+            "bwrap-status.jsonl",
+            |cause, stderr_path| SandboxError::BwrapSetup { cause, stderr_path },
+            |prepared| {
+                let empty_layer = prepared.log_dir.join("empty-layer");
+                std::fs::create_dir(&empty_layer)?;
+                let launch = isolated_command(
+                    &self.executable,
+                    &empty_layer,
+                    &prepared.source,
+                    spec.source_mount,
+                    &prepared.sandbox_workdir,
+                    &prepared.env,
+                    prepared.status_file,
+                    Stdio::from(prepared.stdout),
+                    Stdio::from(prepared.stderr),
+                    prepared.network_mount,
+                    prepared.cgroup_procs_file,
+                    limits,
+                    spec.timeout,
+                );
+                let mut cmd = launch.map_err(SpawnFailure::Setup)?;
+                #[cfg(unix)]
+                cmd.process_group(0);
+                #[cfg(target_os = "linux")]
+                if let Some(nproc) = limits.effective_rlimits(spec.timeout).nproc {
+                    let bounded = clamped_nproc(nproc);
+                    cmd.arg(PRLIMIT)
+                        .arg(format!("--nproc={bounded}:{bounded}"))
+                        .arg("--");
                 }
-                if !tokio::fs::metadata(PYTHON)
-                    .await
-                    .is_ok_and(|metadata| metadata.is_file())
+                if prepared.is_networked {
+                    cmd.args([
+                        "/bin/sh",
+                        "-c",
+                        NETWORK_WRAPPER,
+                        "robigus-sandbox",
+                        PROXY_BOOTSTRAP,
+                    ]);
+                } else {
+                    cmd.args([
+                        "/bin/sh",
+                        "-c",
+                        "exec </dev/null; exec \"$@\"",
+                        "robigus-sandbox",
+                    ]);
+                }
+                cmd.arg(&spec.program).args(&spec.args);
+                let child = cmd.spawn().map_err(|error| {
+                    SpawnFailure::Setup(format!(
+                        "could not launch {}: {error}",
+                        self.executable.display()
+                    ))
+                })?;
+                drop(cmd);
+                Ok(SpawnedSupervisor {
+                    child,
+                    _scratch_guard: None,
+                })
+            },
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Sandbox for native::NativeSandbox {
+    fn mode(&self) -> SandboxMode {
+        SandboxMode::Native
+    }
+
+    fn sandbox_source_root(&self) -> Option<&Path> {
+        Some(Path::new("/source"))
+    }
+
+    fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
+        Some(self.cgroups.status())
+    }
+
+    async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+        let limits = self.cgroups.limits();
+        run_supervised(
+            SandboxMode::Native,
+            &self.cgroups,
+            spec,
+            "native-status.jsonl",
+            |cause, stderr_path| SandboxError::NativeSetup { cause, stderr_path },
+            |prepared| {
+                #[cfg(target_os = "linux")]
                 {
-                    return Err(SandboxError::NetworkUnavailable(format!(
-                        "{PYTHON} is required to bind the proxy listener inside the sandbox"
-                    )));
+                    let launched = native::linux_impl::spawn_native_command(
+                        &prepared.source,
+                        spec.source_mount,
+                        &prepared.sandbox_workdir,
+                        &prepared.env,
+                        &spec.program,
+                        &spec.args,
+                        prepared.status_file,
+                        Stdio::from(prepared.stdout),
+                        Stdio::from(prepared.stderr),
+                        prepared.network_mount,
+                        prepared.cgroup_procs_file,
+                        limits,
+                        spec.timeout,
+                    )
+                    .map_err(SpawnFailure::Setup)?;
+                    Ok(SpawnedSupervisor {
+                        child: launched.child,
+                        _scratch_guard: Some(launched.scratch_guard),
+                    })
                 }
-                let ca_certs = match tokio::fs::canonicalize(CA_CERTIFICATES).await {
-                    Ok(resolved) => match tokio::fs::metadata(&resolved).await {
-                        Ok(metadata) if metadata.is_dir() => resolved,
-                        Ok(_) => {
-                            return Err(SandboxError::NetworkUnavailable(format!(
-                                "{CA_CERTIFICATES} is not a directory"
-                            )));
-                        }
-                        Err(error) => {
-                            return Err(SandboxError::NetworkUnavailable(format!(
-                                "cannot inspect {CA_CERTIFICATES}: {error}"
-                            )));
-                        }
-                    },
-                    Err(error) => {
-                        return Err(SandboxError::NetworkUnavailable(format!(
-                            "{CA_CERTIFICATES} is required for TLS verification in network-enabled sandboxes: {error}"
-                        )));
-                    }
-                };
-                Some((Arc::new(policy.clone()), ca_certs))
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (prepared, limits);
+                    Err(SpawnFailure::Setup(
+                        "native sandboxing requires Linux".into(),
+                    ))
+                }
+            },
+        )
+        .await
+    }
+}
+
+enum SpawnFailure {
+    Setup(String),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for SpawnFailure {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+struct PreparedExecution<'a> {
+    source: PathBuf,
+    sandbox_workdir: PathBuf,
+    log_dir: PathBuf,
+    env: BTreeMap<String, String>,
+    stdout: std::fs::File,
+    stderr: std::fs::File,
+    status_file: std::fs::File,
+    cgroup_procs_file: Option<std::fs::File>,
+    is_networked: bool,
+    #[cfg(target_os = "linux")]
+    network_mount: Option<(std::os::fd::OwnedFd, &'a Path)>,
+    #[cfg(not(target_os = "linux"))]
+    network_mount: Option<(std::os::fd::OwnedFd, &'a Path)>,
+}
+
+struct SpawnedSupervisor {
+    child: Child,
+    _scratch_guard: Option<tempfile::TempDir>,
+}
+
+async fn run_supervised<MakeErr, SpawnFn>(
+    mode: SandboxMode,
+    cgroups: &native::CgroupManager,
+    spec: &CommandSpec,
+    status_filename: &str,
+    make_setup_err: MakeErr,
+    spawn_fn: SpawnFn,
+) -> Result<ProcessOutput, SandboxError>
+where
+    MakeErr: Fn(String, PathBuf) -> SandboxError,
+    SpawnFn: FnOnce(PreparedExecution<'_>) -> Result<SpawnedSupervisor, SpawnFailure>,
+{
+    cgroups
+        .limits()
+        .validate()
+        .map_err(SandboxError::InvalidCommand)?;
+    let network_config = match &spec.network {
+        NetworkAccess::Offline => None,
+        NetworkAccess::Allowlist(policy) => {
+            policy
+                .validate()
+                .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
+            if !cfg!(target_os = "linux") {
+                return Err(SandboxError::NetworkUnavailable(
+                    "the sandbox proxy requires Linux".into(),
+                ));
             }
-        };
-        if !spec.program.is_absolute() || spec.program.as_os_str().is_empty() {
-            return Err(SandboxError::InvalidCommand(
-                "program must be an absolute sandbox path".into(),
-            ));
-        }
-        if !clean_relative(&spec.source_subdir) || !clean_relative(&spec.log_dir) {
-            return Err(SandboxError::InvalidCommand(
-                "source_subdir and log_dir must be relative and cannot contain '..'".into(),
-            ));
-        }
-        if spec.timeout.is_zero() {
-            return Err(SandboxError::InvalidCommand(
-                "timeout must be nonzero".into(),
-            ));
-        }
-        if spec
-            .timeout
-            .checked_add(Duration::from_secs(3600))
-            .and_then(|padded| tokio::time::Instant::now().checked_add(padded))
-            .is_none()
-        {
-            return Err(SandboxError::InvalidCommand(
-                "command timeout overflows Instant".into(),
-            ));
-        }
-        for (key, value) in &spec.env {
-            if !allowed_env(&spec.program, key, value) {
-                return Err(SandboxError::InvalidCommand(format!(
-                    "environment variable {key:?} is not allowed"
+            if !tokio::fs::metadata(PYTHON)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                return Err(SandboxError::NetworkUnavailable(format!(
+                    "{PYTHON} is required to bind the proxy listener inside the sandbox"
                 )));
             }
+            let ca_certs = match tokio::fs::canonicalize(CA_CERTIFICATES).await {
+                Ok(resolved) => match tokio::fs::metadata(&resolved).await {
+                    Ok(metadata) if metadata.is_dir() => resolved,
+                    Ok(_) => {
+                        return Err(SandboxError::NetworkUnavailable(format!(
+                            "{CA_CERTIFICATES} is not a directory"
+                        )));
+                    }
+                    Err(error) => {
+                        return Err(SandboxError::NetworkUnavailable(format!(
+                            "cannot inspect {CA_CERTIFICATES}: {error}"
+                        )));
+                    }
+                },
+                Err(error) => {
+                    return Err(SandboxError::NetworkUnavailable(format!(
+                        "{CA_CERTIFICATES} is required for TLS verification in network-enabled sandboxes: {error}"
+                    )));
+                }
+            };
+            Some((Arc::new(policy.clone()), ca_certs))
         }
-        if let Some(package) = &spec.package_id
-            && !spec.store.contains_package(package).await?
-        {
-            return Err(StoreError::PackageNotFound(package.name.clone()).into());
+    };
+    if !spec.program.is_absolute() || spec.program.as_os_str().is_empty() {
+        return Err(SandboxError::InvalidCommand(
+            "program must be an absolute sandbox path".into(),
+        ));
+    }
+    if !clean_relative(&spec.source_subdir) || !clean_relative(&spec.log_dir) {
+        return Err(SandboxError::InvalidCommand(
+            "source_subdir and log_dir must be relative and cannot contain '..'".into(),
+        ));
+    }
+    if spec.timeout.is_zero() {
+        return Err(SandboxError::InvalidCommand(
+            "timeout must be nonzero".into(),
+        ));
+    }
+    if spec
+        .timeout
+        .checked_add(Duration::from_secs(3600))
+        .and_then(|padded| tokio::time::Instant::now().checked_add(padded))
+        .is_none()
+    {
+        return Err(SandboxError::InvalidCommand(
+            "command timeout overflows Instant".into(),
+        ));
+    }
+    for (key, value) in &spec.env {
+        if !allowed_env(&spec.program, key, value) {
+            return Err(SandboxError::InvalidCommand(format!(
+                "environment variable {key:?} is not allowed"
+            )));
         }
+    }
+    if let Some(package) = &spec.package_id
+        && !spec.store.contains_package(package).await?
+    {
+        return Err(StoreError::PackageNotFound(package.name.clone()).into());
+    }
 
-        let source = tokio::fs::canonicalize(&spec.source).await?;
-        let workdir = tokio::fs::canonicalize(source.join(&spec.source_subdir)).await?;
-        if !workdir.starts_with(&source) || !workdir.is_dir() {
-            return Err(SandboxError::InvalidCommand(
-                "source_subdir escapes the source tree or is not a directory".into(),
-            ));
-        }
-        let relative_workdir = workdir
-            .strip_prefix(&source)
-            .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
-        let sandbox_workdir = if relative_workdir.as_os_str().is_empty() {
-            PathBuf::from("/source")
-        } else {
-            Path::new("/source").join(relative_workdir)
-        };
-        let pwd = sandbox_workdir.to_str().ok_or_else(|| {
-            SandboxError::InvalidCommand("sandbox working directory must be UTF-8".into())
-        })?;
-        let workspace_metadata = tokio::fs::symlink_metadata(&spec.workspace).await?;
-        if workspace_metadata.file_type().is_symlink() || !workspace_metadata.is_dir() {
-            return Err(SandboxError::InvalidCommand(
-                "workspace must be an existing directory and not a symlink".into(),
-            ));
-        }
-        let workspace = tokio::fs::canonicalize(&spec.workspace).await?;
-        let mut log_base = workspace.clone();
-        for part in spec.log_dir.components() {
-            if let Component::Normal(name) = part {
-                log_base.push(name);
-                if log_base.starts_with(&source) {
-                    return Err(SandboxError::InvalidCommand(
-                        "log directory must be outside the source tree".into(),
-                    ));
-                }
-                match create_dir_0700(&log_base).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
-                }
-                let metadata = tokio::fs::symlink_metadata(&log_base).await?;
-                if !metadata.is_dir() {
-                    return Err(SandboxError::InvalidCommand(
-                        "log path cannot traverse symlinks or non-directories".into(),
-                    ));
-                }
+    let source = tokio::fs::canonicalize(&spec.source).await?;
+    let workdir = tokio::fs::canonicalize(source.join(&spec.source_subdir)).await?;
+    if !workdir.starts_with(&source) || !workdir.is_dir() {
+        return Err(SandboxError::InvalidCommand(
+            "source_subdir escapes the source tree or is not a directory".into(),
+        ));
+    }
+    let relative_workdir = workdir
+        .strip_prefix(&source)
+        .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
+    let sandbox_workdir = if relative_workdir.as_os_str().is_empty() {
+        PathBuf::from("/source")
+    } else {
+        Path::new("/source").join(relative_workdir)
+    };
+    let pwd = sandbox_workdir.to_str().ok_or_else(|| {
+        SandboxError::InvalidCommand("sandbox working directory must be UTF-8".into())
+    })?;
+    let workspace_metadata = tokio::fs::symlink_metadata(&spec.workspace).await?;
+    if workspace_metadata.file_type().is_symlink() || !workspace_metadata.is_dir() {
+        return Err(SandboxError::InvalidCommand(
+            "workspace must be an existing directory and not a symlink".into(),
+        ));
+    }
+    let workspace = tokio::fs::canonicalize(&spec.workspace).await?;
+    let mut log_base = workspace.clone();
+    for part in spec.log_dir.components() {
+        if let Component::Normal(name) = part {
+            log_base.push(name);
+            if log_base.starts_with(&source) {
+                return Err(SandboxError::InvalidCommand(
+                    "log directory must be outside the source tree".into(),
+                ));
             }
-        }
-        if !log_base.starts_with(&workspace) || log_base.starts_with(&source) {
-            return Err(SandboxError::InvalidCommand(
-                "log directory must remain inside the workspace and outside the source tree".into(),
-            ));
-        }
-        static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
-        let log_dir = loop {
-            let name = format!(
-                "invocation-{}-{}",
-                std::process::id(),
-                NEXT_LOG.fetch_add(1, Ordering::Relaxed)
-            );
-            let dir = log_base.join(name);
-            match create_dir_0700(&dir).await {
-                Ok(()) => break dir,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            match create_dir_0700(&log_base).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
-        };
-        let stdout_path = log_dir.join("stdout.log");
-        let stderr_path = log_dir.join("stderr.log");
-        let status_path = log_dir.join("bwrap-status.jsonl");
-        let proxy_log_path = network_config.as_ref().map(|_| log_dir.join("proxy.jsonl"));
-        let stdout_open = stdout_path.clone();
-        let stderr_open = stderr_path.clone();
-        let status_open = status_path.clone();
-        let (stdout, stderr, status_file, proxy_log) =
-            tokio::task::spawn_blocking(move || -> std::io::Result<_> {
-                let stdout = open_new_log_file(&stdout_open)?;
-                let stderr = open_new_log_file(&stderr_open)?;
-                let status = open_new_log_file(&status_open)?;
-                let proxy_log = match proxy_log_path {
-                    Some(path) => Some(Arc::new(proxy::ProxyLog::create(&path)?)),
-                    None => None,
-                };
-                Ok((stdout, stderr, status, proxy_log))
-            })
-            .await
-            .map_err(|error| std::io::Error::other(format!("log setup task failed: {error}")))??;
-
-        let mut env = BTreeMap::from([
-            ("PATH".into(), "/usr/bin:/bin".into()),
-            ("HOME".into(), "/home/sandbox".into()),
-            ("CARGO_HOME".into(), "/cargo".into()),
-            ("CARGO_TARGET_DIR".into(), "/output/target".into()),
-            ("TMPDIR".into(), "/tmp".into()),
-            ("PWD".into(), pwd.into()),
-        ]);
-        if network_config.is_some() {
-            for key in PROXY_ENV {
-                env.insert(key.into(), proxy::SANDBOX_PROXY_URL.into());
+            let metadata = tokio::fs::symlink_metadata(&log_base).await?;
+            if !metadata.is_dir() {
+                return Err(SandboxError::InvalidCommand(
+                    "log path cannot traverse symlinks or non-directories".into(),
+                ));
             }
-            // The proxy resolves names; local resolution would fail anyway.
-            env.insert("no_proxy".into(), String::new());
-            env.insert("NO_PROXY".into(), String::new());
         }
-        env.extend(spec.env.clone());
-        #[cfg(target_os = "linux")]
-        let (control_host, network_mount) = match &network_config {
-            Some((_, ca_certs)) => {
-                let (host, sandbox) = control_socketpair()?;
-                (Some(host), Some((sandbox, ca_certs.as_path())))
-            }
-            None => (None, None),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let network_mount: Option<(std::os::fd::OwnedFd, &Path)> = None;
-        // The overlay's second lower layer must be an empty directory that does
-        // not overlap the source; keep it with this invocation's logs.
-        let empty_layer = log_dir.join("empty-layer");
-        tokio::fs::create_dir(&empty_layer).await?;
-        // Bubblewrap closes the status fd before exec; the fixed shell wrapper
-        // restores the command's stdin to /dev/null.
-        let launch = isolated_command(
-            &self.executable,
-            &empty_layer,
-            &source,
-            spec.source_mount,
-            &sandbox_workdir,
-            &env,
-            status_file,
-            Stdio::from(stdout),
-            Stdio::from(stderr),
-            network_mount,
-        );
-        let mut cmd = match launch {
-            Ok(cmd) => cmd,
-            Err(cause) => {
-                return Err(SandboxError::BwrapSetup { cause, stderr_path });
-            }
-        };
-        #[cfg(unix)]
-        cmd.process_group(0);
-        if network_config.is_some() {
-            cmd.args([
-                "/bin/sh",
-                "-c",
-                NETWORK_WRAPPER,
-                "robigus-sandbox",
-                PROXY_BOOTSTRAP,
-            ]);
-        } else {
-            cmd.args([
-                "/bin/sh",
-                "-c",
-                "exec </dev/null; exec \"$@\"",
-                "robigus-sandbox",
-            ]);
-        }
-        cmd.arg(&spec.program).args(&spec.args);
-
-        let relative_log = log_dir
-            .strip_prefix(&workspace)
-            .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
-        let mut argv = vec![spec.program.to_string_lossy().into_owned()];
-        argv.extend(spec.args.iter().cloned());
-        // Checked before launch: an unusable clock never leaves a command
-        // running without an invocation record.
-        let started_at = crate::clock::now_rfc3339().map_err(StoreError::from)?;
-        let invocation_id = spec
-            .store
-            .begin_invocation(&ToolInvocation {
-                package_id: spec.package_id.clone(),
-                tool: spec.program.to_string_lossy().into_owned(),
-                argv,
-                env,
-                tool_version: spec.tool_version.clone(),
-                sandbox_mode: "bwrap".into(),
-                exit_status: "running".into(),
-                started_at,
-                duration_ms: 0,
-                log_path: Some(relative_log.to_string_lossy().into_owned()),
-            })
-            .await?;
-        let started = Instant::now();
-        let spawned = cmd.spawn();
-        // The command owns the mapped descriptors, including the sandbox end
-        // of the proxy control socket; release them so only the sandbox holds
-        // that end.
-        drop(cmd);
-        let outcome = match spawned {
-            Err(error) => Err(SandboxError::BwrapSetup {
-                cause: format!("could not launch {}: {error}", self.executable.display()),
-                stderr_path: stderr_path.clone(),
-            }),
-            Ok(child) => {
-                let group = child.id();
-                let mut guard = ChildGuard { child, group };
-                let mut reaped = false;
-                // The whole execution, including proxy setup, shares one
-                // deadline. The proxy runs only while the child does; after
-                // it exits, connections in progress get a short grace period
-                // to finish logging, and are aborted on timeout or error.
-                let Some(deadline) = tokio::time::Instant::now().checked_add(spec.timeout) else {
-                    guard.terminate();
-                    let _ = guard.child.wait().await;
-                    let _ = spec
-                        .store
-                        .finish_invocation(
-                            invocation_id,
-                            "supervision_error:command timeout overflows Instant",
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        )
-                        .await;
-                    return Err(SandboxError::InvalidCommand(
-                        "command timeout overflows Instant".into(),
-                    ));
-                };
-                let mut proxy_task: Option<proxy::ProxyTask> = None;
-                let supervised = async {
-                    #[cfg(target_os = "linux")]
-                    if let (Some(control), Some((policy, _)), Some(log)) =
-                        (control_host, &network_config, &proxy_log)
-                    {
-                        let limit = spec.timeout.min(PROXY_SETUP_LIMIT);
-                        let listener = tokio::select! {
-                            received = receive_listener(control, limit) => received,
-                            exited = guard.child.wait() => {
-                                reaped = true;
-                                guard.group = None;
-                                let status = exited.map_err(SandboxError::Io)?;
-                                Err(format!(
-                                    "sandbox exited ({status}) before providing the proxy listener"
-                                ))
-                            }
-                        };
-                        let listener = match listener {
-                            Ok(listener) => listener,
-                            Err(reason) => {
-                                if !reaped {
-                                    guard.terminate();
-                                    let _ = guard.child.wait().await;
-                                    reaped = true;
-                                }
-                                let mut cause = format!("sandbox proxy setup failed: {reason}");
-                                append_stderr_excerpt(&mut cause, &stderr_path).await;
-                                return Err(SandboxError::BwrapSetup {
-                                    cause,
-                                    stderr_path: stderr_path.clone(),
-                                });
-                            }
-                        };
-                        proxy_task = Some(proxy::ProxyTask::spawn(
-                            listener,
-                            policy.clone(),
-                            log.clone(),
-                        ));
-                    }
-                    let status = guard.child.wait().await.map_err(SandboxError::Io)?;
-                    reaped = true;
-                    guard.group = None;
-                    Ok(status)
-                };
-                let supervised = tokio::time::timeout_at(deadline, supervised).await;
-                if let Some(task) = proxy_task.take()
-                    && matches!(supervised, Ok(Ok(_)))
-                {
-                    task.finish(PROXY_DRAIN_LIMIT).await;
-                }
-                match supervised {
-                    Ok(Ok(status)) => {
-                        const STATUS_LIMIT: usize = 64 * 1024;
-                        let report = read_bounded(&status_path, STATUS_LIMIT).await;
-                        let completion = match report {
-                            Ok(bytes) if bytes.len() <= STATUS_LIMIT => {
-                                check_bwrap_completion(&bytes, status)
-                            }
-                            Ok(_) => Err("bubblewrap status exceeded 64 KiB".into()),
-                            Err(error) => Err(format!("could not read bubblewrap status: {error}")),
-                        };
-                        match completion {
-                            Ok(code) => Ok(ProcessStatus::Exited(code)),
-                            Err(mut cause) => {
-                                cause.push_str(&format!(" (supervisor status: {status})"));
-                                // The log can contain untrusted output if the supervisor failed
-                                // after exec. Bound the diagnostic and retain the complete log.
-                                append_stderr_excerpt(&mut cause, &stderr_path).await;
-                                Err(SandboxError::BwrapSetup {
-                                    cause,
-                                    stderr_path: stderr_path.clone(),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        if !reaped {
-                            guard.terminate();
-                            let _ = guard.child.wait().await;
-                        }
-                        Err(error)
-                    }
-                    Err(_) => {
-                        if !reaped {
-                            guard.terminate();
-                            let _ = guard.child.wait().await;
-                        }
-                        Ok(ProcessStatus::TimedOut)
-                    }
-                }
-            }
-        };
-        let status_text = match &outcome {
-            Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
-            Ok(ProcessStatus::Signaled) => "signaled".into(),
-            Ok(ProcessStatus::TimedOut) => "timeout".into(),
-            Err(SandboxError::BwrapSetup { cause, .. }) => format!("setup_error:{cause}"),
-            Err(error) => format!("supervision_error:{error}"),
-        };
-        spec.store
-            .finish_invocation(
-                invocation_id,
-                &status_text,
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            )
-            .await?;
-        Ok(ProcessOutput {
-            status: outcome?,
-            stdout_path,
-            stderr_path,
-        })
     }
+    if !log_base.starts_with(&workspace) || log_base.starts_with(&source) {
+        return Err(SandboxError::InvalidCommand(
+            "log directory must remain inside the workspace and outside the source tree".into(),
+        ));
+    }
+    static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
+    let log_dir = loop {
+        let name = format!(
+            "invocation-{}-{}",
+            std::process::id(),
+            NEXT_LOG.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = log_base.join(name);
+        match create_dir_0700(&dir).await {
+            Ok(()) => break dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let stdout_path = log_dir.join("stdout.log");
+    let stderr_path = log_dir.join("stderr.log");
+    let status_path = log_dir.join(status_filename);
+    let proxy_log_path = network_config.as_ref().map(|_| log_dir.join("proxy.jsonl"));
+    let stdout_open = stdout_path.clone();
+    let stderr_open = stderr_path.clone();
+    let status_open = status_path.clone();
+    let (stdout, stderr, status_file, proxy_log) =
+        tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            let stdout = open_new_log_file(&stdout_open)?;
+            let stderr = open_new_log_file(&stderr_open)?;
+            let status = open_new_log_file(&status_open)?;
+            let proxy_log = match proxy_log_path {
+                Some(path) => Some(Arc::new(proxy::ProxyLog::create(&path)?)),
+                None => None,
+            };
+            Ok((stdout, stderr, status, proxy_log))
+        })
+        .await
+        .map_err(|error| std::io::Error::other(format!("log setup task failed: {error}")))??;
+
+    let mut env = BTreeMap::from([
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), "/home/sandbox".into()),
+        ("CARGO_HOME".into(), "/cargo".into()),
+        ("CARGO_TARGET_DIR".into(), "/output/target".into()),
+        ("TMPDIR".into(), "/tmp".into()),
+        ("PWD".into(), pwd.into()),
+    ]);
+    if network_config.is_some() {
+        for key in PROXY_ENV {
+            env.insert(key.into(), proxy::SANDBOX_PROXY_URL.into());
+        }
+        env.insert("no_proxy".into(), String::new());
+        env.insert("NO_PROXY".into(), String::new());
+    }
+    env.extend(spec.env.clone());
+    #[cfg(target_os = "linux")]
+    let (control_host, network_mount) = match &network_config {
+        Some((_, ca_certs)) => {
+            let (host, sandbox) = control_socketpair()?;
+            (Some(host), Some((sandbox, ca_certs.as_path())))
+        }
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let network_mount: Option<(std::os::fd::OwnedFd, &Path)> = None;
+
+    let relative_log = log_dir
+        .strip_prefix(&workspace)
+        .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
+    let mut argv = vec![spec.program.to_string_lossy().into_owned()];
+    argv.extend(spec.args.iter().cloned());
+    let started_at = crate::clock::now_rfc3339().map_err(StoreError::from)?;
+    let invocation_id = spec
+        .store
+        .begin_invocation(&ToolInvocation {
+            package_id: spec.package_id.clone(),
+            tool: spec.program.to_string_lossy().into_owned(),
+            argv,
+            env: env.clone(),
+            tool_version: spec.tool_version.clone(),
+            sandbox_mode: mode.as_str().into(),
+            exit_status: "running".into(),
+            started_at,
+            duration_ms: 0,
+            log_path: Some(relative_log.to_string_lossy().into_owned()),
+        })
+        .await?;
+    let started = Instant::now();
+
+    let (cgroup_scope, cgroup_procs_file) = match cgroups.prepare_scope() {
+        Ok(Some(prepared)) => (Some(prepared.scope), Some(prepared.procs_file)),
+        Ok(None) => (None, None),
+        Err(cause) => {
+            let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = spec
+                .store
+                .finish_invocation(invocation_id, &format!("setup_error:{cause}"), duration)
+                .await;
+            return Err(make_setup_err(cause, stderr_path));
+        }
+    };
+
+    let spawned = spawn_fn(PreparedExecution {
+        source,
+        sandbox_workdir,
+        log_dir,
+        env,
+        stdout,
+        stderr,
+        status_file,
+        cgroup_procs_file,
+        is_networked: network_config.is_some(),
+        network_mount,
+    });
+
+    let outcome = match spawned {
+        Err(SpawnFailure::Setup(cause)) => Err(make_setup_err(cause, stderr_path.clone())),
+        Err(SpawnFailure::Io(err)) => Err(SandboxError::Io(err)),
+        Ok(SpawnedSupervisor {
+            child,
+            _scratch_guard,
+        }) => {
+            let group = child.id();
+            let mut guard = ChildGuard { child, group };
+            let mut reaped = false;
+            let Some(deadline) = tokio::time::Instant::now().checked_add(spec.timeout) else {
+                guard.terminate();
+                if let Some(ref scope) = cgroup_scope {
+                    scope.terminate_and_cleanup();
+                }
+                let _ = guard.child.wait().await;
+                let _ = spec
+                    .store
+                    .finish_invocation(
+                        invocation_id,
+                        "supervision_error:command timeout overflows Instant",
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    )
+                    .await;
+                return Err(SandboxError::InvalidCommand(
+                    "command timeout overflows Instant".into(),
+                ));
+            };
+            let mut proxy_task: Option<proxy::ProxyTask> = None;
+            let supervised = async {
+                #[cfg(target_os = "linux")]
+                if let (Some(control), Some((policy, _)), Some(log)) =
+                    (control_host, &network_config, &proxy_log)
+                {
+                    let limit = spec.timeout.min(PROXY_SETUP_LIMIT);
+                    let listener = tokio::select! {
+                        received = receive_listener(control, limit) => received,
+                        exited = guard.child.wait() => {
+                            reaped = true;
+                            guard.group = None;
+                            let status = exited.map_err(SandboxError::Io)?;
+                            Err(format!(
+                                "sandbox exited ({status}) before providing the proxy listener"
+                            ))
+                        }
+                    };
+                    let listener = match listener {
+                        Ok(listener) => listener,
+                        Err(reason) => {
+                            if !reaped {
+                                guard.terminate();
+                                if let Some(ref scope) = cgroup_scope {
+                                    scope.terminate_and_cleanup();
+                                }
+                                let _ = guard.child.wait().await;
+                                reaped = true;
+                            }
+                            let mut cause = format!("sandbox proxy setup failed: {reason}");
+                            append_stderr_excerpt(&mut cause, &stderr_path).await;
+                            return Err(make_setup_err(cause, stderr_path.clone()));
+                        }
+                    };
+                    proxy_task = Some(proxy::ProxyTask::spawn(
+                        listener,
+                        policy.clone(),
+                        log.clone(),
+                    ));
+                }
+                let status = guard.child.wait().await.map_err(SandboxError::Io)?;
+                reaped = true;
+                guard.group = None;
+                Ok(status)
+            };
+            let supervised = tokio::time::timeout_at(deadline, supervised).await;
+            if let Some(task) = proxy_task.take()
+                && matches!(supervised, Ok(Ok(_)))
+            {
+                task.finish(PROXY_DRAIN_LIMIT).await;
+            }
+            let res = match supervised {
+                Ok(Ok(status)) => {
+                    const STATUS_LIMIT: usize = 64 * 1024;
+                    let report = read_bounded(&status_path, STATUS_LIMIT).await;
+                    let label = match mode {
+                        SandboxMode::Bwrap => "bubblewrap",
+                        SandboxMode::Native => "native sandbox",
+                    };
+                    let completion = match report {
+                        Ok(bytes) if bytes.len() <= STATUS_LIMIT => {
+                            check_supervisor_completion(label, &bytes, status)
+                        }
+                        Ok(_) => Err("sandbox status exceeded 64 KiB".into()),
+                        Err(error) => Err(format!("could not read sandbox status: {error}")),
+                    };
+                    match completion {
+                        Ok(code) => Ok(ProcessStatus::Exited(code)),
+                        Err(mut cause) => {
+                            cause.push_str(&format!(" (supervisor status: {status})"));
+                            append_stderr_excerpt(&mut cause, &stderr_path).await;
+                            Err(make_setup_err(cause, stderr_path.clone()))
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    if !reaped {
+                        guard.terminate();
+                        if let Some(ref scope) = cgroup_scope {
+                            scope.terminate_and_cleanup();
+                        }
+                        let _ = guard.child.wait().await;
+                    }
+                    Err(error)
+                }
+                Err(_) => {
+                    if !reaped {
+                        guard.terminate();
+                        if let Some(ref scope) = cgroup_scope {
+                            scope.terminate_and_cleanup();
+                        }
+                        let _ = guard.child.wait().await;
+                    }
+                    Ok(ProcessStatus::TimedOut)
+                }
+            };
+            drop(_scratch_guard);
+            res
+        }
+    };
+    drop(cgroup_scope);
+    let status_text = match &outcome {
+        Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
+        Ok(ProcessStatus::Signaled) => "signaled".into(),
+        Ok(ProcessStatus::TimedOut) => "timeout".into(),
+        Err(SandboxError::BwrapSetup { cause, .. } | SandboxError::NativeSetup { cause, .. }) => {
+            format!("setup_error:{cause}")
+        }
+        Err(error) => format!("supervision_error:{error}"),
+    };
+    spec.store
+        .finish_invocation(
+            invocation_id,
+            &status_text,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        )
+        .await?;
+    Ok(ProcessOutput {
+        status: outcome?,
+        stdout_path,
+        stderr_path,
+    })
 }
 
 #[cfg(test)]
@@ -1516,29 +1828,47 @@ mod tests {
         );
     }
 
+    fn test_bwrap(executable: impl Into<PathBuf>) -> BwrapSandbox {
+        BwrapSandbox {
+            executable: executable.into(),
+            cgroups: native::CgroupManager::detect(ResourceLimits::default()),
+        }
+    }
+
     #[tokio::test]
-    async fn native_and_auto_are_fail_closed_and_diagnostic() {
-        let native = match establish_sandbox(SandboxPreference::Native).await {
-            Ok(_) => panic!("native is not implemented"),
-            Err(error) => error,
-        };
-        assert_eq!(native.attempts.len(), 1);
-        assert!(native.to_string().contains("native"));
-        let result = establish_sandbox(SandboxPreference::Auto).await;
-        if let Err(error) = result {
-            assert_eq!(error.attempts.len(), 2);
-            assert!(error.to_string().contains("no sandbox available"));
-            assert!(error.to_string().contains("bubblewrap"));
-            assert!(error.to_string().contains("native"));
+    async fn native_and_auto_select_backend_or_fail_closed_with_diagnostics() {
+        match establish_sandbox(SandboxPreference::Native).await {
+            Ok(sb) => {
+                assert_eq!(sb.mode(), SandboxMode::Native);
+                assert!(sb.resource_limits_status().is_some());
+            }
+            Err(error) => {
+                assert_eq!(error.attempts.len(), 1);
+                assert!(error.to_string().contains("native"));
+            }
+        }
+        let bwrap_available = probe_bwrap().await.is_ok();
+        match establish_sandbox(SandboxPreference::Auto).await {
+            Ok(sb) => {
+                if bwrap_available {
+                    assert_eq!(sb.mode(), SandboxMode::Bwrap);
+                } else {
+                    assert_eq!(sb.mode(), SandboxMode::Native);
+                }
+            }
+            Err(error) => {
+                assert_eq!(error.attempts.len(), 2);
+                assert!(error.to_string().contains("no sandbox available"));
+                assert!(error.to_string().contains("bubblewrap"));
+                assert!(error.to_string().contains("native"));
+            }
         }
     }
 
     #[tokio::test]
     async fn rejects_network_and_unsafe_inputs_before_launch() {
         let (_dir, mut spec) = fixture().await;
-        let sandbox = BwrapSandbox {
-            executable: "/does/not/exist".into(),
-        };
+        let sandbox = test_bwrap("/does/not/exist");
         let mut invalid = proxy::ProxyPolicy::default();
         invalid.ports.clear();
         spec.network = NetworkAccess::Allowlist(invalid);
@@ -1602,9 +1932,7 @@ mod tests {
         let name = std::ffi::OsString::from_vec(b"invalid-\xff".to_vec());
         std::fs::create_dir(spec.source.join(&name)).unwrap();
         std::os::unix::fs::symlink(&name, spec.source.join("link")).unwrap();
-        let sandbox = BwrapSandbox {
-            executable: "/does/not/exist".into(),
-        };
+        let sandbox = test_bwrap("/does/not/exist");
         for subdir in [PathBuf::from(name), PathBuf::from("link")] {
             spec.source_subdir = subdir;
             assert!(matches!(
@@ -1628,9 +1956,7 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, spec.workspace.join("link")).unwrap();
         spec.log_dir = "link/child".into();
-        let sandbox = BwrapSandbox {
-            executable: "/does/not/exist".into(),
-        };
+        let sandbox = test_bwrap("/does/not/exist");
         assert!(matches!(
             sandbox.run(&spec).await,
             Err(SandboxError::InvalidCommand(_))
@@ -1652,9 +1978,7 @@ mod tests {
     #[tokio::test]
     async fn launch_failure_is_recorded_without_host_fallback() {
         let (dir, spec) = fixture().await;
-        let sandbox = BwrapSandbox {
-            executable: "/does/not/exist".into(),
-        };
+        let sandbox = test_bwrap("/does/not/exist");
         assert!(matches!(
             sandbox.run(&spec).await,
             Err(SandboxError::BwrapSetup { .. })
@@ -1689,7 +2013,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sandbox = BwrapSandbox { executable: script };
+        let sandbox = test_bwrap(script);
         spec.timeout = Duration::from_millis(100);
         let out = sandbox.run(&spec).await.unwrap();
         assert_eq!(out.status, ProcessStatus::TimedOut);
@@ -1850,7 +2174,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sandbox = BwrapSandbox { executable: script };
+        let sandbox = test_bwrap(script);
         spec.network = NetworkAccess::Allowlist(proxy::ProxyPolicy::default());
         let error = sandbox.run(&spec).await.unwrap_err();
         let SandboxError::BwrapSetup { cause, stderr_path } = error else {
