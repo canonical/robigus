@@ -8,7 +8,7 @@
 mod native;
 pub mod proxy;
 
-pub use native::{ResourceLimits, ResourceLimitsStatus};
+pub use native::{ResourceLimits, ResourceLimitsMode, ResourceLimitsStatus};
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -351,6 +351,14 @@ pub async fn establish_sandbox_with_limits(
     preference: SandboxPreference,
     limits: ResourceLimits,
 ) -> Result<Box<dyn Sandbox>, SandboxUnavailable> {
+    if let Err(cause) = limits.validate() {
+        return Err(SandboxUnavailable {
+            attempts: vec![SandboxAttempt {
+                mechanism: "resource limits validation".into(),
+                cause,
+            }],
+        });
+    }
     let mut attempts = Vec::new();
     if matches!(
         preference,
@@ -404,6 +412,11 @@ async fn probe_bwrap() -> Result<PathBuf, String> {
                 "{SANITIZER} is required to close inherited descriptors before bubblewrap"
             ));
         }
+        if !Path::new(PRLIMIT).is_file() {
+            return Err(format!(
+                "{PRLIMIT} is required to enforce per-namespace process limits inside bubblewrap"
+            ));
+        }
         check_bwrap_version(&executable).await?;
         // Probe with the full isolation policy used for real runs: overlays,
         // seccomp and descriptor sanitation. Availability means all of them work.
@@ -430,6 +443,7 @@ async fn probe_bwrap() -> Result<PathBuf, String> {
             status,
             Stdio::null(),
             Stdio::piped(),
+            None,
             None,
             ResourceLimits::default(),
             Duration::from_secs(10),
@@ -609,14 +623,20 @@ fn open_new_log_file(path: &Path) -> std::io::Result<std::fs::File> {
 const SANITIZER: &str = "/usr/bin/bash";
 
 /// The sanitizer script. It receives no untrusted text: `$1` is the
-/// space-separated list of descriptors to keep, `$2`–`$4` are numeric process
-/// `rlimit` bounds (`RLIMIT_CPU` seconds, `RLIMIT_NOFILE`, `RLIMIT_AS` KiB),
-/// built by robigus from constants, and the remaining words are bubblewrap and
-/// its arguments, passed as separate words and never evaluated. Descriptor
-/// numbers come from `/proc/self/fd` and are checked to be numeric before use.
-/// Closing happens in a single-threaded process, so no descriptor can be opened
-/// concurrently; the final check fails closed if any survives.
-const SANITIZE_FDS: &str = r#"keep=" $1 "; cpu="$2"; nofile="$3"; vmem="$4"; shift 4
+/// space-separated list of descriptors to keep, `$2` is the optional
+/// `cgroup.procs` descriptor for pre-exec cgroup v2 enrollment, `$3`–`$5` are
+/// numeric process `rlimit` bounds (`RLIMIT_CPU` seconds, `RLIMIT_NOFILE`,
+/// `RLIMIT_AS` KiB), built by robigus from constants, and the remaining words
+/// are bubblewrap and its arguments, passed as separate words and never
+/// evaluated. Descriptor numbers come from `/proc/self/fd` and are checked to
+/// be numeric before use. Closing happens in a single-threaded process, so no
+/// descriptor can be opened concurrently; every `ulimit` and descriptor check
+/// fails closed on error.
+const SANITIZE_FDS: &str = r#"keep=" $1 "; cgfd="$2"; cpu="$3"; nofile="$4"; vmem="$5"; shift 5
+if [ -n "$cgfd" ]; then
+  printf '0\n' >&"$cgfd" || { echo "robigus: failed to enroll in cgroup" >&2; exit 125; }
+  exec {cgfd}>&-
+fi
 for entry in /proc/self/fd/*; do
   fd=${entry##*/}
   case $fd in ''|*[!0-9]*) echo "robigus: unexpected descriptor entry" >&2; exit 125;; esac
@@ -631,15 +651,40 @@ for entry in /proc/self/fd/*; do
     case $target in /proc/*/fd) ;; *) echo "robigus: descriptor $fd survived sanitation" >&2; exit 125;; esac
   fi
 done
-ulimit -S -c 0 2>/dev/null || true
-ulimit -H -c 0 2>/dev/null || true
-if [ -n "$cpu" ]; then ulimit -S -t "$cpu" 2>/dev/null || true; ulimit -H -t "$cpu" 2>/dev/null || true; fi
-if [ -n "$nofile" ]; then ulimit -S -n "$nofile" 2>/dev/null || true; ulimit -H -n "$nofile" 2>/dev/null || true; fi
-if [ -n "$vmem" ]; then ulimit -S -v "$vmem" 2>/dev/null || true; ulimit -H -v "$vmem" 2>/dev/null || true; fi
+set_lim() {
+  flag="$1"; want="$2"
+  [ -n "$want" ] || return 0
+  hard=$(ulimit -H "$flag") || { echo "robigus: ulimit $flag query failed" >&2; exit 125; }
+  if [ "$hard" != "unlimited" ] && [ "$want" -gt "$hard" ]; then want="$hard"; fi
+  ulimit -S "$flag" "$want" || { echo "robigus: ulimit -S $flag failed" >&2; exit 125; }
+  ulimit -H "$flag" "$want" || { echo "robigus: ulimit -H $flag failed" >&2; exit 125; }
+}
+set_lim -c 0
+set_lim -t "$cpu"
+set_lim -n "$nofile"
+set_lim -v "$vmem"
 exec "$@""#;
 
 /// Descriptor number of the proxy control socket inside the sandbox.
 const CONTROL_FD: i32 = 4;
+
+/// Descriptor number of the `cgroup.procs` handle passed to [`SANITIZE_FDS`].
+#[cfg(target_os = "linux")]
+const CGROUP_PROCS_FD: i32 = 5;
+
+/// Fixed `util-linux` helper used inside `bubblewrap`'s user namespace to
+/// enforce per-userns `RLIMIT_NPROC` (`--nproc`) without invoking `bash`
+/// (which would inject `SHLVL` into the clean workload environment).
+const PRLIMIT: &str = "/usr/bin/prlimit";
+
+#[cfg(target_os = "linux")]
+fn clamped_nproc(desired: u64) -> u64 {
+    let current = rustix::process::getrlimit(rustix::process::Resource::Nproc);
+    match current.maximum {
+        Some(max) => desired.min(max),
+        None => desired,
+    }
+}
 
 /// Longest wait for the bootstrap to hand over the proxy listener.
 const PROXY_SETUP_LIMIT: Duration = Duration::from_secs(30);
@@ -762,17 +807,22 @@ fn isolated_command(
     stdout: Stdio,
     stderr: Stdio,
     network: Option<(std::os::fd::OwnedFd, &Path)>,
+    cgroup_procs: Option<std::fs::File>,
     limits: ResourceLimits,
     timeout: Duration,
 ) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     let filter = crate::sandbox_seccomp::filter_file()?;
     #[cfg(not(target_os = "linux"))]
-    return Err("bubblewrap sandboxing requires Linux".into());
+    {
+        let _ = cgroup_procs;
+        return Err("bubblewrap sandboxing requires Linux".into());
+    }
 
     #[cfg(target_os = "linux")]
     {
         use command_fds::{CommandFdExt, FdMapping};
+        limits.validate()?;
         let filter_fd = crate::sandbox_seccomp::FILTER_FD;
         let mut mappings = vec![FdMapping {
             parent_fd: filter.into(),
@@ -789,6 +839,15 @@ fn isolated_command(
         } else {
             None
         };
+        let cgfd_arg = if let Some(cg_file) = cgroup_procs {
+            mappings.push(FdMapping {
+                parent_fd: cg_file.into(),
+                child_fd: CGROUP_PROCS_FD,
+            });
+            CGROUP_PROCS_FD.to_string()
+        } else {
+            String::new()
+        };
         let mut cmd = Command::new(SANITIZER);
         cmd.env_clear()
             .kill_on_drop(true)
@@ -800,9 +859,10 @@ fn isolated_command(
         cmd.as_std_mut()
             .fd_mappings(mappings)
             .map_err(|error| format!("cannot map sandbox descriptors: {error}"))?;
-        let (rlimit_cpu_secs, rlimit_nofile, rlimit_as_bytes) = limits.effective_rlimits(timeout);
-        let nofile_arg = rlimit_nofile.map(|n| n.to_string()).unwrap_or_default();
-        let vmem_kib_arg = rlimit_as_bytes
+        let eff = limits.effective_rlimits(timeout);
+        let nofile_arg = eff.nofile.map(|n| n.to_string()).unwrap_or_default();
+        let vmem_kib_arg = eff
+            .as_bytes
             .map(|b| (b / 1024).max(1).to_string())
             .unwrap_or_default();
         cmd.args([
@@ -813,7 +873,8 @@ fn isolated_command(
             "robigus-fd-sanitizer",
         ])
         .arg(keep)
-        .arg(rlimit_cpu_secs.to_string())
+        .arg(cgfd_arg)
+        .arg(eff.cpu_secs.to_string())
         .arg(nofile_arg)
         .arg(vmem_kib_arg)
         .arg(executable)
@@ -827,6 +888,7 @@ fn isolated_command(
             "--unshare-net",
             "--unshare-ipc",
             "--unshare-uts",
+            "--unshare-cgroup-try",
             "--die-with-parent",
             "--new-session",
             "--cap-drop",
@@ -838,22 +900,12 @@ fn isolated_command(
         ])
         .arg(filter_fd.to_string());
         mount_runtime(&mut cmd, empty)?;
-        cmd.args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--tmpfs",
-            "/output",
-            "--tmpfs",
-            "/cargo",
-            "--tmpfs",
-            "/home",
-            "--dir",
-            "/home/sandbox",
-        ]);
+        let scratch_size = limits.scratch_tmpfs_bytes().to_string();
+        cmd.args(["--proc", "/proc", "--dev", "/dev"]);
+        for dir in ["/tmp", "/output", "/cargo", "/home"] {
+            cmd.args(["--size", &scratch_size, "--tmpfs", dir]);
+        }
+        cmd.args(["--dir", "/home/sandbox"]);
         match source_mount {
             SourceMount::ReadOnly => overlay_tree(&mut cmd, source, empty, Path::new("/source")),
             SourceMount::Scratch => {
@@ -1053,7 +1105,7 @@ impl Sandbox for BwrapSandbox {
     }
 
     fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
-        Some(self.cgroups.status().clone())
+        Some(self.cgroups.status())
     }
 
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
@@ -1078,12 +1130,20 @@ impl Sandbox for BwrapSandbox {
                     Stdio::from(prepared.stdout),
                     Stdio::from(prepared.stderr),
                     prepared.network_mount,
+                    prepared.cgroup_procs_file,
                     limits,
                     spec.timeout,
                 );
                 let mut cmd = launch.map_err(SpawnFailure::Setup)?;
                 #[cfg(unix)]
                 cmd.process_group(0);
+                #[cfg(target_os = "linux")]
+                if let Some(nproc) = limits.effective_rlimits(spec.timeout).nproc {
+                    let bounded = clamped_nproc(nproc);
+                    cmd.arg(PRLIMIT)
+                        .arg(format!("--nproc={bounded}:{bounded}"))
+                        .arg("--");
+                }
                 if prepared.is_networked {
                     cmd.args([
                         "/bin/sh",
@@ -1129,7 +1189,7 @@ impl Sandbox for native::NativeSandbox {
     }
 
     fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
-        Some(self.cgroups.status().clone())
+        Some(self.cgroups.status())
     }
 
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
@@ -1154,6 +1214,7 @@ impl Sandbox for native::NativeSandbox {
                         Stdio::from(prepared.stdout),
                         Stdio::from(prepared.stderr),
                         prepared.network_mount,
+                        prepared.cgroup_procs_file,
                         limits,
                         spec.timeout,
                     )
@@ -1195,6 +1256,7 @@ struct PreparedExecution<'a> {
     stdout: std::fs::File,
     stderr: std::fs::File,
     status_file: std::fs::File,
+    cgroup_procs_file: Option<std::fs::File>,
     is_networked: bool,
     #[cfg(target_os = "linux")]
     network_mount: Option<(std::os::fd::OwnedFd, &'a Path)>,
@@ -1219,6 +1281,10 @@ where
     MakeErr: Fn(String, PathBuf) -> SandboxError,
     SpawnFn: FnOnce(PreparedExecution<'_>) -> Result<SpawnedSupervisor, SpawnFailure>,
 {
+    cgroups
+        .limits()
+        .validate()
+        .map_err(SandboxError::InvalidCommand)?;
     let network_config = match &spec.network {
         NetworkAccess::Offline => None,
         NetworkAccess::Allowlist(policy) => {
@@ -1436,6 +1502,19 @@ where
         .await?;
     let started = Instant::now();
 
+    let (cgroup_scope, cgroup_procs_file) = match cgroups.prepare_scope() {
+        Ok(Some(prepared)) => (Some(prepared.scope), Some(prepared.procs_file)),
+        Ok(None) => (None, None),
+        Err(cause) => {
+            let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let _ = spec
+                .store
+                .finish_invocation(invocation_id, &format!("setup_error:{cause}"), duration)
+                .await;
+            return Err(make_setup_err(cause, stderr_path));
+        }
+    };
+
     let spawned = spawn_fn(PreparedExecution {
         source,
         sandbox_workdir,
@@ -1444,6 +1523,7 @@ where
         stdout,
         stderr,
         status_file,
+        cgroup_procs_file,
         is_networked: network_config.is_some(),
         network_mount,
     });
@@ -1456,7 +1536,6 @@ where
             _scratch_guard,
         }) => {
             let group = child.id();
-            let cgroup_scope = group.and_then(|pid| cgroups.enroll_process(pid));
             let mut guard = ChildGuard { child, group };
             let mut reaped = false;
             let Some(deadline) = tokio::time::Instant::now().checked_add(spec.timeout) else {
@@ -1573,11 +1652,11 @@ where
                     Ok(ProcessStatus::TimedOut)
                 }
             };
-            drop(cgroup_scope);
             drop(_scratch_guard);
             res
         }
     };
+    drop(cgroup_scope);
     let status_text = match &outcome {
         Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
         Ok(ProcessStatus::Signaled) => "signaled".into(),

@@ -645,6 +645,10 @@ fn config_rejects_unknown_fields_and_invalid_limits() {
         "[limits.extraction]\nmax_entries = 0\n",
         "[limits.extraction]\nmax_total_size = 0\n",
         "[limits.git]\ntimeout = 0\n",
+        "[limits.sandbox]\nmemory_max = 1024\n",
+        "[limits.sandbox]\npids_max = 2\n",
+        "[limits.sandbox]\ncpu_quota_percent = 0\n",
+        "[limits.sandbox]\nmax_open_files = 8\n",
     ] {
         fs::write(&config, contents).expect("invalid config fixture");
         cli(&dir)

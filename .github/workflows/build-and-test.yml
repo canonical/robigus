@@ -182,8 +182,13 @@ jobs:
             fi
             return "$status"
           }
+          # Probe an unconfined binary (`/usr/bin/python3`, unlike `/usr/bin/unshare`
+          # which carries its own Ubuntu AppArmor profile) so the check matches
+          # the compiled Rust test binaries exercising the native backend.
           probe_native_userns() {
-            timeout 10 unshare -Ur /usr/bin/true 2> "$RUNNER_TEMP/native-probe.err"
+            timeout 10 /usr/bin/python3 -I -S -c \
+              'import ctypes; assert ctypes.CDLL(None).unshare(0x10000000) == 0' \
+              2> "$RUNNER_TEMP/native-probe.err"
           }
           if ! probe_bwrap || ! probe_native_userns; then
             # Ubuntu restricts unprivileged user namespaces through AppArmor
@@ -224,12 +229,26 @@ jobs:
 
       # ROB_REQUIRE_BWRAP and ROB_REQUIRE_NATIVE turn every prerequisite skip
       # into a failure, so a green job means both backends' isolation assertions
-      # actually ran.
+      # actually ran. Run `cargo_analyzer` explicitly under ROB_REQUIRE_NATIVE=1
+      # as well, plus a systemd-delegated cgroup v2 pass (`ROB_REQUIRE_CGROUP_V2=1`).
       - name: Run required sandbox integration tests
         env:
           ROB_REQUIRE_BWRAP: "1"
           ROB_REQUIRE_NATIVE: "1"
         run: cargo test --locked -p robigus --test sandbox --test cargo_analyzer --test cpp_analyzer --test integration
+
+      - name: Run Cargo analyzer under native sandbox
+        env:
+          ROB_REQUIRE_NATIVE: "1"
+        run: cargo test --locked -p robigus --test cargo_analyzer
+
+      - name: Run delegated cgroup v2 enforcement tests
+        run: |
+          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" --scope -p Delegate=yes \
+            env PATH="$PATH" HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            ROB_REQUIRE_BWRAP=1 ROB_REQUIRE_NATIVE=1 ROB_REQUIRE_CGROUP_V2=1 \
+            cargo test --locked -p robigus --test sandbox cgroup_v2_delegation
 
   # Umbrella job for branch protection: point required status checks at this
   # single job instead of enumerating every job name.

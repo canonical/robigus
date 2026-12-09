@@ -486,6 +486,10 @@ impl Config {
                 }
             }
         }
+        self.analyzer_limits()
+            .resource_limits
+            .validate()
+            .map_err(CliError::Usage)?;
         Ok(())
     }
 

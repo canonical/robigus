@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use robigus::fetch::fetch_path;
+use robigus::registry::{IndexUrlPolicy, RegistrySpec, parse_exact_version};
 use robigus::{
-    Cache, CommandSpec, ExpandConfig, NetworkAccess, ProcessOutput, ProcessStatus, ProxyPolicy,
-    ResourceLimits, Sandbox, SandboxError, SandboxMode, SandboxPreference, SourceMount, Store,
-    establish_sandbox, establish_sandbox_with_limits, expand,
+    Cache, CommandSpec, CredentialSource, ExpandConfig, NetworkAccess, ProcessOutput,
+    ProcessStatus, ProxyPolicy, ResourceLimits, ResourceLimitsMode, Sandbox, SandboxError,
+    SandboxMode, SandboxPreference, SourceMount, Store, establish_sandbox,
+    establish_sandbox_with_limits, expand,
 };
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
@@ -1463,6 +1465,102 @@ print(' '.join(map(str, fds)))
     println!("ROB_FD_PROBE_COMPLETED");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "invoked in a subprocess by native::non_dumpable_host_process_establishes_and_runs_without_dumpable_window"]
+async fn non_dumpable_host_probe() {
+    use robigus::FetchOptions;
+    use robigus::fetch::{DownloadLimits, RegistrySource, SourceInput, fetch};
+    use std::os::unix::fs::MetadataExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let test = "non_dumpable_host_probe";
+    if std::env::var_os("ROB_NON_DUMPABLE_CHILD").is_none() {
+        skip_for(
+            SandboxPreference::Native,
+            test,
+            "requires the parent test's isolated process",
+        );
+        return;
+    }
+
+    // Trigger `robigus`'s real `CoreDumpGuard` (`PR_SET_DUMPABLE(0)` +
+    // `RLIMIT_CORE = 0`) by reading a registry token against a local mock index.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/config.json"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("WWW-Authenticate", "Cargo login_url=\"https://corp.test\""),
+        )
+        .mount(&server)
+        .await;
+
+    let spec = RegistrySpec::named_with_policy(
+        "corp",
+        &format!("sparse+{}/", server.uri()),
+        CredentialSource::Env {
+            registry: "corp".into(),
+        },
+        IndexUrlPolicy::InsecureHttpWithCredentialsForTests,
+    )
+    .expect("registry spec");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(tmp.path().join("cache"));
+    let _ = fetch(
+        SourceInput::Registry(RegistrySource {
+            registry: spec,
+            name: "privcrate".into(),
+            version: parse_exact_version("1.0.0").expect("version"),
+            digest: None,
+            allow_yanked: false,
+        }),
+        &cache,
+        &FetchOptions {
+            download: DownloadLimits::default(),
+            ..FetchOptions::default()
+        },
+    )
+    .await;
+
+    // On Linux, `PR_GET_DUMPABLE == 0` causes `/proc/self/status` to be owned
+    // by global `uid 0` rather than our unprivileged `geteuid()`.
+    assert_eq!(
+        std::fs::metadata("/proc/self/status")
+            .expect("stat /proc/self/status")
+            .uid(),
+        0,
+        "expected host process to be non-dumpable after reading registry token"
+    );
+
+    let Some(sandbox) = acquire_backend(SandboxPreference::Native, test).await else {
+        return;
+    };
+    let fixture = Fixture::new("printf non-dumpable-ok").await;
+    let output = sandbox
+        .run(&fixture.spec)
+        .await
+        .expect("run native sandbox from non-dumpable host");
+    assert_success(&output);
+    assert_eq!(
+        read_output(
+            &output.stdout_path,
+            &fixture.spec.workspace,
+            &fixture.spec.log_dir
+        ),
+        "non-dumpable-ok"
+    );
+    assert_eq!(
+        std::fs::metadata("/proc/self/status")
+            .expect("stat /proc/self/status after sandbox run")
+            .uid(),
+        0,
+        "host process must remain non-dumpable after native sandbox execution"
+    );
+    println!("ROB_NON_DUMPABLE_PROBE_OK");
+}
+
 // ============================================================================
 // WP-1.7 / WP-2.1 Bubblewrap suite
 // ============================================================================
@@ -1690,15 +1788,51 @@ async fn rlimits_and_metadata_resource_limits_posture_are_enforced_and_recorded(
     .await;
 }
 
+#[tokio::test]
+async fn cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf() {
+    check_cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf(
+        SandboxPreference::Bwrap,
+        "cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf",
+    )
+    .await;
+}
+
 async fn check_rlimits_and_metadata_resource_limits_posture_are_enforced_and_recorded(
     pref: SandboxPreference,
     test: &str,
 ) {
+    // Below-minimum limits must fail validation rather than being silently overridden.
+    for invalid in [
+        ResourceLimits {
+            memory_max_bytes: Some(1024),
+            ..ResourceLimits::default()
+        },
+        ResourceLimits {
+            pids_max: Some(2),
+            ..ResourceLimits::default()
+        },
+        ResourceLimits {
+            cpu_quota_percent: Some(0),
+            ..ResourceLimits::default()
+        },
+        ResourceLimits {
+            max_open_files: Some(8),
+            ..ResourceLimits::default()
+        },
+    ] {
+        assert!(
+            establish_sandbox_with_limits(pref, invalid).await.is_err(),
+            "expected invalid ResourceLimits {invalid:?} to fail closed"
+        );
+    }
+
+    // Use 256 MiB (< 4 GiB) and pids_max = 16 to verify exact 1:1 RLIMIT_AS
+    // and per-userns RLIMIT_NPROC fork-bomb containment without any 16 GiB floor.
     let limits = ResourceLimits {
-        memory_max_bytes: Some(2 * 1024 * 1024 * 1024),
-        pids_max: Some(256),
+        memory_max_bytes: Some(256 * 1024 * 1024),
+        pids_max: Some(16),
         cpu_quota_percent: Some(200),
-        max_open_files: Some(256),
+        max_open_files: Some(128),
     };
     let sandbox = match establish_sandbox_with_limits(pref, limits).await {
         Ok(sb) => sb,
@@ -1716,19 +1850,57 @@ async fn check_rlimits_and_metadata_resource_limits_posture_are_enforced_and_rec
         .resource_limits_status()
         .expect("resource_limits_status");
     assert!(matches!(
-        rl_status.mode.as_str(),
-        "cgroup_v2" | "rlimit_fallback"
+        rl_status.mode,
+        ResourceLimitsMode::CgroupV2 | ResourceLimitsMode::RlimitFallback
     ));
 
     let mut fixture = Fixture::new("").await;
     let script = r#"
-import resource
+import os, resource, time
+
 core_cur, core_max = resource.getrlimit(resource.RLIMIT_CORE)
 nofile_cur, nofile_max = resource.getrlimit(resource.RLIMIT_NOFILE)
 cpu_cur, _ = resource.getrlimit(resource.RLIMIT_CPU)
+as_cur, as_max = resource.getrlimit(resource.RLIMIT_AS)
+nproc_cur, nproc_max = resource.getrlimit(resource.RLIMIT_NPROC)
+
 assert core_cur == 0 and core_max == 0, f"core={core_cur},{core_max}"
-assert nofile_cur <= 256 and nofile_max <= 256, f"nofile={nofile_cur},{nofile_max}"
+assert nofile_cur <= 128 and nofile_max <= 128, f"nofile={nofile_cur},{nofile_max}"
 assert 0 < cpu_cur <= 30, f"cpu={cpu_cur}"
+assert as_cur <= 268435456 and as_max <= 268435456, f"as={as_cur},{as_max}"
+assert nproc_cur <= 16 and nproc_max <= 16, f"nproc={nproc_cur},{nproc_max}"
+
+# Cgroup namespace hides host cgroup hierarchy inside the sandbox.
+cg_text = open("/proc/self/cgroup").read().strip()
+assert cg_text == "0::/", f"unexpected /proc/self/cgroup: {cg_text}"
+
+# Allocating 320 MiB (> 256 MiB RLIMIT_AS) must fail with MemoryError.
+try:
+    _ = bytearray(320 * 1024 * 1024)
+    raise AssertionError("320 MiB allocation unexpectedly succeeded")
+except MemoryError:
+    pass
+
+# Fork loop must be stopped at <= 16 processes by pids.max / per-userns RLIMIT_NPROC.
+pids = []
+hit_cap = False
+try:
+    for _ in range(32):
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(0.25)
+            os._exit(0)
+        pids.append(pid)
+except BlockingIOError:
+    hit_cap = True
+finally:
+    for pid in pids:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+assert hit_cap and 0 < len(pids) <= 16, f"hit_cap={hit_cap}, spawned={len(pids)}"
 print("rlimits-ok")
 "#;
     let Some(stdout) = run_python(pref, sandbox.as_ref(), &mut fixture, test, script).await else {
@@ -1766,8 +1938,235 @@ print("rlimits-ok")
         expected_mode_str(pref)
     );
     let recorded_rl = &report.analysis.metadata.options["resource_limits"];
-    assert_eq!(recorded_rl["mode"], rl_status.mode);
+    assert_eq!(recorded_rl["mode"], rl_status.mode.as_str());
     assert_eq!(recorded_rl["cgroup_degraded"], rl_status.cgroup_degraded);
+}
+
+async fn check_cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf(
+    pref: SandboxPreference,
+    test: &str,
+) {
+    // Give `Bwrap` and `Native` distinct limit values so concurrent runs in the
+    // same test binary identify their own transient `robigus-run-*` leaf even
+    // when only a subset of `{memory, pids, cpu}` is delegated (for example,
+    // standard Ubuntu `systemd` user sessions delegate `memory` and `pids`,
+    // without `cpu`).
+    let (mem_bytes, pids_cap) = match pref {
+        SandboxPreference::Native => (68 * 1024 * 1024, 19),
+        SandboxPreference::Bwrap | SandboxPreference::Auto => (66 * 1024 * 1024, 17),
+    };
+    let limits = ResourceLimits {
+        memory_max_bytes: Some(mem_bytes),
+        pids_max: Some(pids_cap),
+        cpu_quota_percent: Some(150),
+        max_open_files: Some(128),
+    };
+    let sandbox = match establish_sandbox_with_limits(pref, limits).await {
+        Ok(sb) => sb,
+        Err(error) => {
+            skip_for(
+                pref,
+                test,
+                &format!("{error}; attempts: {:?}", error.attempts),
+            );
+            return;
+        }
+    };
+    let rl_status = sandbox
+        .resource_limits_status()
+        .expect("resource_limits_status");
+    if rl_status.mode != ResourceLimitsMode::CgroupV2 {
+        assert!(
+            std::env::var_os("ROB_REQUIRE_CGROUP_V2").as_deref() != Some(std::ffi::OsStr::new("1")),
+            "{test}: ROB_REQUIRE_CGROUP_V2=1 set, but cgroup v2 was degraded: {}",
+            rl_status.detail
+        );
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {test}: cgroup v2 not delegated ({})",
+            rl_status.detail
+        );
+        return;
+    }
+    assert!(!rl_status.cgroup_degraded);
+    let has_mem = rl_status
+        .detail
+        .split(&[':', ','][..])
+        .any(|s| s.trim() == "memory");
+    let has_pids = rl_status
+        .detail
+        .split(&[':', ','][..])
+        .any(|s| s.trim() == "pids");
+    let has_cpu = rl_status
+        .detail
+        .split(&[':', ','][..])
+        .any(|s| s.trim() == "cpu");
+    assert!(
+        has_mem || has_pids || has_cpu,
+        "expected at least one delegated controller in detail: {}",
+        rl_status.detail
+    );
+
+    if !Path::new("/usr/bin/python3").is_file() {
+        skip_for(pref, test, "/usr/bin/python3 is required");
+        return;
+    }
+
+    // Resolve the delegated parent cgroup directory on `/sys/fs/cgroup`.
+    let self_cg = std::fs::read_to_string("/proc/self/cgroup").expect("read /proc/self/cgroup");
+    let rel = self_cg
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("0:: entry in /proc/self/cgroup")
+        .trim();
+    let raw_cg_dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let parent_cg_dir =
+        if raw_cg_dir.file_name().and_then(|n| n.to_str()) == Some("robigus-supervisor") {
+            raw_cg_dir.parent().unwrap().to_path_buf()
+        } else {
+            raw_cg_dir
+        };
+
+    let mut fixture = Fixture::new("").await;
+    fixture.spec.program = PathBuf::from("/usr/bin/python3");
+    fixture.spec.args = vec![
+        "-I".into(),
+        "-S".into(),
+        "-c".into(),
+        r#"
+import os, time
+pid = os.fork()
+if pid == 0:
+    time.sleep(0.35)
+    os._exit(0)
+time.sleep(0.35)
+os.waitpid(pid, 0)
+print("cgroup-ok")
+"#
+        .into(),
+    ];
+
+    let expected_mem = mem_bytes.to_string();
+    let expected_pids = pids_cap.to_string();
+    let matches_our_leaf = {
+        let expected_mem = expected_mem.clone();
+        let expected_pids = expected_pids.clone();
+        move |p: &Path| -> Option<(String, String, String)> {
+            let mem = std::fs::read_to_string(p.join("memory.max")).unwrap_or_default();
+            let pids = std::fs::read_to_string(p.join("pids.max")).unwrap_or_default();
+            let cpu = std::fs::read_to_string(p.join("cpu.max")).unwrap_or_default();
+            if has_mem && mem.trim() != expected_mem {
+                return None;
+            }
+            if has_pids && pids.trim() != expected_pids {
+                return None;
+            }
+            if has_cpu && cpu.trim() != "150000 100000" {
+                return None;
+            }
+            Some((mem, pids, cpu))
+        }
+    };
+
+    let run_prefix = format!("robigus-run-{}-", std::process::id());
+    let parent_for_observer = parent_cg_dir.clone();
+    let prefix_for_observer = run_prefix.clone();
+    let matcher_for_observer = matches_our_leaf.clone();
+    let observer = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_multi_pid = false;
+        let mut observed_limits = None;
+        while Instant::now() < deadline {
+            if let Ok(entries) = std::fs::read_dir(&parent_for_observer) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with(&prefix_for_observer) {
+                        let p = entry.path();
+                        let Some(vals) = matcher_for_observer(&p) else {
+                            continue;
+                        };
+                        let procs =
+                            std::fs::read_to_string(p.join("cgroup.procs")).unwrap_or_default();
+                        let pid_count = procs.lines().filter(|l| !l.trim().is_empty()).count();
+                        observed_limits = Some(vals);
+                        // Pre-fork enrollment means supervisor + sandbox init +
+                        // python parent + python child (>= 3 PIDs) all reside in
+                        // `robigus-run-*`, never just the outer supervisor!
+                        if pid_count >= 3 {
+                            observed_multi_pid = true;
+                            return (observed_limits, observed_multi_pid);
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        (observed_limits, observed_multi_pid)
+    });
+
+    let output = sandbox
+        .run(&fixture.spec)
+        .await
+        .expect("run cgroup v2 workload");
+    assert_success(&output);
+    let (observed_limits, observed_multi_pid) = observer.await.expect("observer task");
+    let (mem, pids, cpu) = observed_limits.expect("robigus-run-* leaf must be observable on host");
+    if has_mem {
+        assert_eq!(mem.trim(), expected_mem);
+    }
+    if has_pids {
+        assert_eq!(pids.trim(), expected_pids);
+    }
+    if has_cpu {
+        assert_eq!(cpu.trim(), "150000 100000");
+    }
+    assert!(
+        observed_multi_pid,
+        "expected workload descendants (>= 3 PIDs), not just outer supervisor, in cgroup.procs"
+    );
+
+    // This invocation's leaf directory must be removed once `sandbox.run()` returns.
+    let lingering: Vec<_> = std::fs::read_dir(&parent_cg_dir)
+        .expect("read parent cgroup")
+        .flatten()
+        .filter(|e| {
+            e.file_name().to_string_lossy().starts_with(&run_prefix)
+                && matches_our_leaf(&e.path()).is_some()
+        })
+        .collect();
+    assert!(
+        lingering.is_empty(),
+        "expected transient cgroup leaf cleanup, found: {lingering:?}"
+    );
+
+    // Both backends bound `/tmp` tmpfs via `size=scratch_tmpfs_bytes()` (and
+    // `memory.max` when `memory` is delegated), so writing 76 MiB of
+    // incompressible data into `/tmp` must fail rather than consuming host
+    // RAM or swap.
+    let mut mem_fixture = Fixture::new("").await;
+    mem_fixture.spec.program = PathBuf::from("/usr/bin/python3");
+    mem_fixture.spec.args = vec![
+        "-I".into(),
+        "-S".into(),
+        "-c".into(),
+        r#"
+import os
+chunk = os.urandom(1024 * 1024)
+with open("/tmp/exceed.bin", "wb") as fh:
+    for _ in range(76):
+        fh.write(chunk)
+"#
+        .into(),
+    ];
+    let mem_out = sandbox
+        .run(&mem_fixture.spec)
+        .await
+        .expect("run tmpfs/cgroup over-allocation check");
+    assert_ne!(
+        mem_out.status,
+        ProcessStatus::Exited(0),
+        "76 MiB tmpfs write inside {mem_bytes}-byte sandbox unexpectedly succeeded"
+    );
 }
 
 // ============================================================================
@@ -2004,44 +2403,105 @@ mod native {
     }
 
     #[tokio::test]
+    async fn cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf() {
+        check_cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf(
+            SandboxPreference::Native,
+            "native::cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scratch_source_mount_supports_writes_exceeding_16_mib() {
+        let test = "native::scratch_source_mount_supports_writes_exceeding_16_mib";
+        let Some(sandbox) = acquire_backend(SandboxPreference::Native, test).await else {
+            return;
+        };
+        let mut fixture = Fixture::new("").await;
+        fixture.spec.source_mount = SourceMount::Scratch;
+        // Write 24 MiB inside `/source` (> the old 16 MiB `stage` cap) and
+        // verify it succeeds while leaving the host source tree untouched.
+        let script = r#"
+with open("/source/generated-24mib.bin", "wb") as fh:
+    chunk = b"x" * (1024 * 1024)
+    for _ in range(24):
+        fh.write(chunk)
+import os
+assert os.path.getsize("/source/generated-24mib.bin") == 24 * 1024 * 1024
+print("scratch-24mib-ok")
+"#;
+        let Some(stdout) = run_python(
+            SandboxPreference::Native,
+            sandbox.as_ref(),
+            &mut fixture,
+            test,
+            script,
+        )
+        .await
+        else {
+            return;
+        };
+        assert_eq!(stdout, "scratch-24mib-ok");
+        assert!(
+            !fixture.spec.source.join("generated-24mib.bin").exists(),
+            "scratch write leaked into host source directory"
+        );
+    }
+
+    #[tokio::test]
     async fn landlock_enforces_filesystem_boundaries_and_auto_falls_back() {
         let test = "native::landlock_enforces_filesystem_boundaries_and_auto_falls_back";
         let Some(sandbox) = acquire_backend(SandboxPreference::Native, test).await else {
             return;
         };
 
-        // `/dev` is mounted as a writable `tmpfs` (not `MS_RDONLY`), so only the
-        // `HardRequirement` Landlock ruleset prevents creating new files inside
-        // `/dev` while still allowing writes to `/dev/null` and scratch tmpfs
-        // trees (`/tmp`, `/output`, `/cargo`, `/home/sandbox`).
-        let fixture = Fixture::new(
-            r#"set -eu
-            if (printf denied > /robigus-landlock-root) 2>/dev/null; then exit 21; fi
-            if (printf denied > /dev/robigus-landlock-dev) 2>/dev/null; then exit 22; fi
-            printf ok > /dev/null
-            printf '#!/bin/sh\necho nope\n' > /dev/shm/exec-probe
-            chmod +x /dev/shm/exec-probe 2>/dev/null || true
-            if (/dev/shm/exec-probe) 2>/dev/null; then exit 23; fi
-            printf ok > /tmp/ok
-            printf ok > /output/ok
-            printf ok > /cargo/ok
-            printf ok > /home/sandbox/ok
-            printf landlock-enforced"#,
+        // Both `/` and `/dev` are mounted as writable `tmpfs` (not `MS_RDONLY`),
+        // so opening new files there fails specifically with `EACCES` (from the
+        // `HardRequirement` Landlock ruleset) rather than `EROFS`.
+        let mut fixture = Fixture::new("").await;
+        let script = r#"
+import errno, os
+
+for path in ("/robigus-landlock-root", "/dev/robigus-landlock-dev"):
+    try:
+        os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+        raise AssertionError(f"unexpectedly created {path}")
+    except OSError as exc:
+        assert exc.errno == errno.EACCES, f"{path}: expected EACCES, got {exc.errno} ({exc})"
+
+with open("/dev/null", "wb") as fh:
+    fh.write(b"ok")
+
+for writable in ("/tmp/ok", "/output/ok", "/cargo/ok", "/home/sandbox/ok"):
+    with open(writable, "wb") as fh:
+        fh.write(b"ok")
+
+# `/proc` has `non_exec_ro_access` (no `AccessFs::Execute`), so attempting to
+# `execv` a readable `/proc` entry fails with `EACCES`.
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execv("/proc/self/cmdline", ["/proc/self/cmdline"])
+        os._exit(91)
+    except OSError as exc:
+        os._exit(0 if exc.errno == errno.EACCES else 92)
+_, st = os.waitpid(pid, 0)
+assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"proc exec check status={st}"
+
+print("landlock-enforced")
+"#;
+        let Some(stdout) = run_python(
+            SandboxPreference::Native,
+            sandbox.as_ref(),
+            &mut fixture,
+            test,
+            script,
         )
-        .await;
-        let output = sandbox
-            .run(&fixture.spec)
-            .await
-            .expect("run Landlock boundary probe");
-        assert_success(&output);
-        assert_eq!(
-            read_output(
-                &output.stdout_path,
-                &fixture.spec.workspace,
-                &fixture.spec.log_dir
-            ),
-            "landlock-enforced"
-        );
+        .await
+        else {
+            return;
+        };
+        assert_eq!(stdout, "landlock-enforced");
 
         // Whenever `Native` can be established, `SandboxPreference::Auto` MUST
         // succeed (selecting `Bwrap` if usable, else falling back to `Native`).
@@ -2053,6 +2513,38 @@ mod native {
         } else {
             assert_eq!(auto_sb.mode(), SandboxMode::Native);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn non_dumpable_host_process_establishes_and_runs_without_dumpable_window() {
+        let test = "native::non_dumpable_host_process_establishes_and_runs_without_dumpable_window";
+        if acquire_backend(SandboxPreference::Native, test)
+            .await
+            .is_none()
+        {
+            return;
+        }
+
+        let current_exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(current_exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "non_dumpable_host_probe",
+                "--nocapture",
+            ])
+            .env("ROB_NON_DUMPABLE_CHILD", "1")
+            .env("ROBIGUS_REGISTRY_CORP_TOKEN", "canary-non-dumpable-secret")
+            .output()
+            .expect("run non-dumpable host probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("ROB_NON_DUMPABLE_PROBE_OK"),
+            "non-dumpable probe failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
     }
 
     #[tokio::test]

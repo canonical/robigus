@@ -7,27 +7,42 @@
 //! is selected, [`NativeSandbox`] provides the identical §10.2 isolation
 //! boundary directly via Linux kernel primitives:
 //!
-//! 1. **Outer supervisor** (single-threaded child after `fork()`): unshares
-//!    user, mount, PID, network, IPC, and UTS namespaces (`nix::sched::unshare`),
-//!    writes `setgroups` / `uid_map` / `gid_map`, forks the sandbox init
-//!    process (PID 1 inside the new PID namespace), waits for workload `execve`
-//!    confirmation over a `CLOEXEC` pipe, and supervises PID 1 to record an
-//!    unforgeable JSON completion report outside the sandbox's PID namespace.
-//! 2. **Sandbox PID 1** (init inside the new namespaces): sets
-//!    `PR_SET_PDEATHSIG(SIGKILL)`, `setsid()`, and `PR_SET_DUMPABLE(0)`; brings
-//!    `lo` up inside the isolated network namespace; constructs a `MS_PRIVATE`
-//!    tmpfs root populated with `nodev,nosuid` read-only OverlayFS mounts for
-//!    `/usr`, `/lib`, `/lib64`, `/etc/ssl/certs`, and `/source` (or a tmpfs-backed
-//!    scratch OverlayFS for [`SourceMount::Scratch`]), minimal `/dev` and
-//!    `/proc`, and writable tmpfs trees (`/tmp`, `/output`, `/cargo`,
-//!    `/home/sandbox`); pivots root and detaches the host filesystem; disables
-//!    nested user namespaces (`user.max_user_namespaces = 0`); closes its own
-//!    stdio descriptors; drops capabilities and installs seccomp; and reaps all
-//!    descendants until the workload (PID 2) exits.
-//! 3. **Workload PID 2**: applies per-process `rlimit`s, restricts itself with a
-//!    `HardRequirement` [`landlock`] ruleset (read-only `/usr`, `/proc`,
-//!    `/etc/ssl/certs`, and `/source` under `ReadOnly`; read-write tmpfs trees
-//!    and `/source` under `Scratch`), drops all ambient/bounding/effective
+//! 1. **Mapped user-namespace helper**: before spawning the supervisor, a
+//!    minimal `/bin/sh` helper unshares `CLONE_NEWUSER` and `execve`s `/bin/sh`
+//!    (replacing any inherited process memory without ever calling
+//!    `PR_SET_DUMPABLE(1)`), allowing the host process to configure
+//!    `setgroups` / `uid_map` / `gid_map` and capture an `OwnedFd` to the
+//!    mapped user namespace.
+//! 2. **Outer supervisor** (single-threaded child after `fork()`): resets
+//!    inherited signal handlers, sets `RLIMIT_CORE = 0` and
+//!    `PR_SET_DUMPABLE(0)`, enrolls itself into the pre-created per-invocation
+//!    cgroup v2 leaf (before any child forks, so PID 1 and the workload inherit
+//!    it), joins the mapped user namespace via `setns`, unshares mount, PID,
+//!    network, IPC, UTS, and cgroup namespaces (`nix::sched::unshare`), forks
+//!    the sandbox init process (PID 1 inside the new PID namespace) along with
+//!    a liveness pipe, waits for workload `execve` confirmation over a
+//!    `CLOEXEC` pipe, and supervises PID 1 to record an unforgeable JSON
+//!    completion report outside the sandbox's PID namespace.
+//! 3. **Sandbox PID 1** (init inside the new namespaces): sets
+//!    `PR_SET_PDEATHSIG(SIGKILL)` and verifies the outer supervisor is still
+//!    alive over the liveness pipe, calls `setsid()` and `PR_SET_DUMPABLE(0)`;
+//!    brings `lo` up inside the isolated network namespace; constructs a
+//!    `MS_PRIVATE` tmpfs root populated with `nodev,nosuid` read-only OverlayFS
+//!    mounts for `/usr`, `/lib`, `/lib64`, `/etc/ssl/certs`, and `/source` (or
+//!    a size-bounded tmpfs-backed scratch OverlayFS for [`SourceMount::Scratch`]),
+//!    minimal `/dev` and `/proc`, and size-bounded writable tmpfs trees
+//!    (`/tmp`, `/output`, `/cargo`, `/home/sandbox`); pivots root and detaches
+//!    the host filesystem; disables nested user namespaces
+//!    (`user.max_user_namespaces = 0`); closes its own stdio descriptors;
+//!    verifies capability drop and seccomp installation before unblocking PID 2
+//!    with an explicit ready byte; and reaps all descendants until PID 2 exits.
+//! 4. **Workload PID 2**: sets `PR_SET_PDEATHSIG(SIGKILL)` and verifies PID 1's
+//!    ready byte, applies checked per-process / per-userns `rlimit`s
+//!    (`RLIMIT_CORE = 0`, `RLIMIT_CPU`, `RLIMIT_AS`, `RLIMIT_NOFILE`,
+//!    `RLIMIT_NPROC`), restricts itself with a `HardRequirement` [`landlock`]
+//!    ruleset (read-only `/usr` and `/source` under `ReadOnly`; non-executable
+//!    read-only `/proc` and `/etc/ssl/certs`; read-write tmpfs trees and
+//!    `/source` under `Scratch`), drops all ambient/bounding/effective
 //!    capabilities, installs the compiled [`seccompiler`] BPF socket/keyring/
 //!    `io_uring` policy, sanitizes descriptors via `close_range`, and `execve`s
 //!    the fixed shell wrapper.
@@ -40,6 +55,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -86,16 +102,94 @@ pub struct ResourceLimits {
     pub max_open_files: Option<u64>,
 }
 
+/// Computed per-process / per-userns `rlimit` bounds for one execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct EffectiveRlimits {
+    pub(super) cpu_secs: u64,
+    pub(super) nofile: Option<u64>,
+    pub(super) as_bytes: Option<u64>,
+    pub(super) nproc: Option<u64>,
+}
+
 impl ResourceLimits {
-    /// Computes effective `(cpu_secs, nofile, as_bytes)` process `rlimit` bounds
-    /// for a single execution with wall-clock `timeout`.
-    pub(super) fn effective_rlimits(self, timeout: Duration) -> (u64, Option<u64>, Option<u64>) {
-        let cpu_secs = timeout.as_secs().saturating_add(5).max(1);
-        let nofile = self.max_open_files.map(|n| n.max(32));
-        let as_bytes = self
-            .memory_max_bytes
-            .map(|m| m.saturating_mul(4).max(16 * 1024 * 1024 * 1024));
-        (cpu_secs, nofile, as_bytes)
+    /// Minimum accepted `memory_max_bytes` (16 MiB).
+    pub const MIN_MEMORY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+    /// Minimum accepted `pids_max` (8 processes/threads).
+    pub const MIN_PIDS_MAX: u64 = 8;
+    /// Minimum accepted `max_open_files` (32 descriptors).
+    pub const MIN_MAX_OPEN_FILES: u64 = 32;
+
+    /// Validates that configured limits meet minimum operational floors without
+    /// silently overriding caller-configured values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use robigus::ResourceLimits;
+    ///
+    /// assert!(ResourceLimits::default().validate().is_ok());
+    /// let too_small = ResourceLimits {
+    ///     pids_max: Some(2),
+    ///     ..ResourceLimits::default()
+    /// };
+    /// assert!(too_small.validate().is_err());
+    /// ```
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(mem) = self.memory_max_bytes
+            && mem < Self::MIN_MEMORY_MAX_BYTES
+        {
+            return Err(format!(
+                "sandbox memory_max ({mem} bytes) must be at least {} bytes (16 MiB)",
+                Self::MIN_MEMORY_MAX_BYTES
+            ));
+        }
+        if let Some(pids) = self.pids_max
+            && pids < Self::MIN_PIDS_MAX
+        {
+            return Err(format!(
+                "sandbox pids_max ({pids}) must be at least {}",
+                Self::MIN_PIDS_MAX
+            ));
+        }
+        if self.cpu_quota_percent == Some(0) {
+            return Err("sandbox cpu_quota_percent must be positive".into());
+        }
+        if let Some(nofile) = self.max_open_files
+            && nofile < Self::MIN_MAX_OPEN_FILES
+        {
+            return Err(format!(
+                "sandbox max_open_files ({nofile}) must be at least {}",
+                Self::MIN_MAX_OPEN_FILES
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes effective `rlimit` bounds (`RLIMIT_CPU`, `RLIMIT_NOFILE`,
+    /// 1:1 `RLIMIT_AS`, and per-userns `RLIMIT_NPROC`) for one execution.
+    pub(super) fn effective_rlimits(self, timeout: Duration) -> EffectiveRlimits {
+        EffectiveRlimits {
+            cpu_secs: timeout.as_secs().saturating_add(5).max(1),
+            nofile: self.max_open_files,
+            as_bytes: self.memory_max_bytes,
+            nproc: self.pids_max,
+        }
+    }
+
+    /// Computes the `size=` cap in bytes for writable tmpfs mounts (`/tmp`,
+    /// `/output`, `/cargo`, `/home`, and the `SourceMount::Scratch` backing
+    /// tmpfs), bounding untrusted tmpfs consumption even in `rlimit_fallback`
+    /// mode while providing at least 512 MiB by default.
+    pub(super) fn scratch_tmpfs_bytes(self) -> u64 {
+        match self.memory_max_bytes {
+            Some(mem) => (mem / 2).clamp(16 * 1024 * 1024, 2 * 1024 * 1024 * 1024),
+            None => 512 * 1024 * 1024,
+        }
+    }
+
+    /// Computes the `size=` cap in bytes for `/dev/shm`.
+    pub(super) fn shm_tmpfs_bytes(self) -> u64 {
+        (self.scratch_tmpfs_bytes() / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
     }
 }
 
@@ -110,17 +204,37 @@ impl Default for ResourceLimits {
     }
 }
 
+/// Enforcement mechanism for [`ResourceLimitsStatus`] (spec §10.2; WP-3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceLimitsMode {
+    /// Delegated cgroup v2 controllers (`memory.max`, `pids.max`, `cpu.max`)
+    /// enforced on a per-invocation transient leaf cgroup.
+    CgroupV2,
+    /// Degraded to wall-clock timeouts, per-userns `RLIMIT_NPROC`, per-process
+    /// `rlimit`s, and `size=`-bounded tmpfs mounts.
+    RlimitFallback,
+}
+
+impl ResourceLimitsMode {
+    /// Canonical string representation (`"cgroup_v2"` or `"rlimit_fallback"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CgroupV2 => "cgroup_v2",
+            Self::RlimitFallback => "rlimit_fallback",
+        }
+    }
+}
+
 /// Observed resource-limit enforcement posture of an established sandbox,
 /// persisted in `AnalysisMetadata.options["resource_limits"]` (spec §10.2;
 /// WP-3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLimitsStatus {
-    /// `"cgroup_v2"` when cgroup v2 controller limits are enforced, or
-    /// `"rlimit_fallback"` when degraded to wall-clock timeouts and process
-    /// `rlimit`s.
-    pub mode: String,
+    /// Enforcement mechanism (`cgroup_v2` or `rlimit_fallback`).
+    pub mode: ResourceLimitsMode,
     /// `true` when cgroup v2 delegation was unavailable and the sandbox fell
-    /// back to wall-clock timeouts and per-process limits.
+    /// back to wall-clock timeouts and `rlimit` bounds.
     pub cgroup_degraded: bool,
     /// Environment-independent summary of active controllers or the fallback
     /// reason.
@@ -134,10 +248,20 @@ pub(super) struct CgroupManager {
     parent_dir: Option<PathBuf>,
     controllers: Vec<String>,
     status: ResourceLimitsStatus,
+    runtime_degradation: Arc<Mutex<Option<ResourceLimitsStatus>>>,
     limits: ResourceLimits,
 }
 
+/// Pre-created transient leaf cgroup and its open `cgroup.procs` descriptor,
+/// ready for pre-fork/pre-exec enrollment before any workload child spawns.
+#[derive(Debug)]
+pub(super) struct PreparedCgroupScope {
+    pub(super) scope: CgroupScope,
+    pub(super) procs_file: std::fs::File,
+}
+
 static NEXT_CGROUP_SEQ: AtomicU64 = AtomicU64::new(0);
+static CGROUP_DETECT_LOCK: Mutex<()> = Mutex::new(());
 
 impl CgroupManager {
     /// Probes `/proc/self/cgroup` and `/sys/fs/cgroup` to determine whether the
@@ -169,6 +293,9 @@ impl CgroupManager {
         limits: ResourceLimits,
         require_cgroup2_magic: bool,
     ) -> Self {
+        let _detect_guard = CGROUP_DETECT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(target_os = "linux")]
         if require_cgroup2_magic {
             const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
@@ -197,24 +324,95 @@ impl CgroupManager {
         #[cfg(not(target_os = "linux"))]
         let _ = require_cgroup2_magic;
 
-        let Some(rel_path) = parse_unified_cgroup_path(self_cgroup_text) else {
+        // Re-read `/proc/self/cgroup` under `CGROUP_DETECT_LOCK` when probing
+        // the live `/sys/fs/cgroup` hierarchy in case a sibling thread just
+        // migrated this process into `robigus-supervisor`.
+        let live_cg_buf;
+        let effective_cg_text = if require_cgroup2_magic
+            && let Ok(fresh) = std::fs::read_to_string("/proc/self/cgroup")
+        {
+            live_cg_buf = fresh;
+            live_cg_buf.as_str()
+        } else {
+            self_cgroup_text
+        };
+
+        let Some(rel_path) = parse_unified_cgroup_path(effective_cg_text) else {
             return Self::degraded(
                 limits,
                 "no unified cgroup v2 entry in /proc/self/cgroup; fell back to wall-clock timeouts and process rlimits",
             );
         };
 
-        let parent_dir = if rel_path.is_empty() || rel_path == "/" {
+        let raw_dir = if rel_path.is_empty() || rel_path == "/" {
             cgroup_root.to_path_buf()
         } else {
             cgroup_root.join(rel_path.trim_start_matches('/'))
         };
 
-        if !parent_dir.is_dir() {
+        if !raw_dir.is_dir() {
             return Self::degraded(
                 limits,
                 "current cgroup v2 directory is not accessible; fell back to wall-clock timeouts and process rlimits",
             );
+        }
+
+        // If an earlier `detect` call (in this process or a parent `cargo`
+        // runner) already migrated the scope into `robigus-supervisor`, reuse
+        // its parent cgroup rather than nesting deeper on each call.
+        let self_leaf_name = "robigus-supervisor";
+        let parent_dir = if raw_dir.file_name().and_then(|n| n.to_str()) == Some(self_leaf_name)
+            && let Some(parent) = raw_dir.parent()
+            && parent.starts_with(cgroup_root)
+        {
+            parent.to_path_buf()
+        } else {
+            raw_dir.clone()
+        };
+
+        // Satisfy cgroup v2's "no internal processes" rule: when `robigus` is
+        // launched inside a newly delegated scope (e.g. `systemd-run --user
+        // --scope -p Delegate=yes cargo test`), `parent_dir/cgroup.procs` holds
+        // our PID (and any wrapper shell / `cargo` parent in the same scope) and
+        // `cgroup.subtree_control` is initially empty. Moving all processes in
+        // `parent_dir/cgroup.procs` into `parent_dir/robigus-supervisor` vacates
+        // `parent_dir/cgroup.procs` so `+memory +pids +cpu` can be enabled on
+        // `parent_dir/cgroup.subtree_control` for sibling `robigus-run-*` leaves.
+        if let Ok(avail_text) = std::fs::read_to_string(parent_dir.join("cgroup.controllers")) {
+            let available: Vec<&str> = avail_text.split_whitespace().collect();
+            let desired: Vec<&str> = ["memory", "pids", "cpu"]
+                .into_iter()
+                .filter(|c| available.contains(c))
+                .collect();
+            if !desired.is_empty() {
+                let current_sub =
+                    std::fs::read_to_string(parent_dir.join("cgroup.subtree_control"))
+                        .unwrap_or_default();
+                let enabled: Vec<&str> = current_sub.split_whitespace().collect();
+                if desired.iter().any(|c| !enabled.contains(c)) {
+                    let host_leaf = parent_dir.join(self_leaf_name);
+                    if std::fs::create_dir_all(&host_leaf).is_ok() {
+                        let procs_list = std::fs::read_to_string(parent_dir.join("cgroup.procs"))
+                            .unwrap_or_default();
+                        for pid_str in procs_list.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                            let _ = write_existing_cgroup_file(
+                                &host_leaf.join("cgroup.procs"),
+                                &format!("{pid_str}\n"),
+                            );
+                        }
+                        let _ = write_existing_cgroup_file(
+                            &host_leaf.join("cgroup.procs"),
+                            &format!("{}\n", std::process::id()),
+                        );
+                        for ctrl in &desired {
+                            let _ = write_existing_cgroup_file(
+                                &parent_dir.join("cgroup.subtree_control"),
+                                &format!("+{ctrl}\n"),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let seq = NEXT_CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -253,10 +451,11 @@ impl CgroupManager {
             parent_dir: Some(parent_dir),
             controllers: active,
             status: ResourceLimitsStatus {
-                mode: "cgroup_v2".to_string(),
+                mode: ResourceLimitsMode::CgroupV2,
                 cgroup_degraded: false,
                 detail,
             },
+            runtime_degradation: Arc::new(Mutex::new(None)),
             limits,
         }
     }
@@ -266,58 +465,104 @@ impl CgroupManager {
             parent_dir: None,
             controllers: Vec::new(),
             status: ResourceLimitsStatus {
-                mode: "rlimit_fallback".to_string(),
+                mode: ResourceLimitsMode::RlimitFallback,
                 cgroup_degraded: true,
                 detail: reason.to_string(),
             },
+            runtime_degradation: Arc::new(Mutex::new(None)),
             limits,
         }
     }
 
-    pub(super) fn status(&self) -> &ResourceLimitsStatus {
-        &self.status
+    pub(super) fn status(&self) -> ResourceLimitsStatus {
+        if let Ok(guard) = self.runtime_degradation.lock()
+            && let Some(ref degraded) = *guard
+        {
+            return degraded.clone();
+        }
+        self.status.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn parent_dir(&self) -> Option<&Path> {
+        self.parent_dir.as_deref()
     }
 
     pub(super) fn limits(&self) -> ResourceLimits {
         self.limits
     }
 
-    /// Creates a transient per-invocation leaf cgroup, configures `memory.max`,
-    /// `pids.max`, and `cpu.max`, and enrolls `pid` into `cgroup.procs`.
-    /// Returns `None` when operating in `rlimit_fallback` mode or if transient
-    /// leaf creation fails.
-    pub(super) fn enroll_process(&self, pid: u32) -> Option<CgroupScope> {
-        let parent = self.parent_dir.as_ref()?;
+    fn record_runtime_failure(&self, cause: &str) {
+        if let Ok(mut guard) = self.runtime_degradation.lock() {
+            *guard = Some(ResourceLimitsStatus {
+                mode: ResourceLimitsMode::RlimitFallback,
+                cgroup_degraded: true,
+                detail: format!("cgroup v2 leaf setup failed at runtime: {cause}"),
+            });
+        }
+    }
+
+    /// Creates a transient per-invocation leaf cgroup **before** spawning the
+    /// sandbox supervisor, writes exact `memory.max`, `pids.max`, and `cpu.max`
+    /// limits (failing closed on any write error), and returns an open
+    /// `cgroup.procs` descriptor for pre-fork/pre-exec self-enrollment.
+    pub(super) fn prepare_scope(&self) -> Result<Option<PreparedCgroupScope>, String> {
+        let Some(parent) = self.parent_dir.as_ref() else {
+            return Ok(None);
+        };
         let seq = NEXT_CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
         let leaf = parent.join(format!("robigus-run-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&leaf).ok()?;
+        std::fs::create_dir(&leaf).map_err(|e| {
+            let msg = format!("cannot create cgroup v2 leaf {}: {e}", leaf.display());
+            self.record_runtime_failure(&msg);
+            msg
+        })?;
 
-        if self.controllers.iter().any(|c| c == "memory")
-            && let Some(mem) = self.limits.memory_max_bytes
-        {
-            let bounded = mem.max(16 * 1024 * 1024);
-            let _ = std::fs::write(leaf.join("memory.max"), format!("{bounded}\n"));
-        }
-        if self.controllers.iter().any(|c| c == "pids")
-            && let Some(pids) = self.limits.pids_max
-        {
-            let bounded = pids.max(8);
-            let _ = std::fs::write(leaf.join("pids.max"), format!("{bounded}\n"));
-        }
-        if self.controllers.iter().any(|c| c == "cpu")
-            && let Some(pct) = self.limits.cpu_quota_percent
-        {
-            let period_us: u64 = 100_000;
-            let quota_us = u64::from(pct).saturating_mul(1_000).max(1_000);
-            let _ = std::fs::write(leaf.join("cpu.max"), format!("{quota_us} {period_us}\n"));
-        }
+        let configure = || -> Result<std::fs::File, String> {
+            if self.controllers.iter().any(|c| c == "memory")
+                && let Some(mem) = self.limits.memory_max_bytes
+            {
+                write_existing_cgroup_file(&leaf.join("memory.max"), &format!("{mem}\n"))
+                    .map_err(|e| format!("cannot write memory.max={mem}: {e}"))?;
+                // Best-effort swap cap: `memory.swap.max` lacks `CFTYPE_NS_DELEGATABLE`
+                // on standard unprivileged leaves (so `EACCES` is expected there),
+                // but succeeds when explicitly delegated.
+                let _ = write_existing_cgroup_file(&leaf.join("memory.swap.max"), "0\n");
+            }
+            if self.controllers.iter().any(|c| c == "pids")
+                && let Some(pids) = self.limits.pids_max
+            {
+                write_existing_cgroup_file(&leaf.join("pids.max"), &format!("{pids}\n"))
+                    .map_err(|e| format!("cannot write pids.max={pids}: {e}"))?;
+            }
+            if self.controllers.iter().any(|c| c == "cpu")
+                && let Some(pct) = self.limits.cpu_quota_percent
+            {
+                let period_us: u64 = 100_000;
+                let quota_us = u64::from(pct).saturating_mul(1_000).max(1_000);
+                write_existing_cgroup_file(
+                    &leaf.join("cpu.max"),
+                    &format!("{quota_us} {period_us}\n"),
+                )
+                .map_err(|e| format!("cannot write cpu.max='{quota_us} {period_us}': {e}"))?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(leaf.join("cgroup.procs"))
+                .map_err(|e| format!("cannot open {}: {e}", leaf.join("cgroup.procs").display()))
+        };
 
-        if std::fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")).is_err() {
-            let _ = std::fs::remove_dir(&leaf);
-            return None;
+        match configure() {
+            Ok(procs_file) => Ok(Some(PreparedCgroupScope {
+                scope: CgroupScope { leaf_dir: leaf },
+                procs_file,
+            })),
+            Err(err) => {
+                let _ = std::fs::remove_dir(&leaf);
+                self.record_runtime_failure(&err);
+                Err(err)
+            }
         }
-
-        Some(CgroupScope { leaf_dir: leaf })
     }
 }
 
@@ -361,6 +606,12 @@ fn is_file_writable(path: &Path) -> bool {
     std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
+fn write_existing_cgroup_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
 /// Native Linux sandbox backend (Landlock + seccomp + namespaces; WP-3.5).
 #[derive(Debug)]
 pub(super) struct NativeSandbox {
@@ -389,7 +640,9 @@ pub(super) async fn probe_native(limits: ResourceLimits) -> Result<NativeSandbox
             return Err("/usr/bin/true was not found for native sandbox probe".into());
         }
 
-        // Verify Landlock LSM is enabled in the running kernel before spawning.
+        // Verify Landlock LSM and seccomp policy, then run a real end-to-end
+        // probe before inspecting cgroup delegation.
+        limits.validate()?;
         let _ = linux_impl::detect_landlock_abi()?;
         let _ = crate::sandbox_seccomp::bpf_program()?;
 
@@ -414,6 +667,7 @@ pub(super) async fn probe_native(limits: ResourceLimits) -> Result<NativeSandbox
             status_file,
             Stdio::null(),
             Stdio::piped(),
+            None,
             None,
             limits,
             Duration::from_secs(10),
@@ -471,7 +725,8 @@ pub(super) mod linux_impl {
     use tokio::process::{Child, Command};
 
     use super::{
-        CONTROL_FD, NETWORK_WRAPPER, PROXY_BOOTSTRAP, RUNTIME_TREES, ResourceLimits, SourceMount,
+        CONTROL_FD, EffectiveRlimits, NETWORK_WRAPPER, PROXY_BOOTSTRAP, RUNTIME_TREES,
+        ResourceLimits, SourceMount,
     };
 
     pub(in crate::sandbox) struct LaunchedNative {
@@ -513,23 +768,27 @@ pub(super) mod linux_impl {
     }
 
     struct PreparedNativePlan {
-        uid_map: CString,
-        gid_map: CString,
+        userns_fd: OwnedFd,
+        cgroup_procs_file: Option<std::fs::File>,
         stage_dir: CString,
+        stage_tmpfs_opts: CString,
         stage_empty: CString,
         newroot_dir: CString,
         newroot_proc: CString,
         newroot_dev: CString,
         newroot_dev_shm: CString,
+        shm_tmpfs_opts: CString,
         newroot_dev_pts: CString,
         newroot_dev_fd: CString,
         newroot_dev_stdin: CString,
         newroot_dev_stdout: CString,
         newroot_dev_stderr: CString,
         newroot_tmp: CString,
+        tmp_tmpfs_opts: CString,
         newroot_output: CString,
         newroot_cargo: CString,
         newroot_home: CString,
+        dir_tmpfs_opts: CString,
         newroot_home_sandbox: CString,
         newroot_oldroot: CString,
         runtime_entries: Vec<RuntimePlan>,
@@ -539,14 +798,13 @@ pub(super) mod linux_impl {
         workdir: CString,
         ruleset_fd: OwnedFd,
         ro_access: BitFlags<AccessFs>,
+        non_exec_ro_access: BitFlags<AccessFs>,
         rw_access: BitFlags<AccessFs>,
         dev_dir_access: BitFlags<AccessFs>,
         dev_node_access: BitFlags<AccessFs>,
         shm_access: BitFlags<AccessFs>,
         seccomp_prog: seccompiler::BpfProgram,
-        rlimit_cpu_secs: u64,
-        rlimit_as_bytes: Option<u64>,
-        rlimit_nofile: Option<u64>,
+        rlimits: EffectiveRlimits,
         status_raw_fd: i32,
         control_raw_fd: Option<i32>,
         _argv_cstrs: Vec<CString>,
@@ -592,6 +850,86 @@ pub(super) mod linux_impl {
             .map_err(|_| format!("path {:?} contains an interior NUL byte", path))
     }
 
+    /// Creates an unprivileged user namespace via an `execve`'d `/bin/sh`
+    /// helper and writes `setgroups` / `uid_map` / `gid_map` from the host.
+    ///
+    /// Because `/bin/sh` replaces the process's memory image via `execve` (which
+    /// resets `dumpable = 1` only after `robigus`'s address space is gone), no
+    /// process holding `robigus` memory ever calls `PR_SET_DUMPABLE(1)`.
+    fn create_mapped_userns() -> Result<OwnedFd, String> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let mut helper = std::process::Command::new("/bin/sh");
+        helper
+            .env_clear()
+            .args(["-c", "printf R; IFS= read -r _ || true"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // SAFETY: `pre_exec` performs zero heap allocations and never sets
+        // `PR_SET_DUMPABLE(1)`; `execve("/bin/sh")` replaces the memory image.
+        unsafe {
+            helper.pre_exec(|| {
+                reset_signal_handlers_post_fork();
+                if set_rlimit_checked(libc::RLIMIT_CORE, 0).is_err() {
+                    libc::_exit(125);
+                }
+                let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    write_setup_err(b"unshare(CLONE_NEWUSER)", last_errno());
+                    libc::_exit(125);
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = helper
+            .spawn()
+            .map_err(|e| format!("cannot spawn userns helper /bin/sh: {e}"))?;
+        let pid = child.id();
+
+        let mut ready = [0u8; 1];
+        let got_ready = child
+            .stdout
+            .as_mut()
+            .and_then(|out| out.read_exact(&mut ready).ok())
+            .is_some_and(|()| ready[0] == b'R');
+
+        if !got_ready {
+            drop(child.stdin.take());
+            let mut err_buf = String::new();
+            if let Some(mut err_pipe) = child.stderr.take() {
+                let _ = err_pipe.read_to_string(&mut err_buf);
+            }
+            let status = child.wait();
+            let detail = err_buf.trim();
+            if !detail.is_empty() {
+                return Err(detail.to_string());
+            }
+            return Err(format!("userns helper exited unexpectedly ({status:?})"));
+        }
+
+        let euid = rustix::process::geteuid().as_raw();
+        let egid = rustix::process::getegid().as_raw();
+        let map_result = std::fs::write(format!("/proc/{pid}/setgroups"), "deny\n")
+            .and_then(|()| {
+                std::fs::write(format!("/proc/{pid}/uid_map"), format!("{euid} {euid} 1\n"))
+            })
+            .and_then(|()| {
+                std::fs::write(format!("/proc/{pid}/gid_map"), format!("{egid} {egid} 1\n"))
+            })
+            .and_then(|()| std::fs::File::open(format!("/proc/{pid}/ns/user")));
+
+        drop(child.stdin.take());
+        let _ = child.wait();
+
+        let ns_file =
+            map_result.map_err(|e| format!("native sandbox: uid_map/gid_map failed ({e})"))?;
+        Ok(OwnedFd::from(ns_file))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::sandbox) fn spawn_native_command(
         source: &Path,
@@ -604,11 +942,14 @@ pub(super) mod linux_impl {
         stdout: Stdio,
         stderr: Stdio,
         network: Option<(OwnedFd, &Path)>,
+        cgroup_procs_file: Option<std::fs::File>,
         limits: ResourceLimits,
         timeout: Duration,
     ) -> Result<LaunchedNative, String> {
+        limits.validate()?;
         let abi = detect_landlock_abi()?;
         let ro_access = AccessFs::from_read(abi);
+        let non_exec_ro_access = ro_access & !BitFlags::from(AccessFs::Execute);
         let rw_access = AccessFs::from_all(abi);
         let dev_dir_access = AccessFs::ReadDir | AccessFs::ReadFile;
         let file_dev_rights =
@@ -626,6 +967,7 @@ pub(super) mod linux_impl {
             .ok_or_else(|| "Landlock ruleset did not produce a file descriptor".to_string())?;
 
         let seccomp_prog = crate::sandbox_seccomp::bpf_program()?;
+        let userns_fd = create_mapped_userns()?;
 
         let scratch_guard = tempfile::tempdir()
             .map_err(|e| format!("cannot create native sandbox staging directory: {e}"))?;
@@ -796,31 +1138,40 @@ pub(super) mod linux_impl {
         let mut envp_ptrs: Vec<usize> = envp_cstrs.iter().map(|c| c.as_ptr() as usize).collect();
         envp_ptrs.push(0);
 
-        let euid = rustix::process::geteuid().as_raw();
-        let egid = rustix::process::getegid().as_raw();
-        let uid_map = CString::new(format!("{euid} {euid} 1\n")).map_err(|e| e.to_string())?;
-        let gid_map = CString::new(format!("{egid} {egid} 1\n")).map_err(|e| e.to_string())?;
-
-        let (rlimit_cpu_secs, rlimit_nofile, rlimit_as_bytes) = limits.effective_rlimits(timeout);
+        let rlimits = limits.effective_rlimits(timeout);
+        let scratch_bytes = limits.scratch_tmpfs_bytes();
+        let shm_bytes = limits.shm_tmpfs_bytes();
+        let stage_tmpfs_opts =
+            CString::new(format!("mode=0700,size={scratch_bytes}")).map_err(|e| e.to_string())?;
+        let shm_tmpfs_opts =
+            CString::new(format!("mode=1777,size={shm_bytes}")).map_err(|e| e.to_string())?;
+        let tmp_tmpfs_opts =
+            CString::new(format!("mode=1777,size={scratch_bytes}")).map_err(|e| e.to_string())?;
+        let dir_tmpfs_opts =
+            CString::new(format!("mode=0755,size={scratch_bytes}")).map_err(|e| e.to_string())?;
 
         let plan = PreparedNativePlan {
-            uid_map,
-            gid_map,
+            userns_fd,
+            cgroup_procs_file,
             stage_dir: cstr_path(&stage_path)?,
+            stage_tmpfs_opts,
             stage_empty,
             newroot_dir: cstr_path(&newroot_path)?,
             newroot_proc: cstr_path(&newroot_path.join("proc"))?,
             newroot_dev: cstr_path(&newroot_path.join("dev"))?,
             newroot_dev_shm: cstr_path(&newroot_path.join("dev/shm"))?,
+            shm_tmpfs_opts,
             newroot_dev_pts: cstr_path(&newroot_path.join("dev/pts"))?,
             newroot_dev_fd: cstr_path(&newroot_path.join("dev/fd"))?,
             newroot_dev_stdin: cstr_path(&newroot_path.join("dev/stdin"))?,
             newroot_dev_stdout: cstr_path(&newroot_path.join("dev/stdout"))?,
             newroot_dev_stderr: cstr_path(&newroot_path.join("dev/stderr"))?,
             newroot_tmp: cstr_path(&newroot_path.join("tmp"))?,
+            tmp_tmpfs_opts,
             newroot_output: cstr_path(&newroot_path.join("output"))?,
             newroot_cargo: cstr_path(&newroot_path.join("cargo"))?,
             newroot_home: cstr_path(&newroot_path.join("home"))?,
+            dir_tmpfs_opts,
             newroot_home_sandbox: cstr_path(&newroot_path.join("home/sandbox"))?,
             newroot_oldroot: cstr_path(&newroot_path.join("oldroot"))?,
             runtime_entries,
@@ -830,14 +1181,13 @@ pub(super) mod linux_impl {
             workdir: cstr_path(sandbox_workdir)?,
             ruleset_fd,
             ro_access,
+            non_exec_ro_access,
             rw_access,
             dev_dir_access,
             dev_node_access,
             shm_access,
             seccomp_prog,
-            rlimit_cpu_secs,
-            rlimit_as_bytes,
-            rlimit_nofile,
+            rlimits,
             status_raw_fd: status_file.as_raw_fd(),
             control_raw_fd: control_fd_holder.as_ref().map(AsRawFd::as_raw_fd),
             _argv_cstrs: wrapper_args,
@@ -889,78 +1239,93 @@ pub(super) mod linux_impl {
         // supervisor never calls `execve`, so an inherited handler would fire
         // when `pid1` exits and panic on its closed self-pipe (`EBADF`).
         reset_signal_handlers_post_fork();
-        // Ensure core dumps remain disabled, and temporarily set `dumpable = 1`
-        // across `unshare` + `uid_map`/`gid_map` writes: if the host `robigus`
-        // process previously read a registry token (`PR_SET_DUMPABLE = 0`), the
-        // forked child inherits `dumpable = 0`, which causes the kernel to mark
-        // `/proc/self/{setgroups,uid_map,gid_map}` as `root:root` (`nobody` in
-        // the new user namespace) and reject writes with `EACCES`.
-        set_rlimit_clamped(libc::RLIMIT_CORE, 0);
-        unsafe {
-            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+
+        // Keep core dumps disabled and mark this supervisor strictly non-dumpable.
+        if let Err((step, errno)) = set_rlimit_checked(libc::RLIMIT_CORE, 0) {
+            write_setup_err(step, errno);
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
+        }
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            write_setup_err(b"prctl(PR_SET_DUMPABLE=0)", last_errno());
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
         }
 
-        // 1. Unshare user, mount, PID, network, IPC, and UTS namespaces.
+        // 1. Enroll the outer supervisor into the pre-created per-invocation
+        //    leaf cgroup BEFORE forking `pid1`, so `pid1` and `pid2` inherit
+        //    `memory.max` / `pids.max` / `cpu.max` from birth.
+        if let Some(ref cg_file) = plan.cgroup_procs_file
+            && let Err(errno) = write_all_fd(cg_file.as_raw_fd(), b"0\n")
+        {
+            write_setup_err(b"cgroup.procs enroll", errno);
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
+        }
+
+        // 2. Join the pre-mapped user namespace (created via the `execve`'d
+        //    helper without ever calling `PR_SET_DUMPABLE(1)`), then unshare
+        //    mount, PID, network, IPC, UTS, and cgroup namespaces.
+        if unsafe { libc::setns(plan.userns_fd.as_raw_fd(), libc::CLONE_NEWUSER) } != 0 {
+            write_setup_err(b"setns(CLONE_NEWUSER)", last_errno());
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
+        }
+
         if let Err(err) = unshare(
-            CloneFlags::CLONE_NEWUSER
-                | CloneFlags::CLONE_NEWNS
+            CloneFlags::CLONE_NEWNS
                 | CloneFlags::CLONE_NEWPID
                 | CloneFlags::CLONE_NEWNET
                 | CloneFlags::CLONE_NEWIPC
-                | CloneFlags::CLONE_NEWUTS,
+                | CloneFlags::CLONE_NEWUTS
+                | CloneFlags::CLONE_NEWCGROUP,
         ) {
-            unsafe {
-                let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-            }
             write_setup_err(b"unshare namespaces", err as i32);
             close_fds_from(3);
             // SAFETY: terminating forked child immediately on setup error.
             unsafe { libc::_exit(125) };
         }
 
-        let map_res = write_proc_file(c"/proc/self/setgroups", b"deny\n")
-            .and_then(|()| write_proc_file(c"/proc/self/uid_map", plan.uid_map.as_bytes()))
-            .and_then(|()| write_proc_file(c"/proc/self/gid_map", plan.gid_map.as_bytes()));
-        unsafe {
-            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-        }
-        if let Err(errno) = map_res {
-            write_setup_err(b"uid_map/gid_map", errno);
-            close_fds_from(3);
-            unsafe { libc::_exit(125) };
-        }
-
-        // 2. Create `CLOEXEC` setup pipe so the supervisor knows whether PID 2
-        //    reached `execve` before releasing `Command::spawn()` in the parent.
+        // 3. Create `CLOEXEC` setup pipe (confirms PID 2 reached `execve`) and
+        //    supervisor-liveness pipe (closes the pre-`PR_SET_PDEATHSIG` window).
         let mut setup_fds = [-1i32; 2];
-        // SAFETY: `setup_fds` is a valid 2-element array.
-        if unsafe { libc::pipe2(setup_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            write_setup_err(b"pipe2(setup)", last_errno());
+        let mut liveness_fds = [-1i32; 2];
+        if unsafe { libc::pipe2(setup_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+            || unsafe { libc::pipe2(liveness_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+        {
+            write_setup_err(b"pipe2(setup/liveness)", last_errno());
             close_fds_from(3);
             unsafe { libc::_exit(125) };
         }
         let setup_read = setup_fds[0];
         let setup_write = setup_fds[1];
+        let liveness_read = liveness_fds[0];
+        let liveness_write = liveness_fds[1];
 
-        // 3. Fork Sandbox PID 1 via raw `clone3`/`clone` syscall (bypassing
-        //    glibc's `fork()` wrapper, whose `__malloc_fork_lock_parent` aborts
-        //    with `SIGABRT` if a sibling thread in the parent was mid-allocation
-        //    when `Command::spawn` cloned this supervisor).
-        let pid1 = raw_fork_sigchld();
+        // 4. Fork Sandbox PID 1 (`std::process::Command::spawn` already ran
+        //    glibc's `fork()` atfork handlers when cloning this supervisor, so
+        //    `libc::fork()` keeps glibc's thread/TID state consistent).
+        let pid1 = unsafe { libc::fork() };
         if pid1 < 0 {
             write_setup_err(b"fork(pid1)", last_errno());
             close_fds_from(3);
             unsafe { libc::_exit(125) };
         }
         if pid1 == 0 {
-            unsafe { libc::close(setup_read) };
-            run_pid1_init(plan, setup_write);
+            unsafe {
+                libc::close(setup_read);
+                libc::close(liveness_write);
+            }
+            run_pid1_init(plan, setup_write, liveness_read);
         }
 
         // --- Outer supervisor ---
-        unsafe { libc::close(setup_write) };
-        if let Some(ctrl) = plan.control_raw_fd {
-            unsafe { libc::close(ctrl) };
+        unsafe {
+            libc::close(setup_write);
+            libc::close(liveness_read);
+            if let Some(ctrl) = plan.control_raw_fd {
+                libc::close(ctrl);
+            }
         }
 
         // Wait for PID 2 `execve` (EOF -> 0 bytes) or setup failure (1 byte).
@@ -977,28 +1342,30 @@ pub(super) mod linux_impl {
             unsafe { libc::_exit(125) };
         }
 
-        // Keep ONLY `status_fd` at fd 3 and close all fds >= 4 (including
-        // `std::process::Command`'s internal `CLOEXEC` exec-error pipe so
-        // `cmd.spawn()` on the Tokio runtime returns `Ok(Child)` immediately!).
-        let status_fd = if plan.status_raw_fd == 3 {
-            3
-        } else {
-            // SAFETY: `status_raw_fd` is open; duplicating onto 3.
-            let rc = unsafe { libc::dup2(plan.status_raw_fd, 3) };
-            if rc < 0 {
-                close_fds_from(3);
-                unsafe { libc::_exit(125) };
-            }
-            3
-        };
-        // Close stdin/stdout/stderr in the outer supervisor too so the workload
-        // exclusively owns the log stream lifetimes, and close everything >= 4.
+        // Place `status_fd` at fd 3 and `liveness_write` at fd 4 (duplicating
+        // above 10 first so they cannot collide), close stdio, and close all
+        // fds >= 5 (releasing `std::process::Command`'s internal `CLOEXEC` pipe
+        // so `cmd.spawn()` returns `Ok(Child)` immediately while keeping
+        // `liveness_write` alive until supervisor exit).
+        let status_hi = unsafe { libc::fcntl(plan.status_raw_fd, libc::F_DUPFD_CLOEXEC, 10) };
+        let live_hi = unsafe { libc::fcntl(liveness_write, libc::F_DUPFD_CLOEXEC, 10) };
+        if status_hi < 0 || live_hi < 0 {
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
+        }
+        if unsafe { libc::dup3(status_hi, 3, libc::O_CLOEXEC) } < 0
+            || unsafe { libc::dup3(live_hi, 4, libc::O_CLOEXEC) } < 0
+        {
+            close_fds_from(3);
+            unsafe { libc::_exit(125) };
+        }
+        let status_fd = 3;
         unsafe {
             libc::close(0);
             libc::close(1);
             libc::close(2);
         }
-        close_fds_from(4);
+        close_fds_from(5);
 
         let mut st: i32 = 0;
         if waitpid_eintr(pid1, &mut st) < 0 {
@@ -1015,7 +1382,7 @@ pub(super) mod linux_impl {
         }
     }
 
-    fn run_pid1_init(plan: &PreparedNativePlan, setup_write: i32) -> ! {
+    fn run_pid1_init(plan: &PreparedNativePlan, setup_write: i32, liveness_read: i32) -> ! {
         let fail = |step: &[u8], errno: i32| -> ! {
             write_setup_err(step, errno);
             let _ = write_all_fd(setup_write, b"E");
@@ -1025,14 +1392,30 @@ pub(super) mod linux_impl {
             }
         };
 
-        // Die immediately if the outer supervisor is terminated, start a fresh
-        // session, and mark PID 1 non-dumpable so `/proc/1` is protected.
+        // Install `PR_SET_PDEATHSIG(SIGKILL)` and immediately verify over
+        // `liveness_read` that the outer supervisor did not die between `fork`
+        // and `prctl` (`getppid()` is 0 inside a new PID namespace).
         unsafe {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
                 fail(b"prctl(PDEATHSIG)", last_errno());
             }
-            let _ = libc::setsid();
-            let _ = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            let mut pfd = libc::pollfd {
+                fd: liveness_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let poll_rc = libc::poll(&mut pfd, 1, 0);
+            libc::close(liveness_read);
+            if poll_rc < 0 || (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            {
+                fail(b"supervisor exited before PDEATHSIG", libc::EPIPE);
+            }
+            if libc::setsid() < 0 {
+                fail(b"setsid", last_errno());
+            }
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                fail(b"prctl(PR_SET_DUMPABLE=0)", last_errno());
+            }
         }
 
         if let Err(errno) = bring_up_loopback() {
@@ -1054,7 +1437,7 @@ pub(super) mod linux_impl {
         }
 
         // Fork Workload PID 2 synchronized by `ready_pipe` so PID 1 closes
-        // fds 0/1/2 BEFORE PID 2 executes user code (`command_cannot_forge_status_through_pid_one_stdin`).
+        // fds 0/1/2 and hardens itself BEFORE PID 2 executes user code.
         let mut ready_fds = [-1i32; 2];
         if unsafe { libc::pipe2(ready_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             fail(b"pipe2(ready)", last_errno());
@@ -1062,7 +1445,7 @@ pub(super) mod linux_impl {
         let ready_read = ready_fds[0];
         let ready_write = ready_fds[1];
 
-        let pid2 = raw_fork_sigchld();
+        let pid2 = unsafe { libc::fork() };
         if pid2 < 0 {
             fail(b"fork(pid2)", last_errno());
         }
@@ -1072,27 +1455,49 @@ pub(super) mod linux_impl {
         }
 
         // --- Sandbox PID 1 init loop ---
-        // Close stdio and setup/control/ruleset fds via `close_fds_from(3)`
-        // (without running any Rust destructors), then unblock PID 2!
-        let ctrl_fd_opt = plan.control_raw_fd;
-        let status_fd = plan.status_raw_fd;
+        // Move `ready_write` onto fd 3 and `setup_write` onto fd 4, close stdio
+        // and all other fds, verify capability drop + seccomp installation, and
+        // ONLY THEN send `"G"` on `ready_write` to release PID 2.
+        unsafe { libc::close(ready_read) };
+        let ready_hi = unsafe { libc::fcntl(ready_write, libc::F_DUPFD_CLOEXEC, 10) };
+        let setup_hi = unsafe { libc::fcntl(setup_write, libc::F_DUPFD_CLOEXEC, 10) };
+        if ready_hi < 0 || setup_hi < 0 {
+            let err = last_errno();
+            unsafe { libc::kill(pid2, libc::SIGKILL) };
+            fail(b"fcntl(pid1 pipes)", err);
+        }
+        if unsafe { libc::dup3(ready_hi, 3, libc::O_CLOEXEC) } < 0
+            || unsafe { libc::dup3(setup_hi, 4, libc::O_CLOEXEC) } < 0
+        {
+            let err = last_errno();
+            unsafe { libc::kill(pid2, libc::SIGKILL) };
+            fail(b"dup3(pid1 pipes)", err);
+        }
         unsafe {
             libc::close(0);
             libc::close(1);
             libc::close(2);
-            libc::close(ready_read);
-            libc::close(setup_write);
-            libc::close(status_fd);
-            if let Some(ctrl) = ctrl_fd_opt {
-                libc::close(ctrl);
-            }
-            // Closing `ready_write` signals PID 2 that `/proc/1/fd/{0,1,2}` are gone.
-            libc::close(ready_write);
         }
-        close_fds_from(3);
+        close_fds_from(5);
 
-        let _ = drop_all_capabilities();
-        let _ = install_seccomp(&plan.seccomp_prog);
+        if drop_all_capabilities().is_err() || install_seccomp(&plan.seccomp_prog).is_err() {
+            unsafe { libc::kill(pid2, libc::SIGKILL) };
+            let _ = write_all_fd(4, b"E");
+            unsafe {
+                libc::close(3);
+                libc::close(4);
+                libc::_exit(125);
+            }
+        }
+
+        unsafe { libc::close(4) };
+        if write_all_fd(3, b"G").is_err() {
+            unsafe {
+                libc::close(3);
+                libc::_exit(125);
+            }
+        }
+        unsafe { libc::close(3) };
 
         // Reap all descendants until `pid2` terminates. When PID 1 exits, the
         // kernel tears down any remaining background processes in the PID namespace.
@@ -1127,10 +1532,14 @@ pub(super) mod linux_impl {
             }
         }
 
-        // Wait until PID 1 has closed its stdio descriptors.
+        // Wait until PID 1 has closed its stdio descriptors, dropped caps,
+        // installed seccomp, and written the explicit `'G'` go byte.
         let mut dummy = [0u8; 1];
-        let _ = read_eintr(ready_read, &mut dummy);
+        let ready_n = read_eintr(ready_read, &mut dummy);
         unsafe { libc::close(ready_read) };
+        if ready_n != 1 || dummy[0] != b'G' {
+            fail(b"pid1 exited before ready", libc::EPIPE);
+        }
 
         // Bind stdin (fd 0) to `/dev/null` (`O_RDONLY`).
         let null_fd =
@@ -1145,16 +1554,11 @@ pub(super) mod linux_impl {
             unsafe { libc::close(null_fd) };
         }
 
-        apply_rlimits(
-            plan.rlimit_cpu_secs,
-            plan.rlimit_as_bytes,
-            plan.rlimit_nofile,
-        );
-
         // Install Landlock filesystem ruleset (`HardRequirement`).
         if let Err((step, errno)) = install_landlock(
             plan.ruleset_fd.as_raw_fd(),
             plan.ro_access,
+            plan.non_exec_ro_access,
             plan.rw_access,
             plan.dev_dir_access,
             plan.dev_node_access,
@@ -1217,6 +1621,18 @@ pub(super) mod linux_impl {
         }
         close_fds_from(6);
 
+        // Apply `rlimit`s AFTER `close_fds_from(6)` so `RLIMIT_NOFILE` is
+        // checked against the clean workload descriptor table rather than
+        // transient descriptors inherited from concurrent parent threads.
+        if let Err((step, errno)) = apply_rlimits(plan.rlimits) {
+            write_setup_err(step, errno);
+            let _ = write_all_fd(EXEC_PIPE_FD, b"E");
+            unsafe {
+                libc::close(EXEC_PIPE_FD);
+                libc::_exit(125);
+            }
+        }
+
         let argv_ptr = plan.argv_ptrs.as_ptr() as *const *const libc::c_char;
         let envp_ptr = plan.envp_ptrs.as_ptr() as *const *const libc::c_char;
         // SAFETY: `/bin/sh`, `argv_ptr`, and `envp_ptr` are NUL-terminated arrays
@@ -1249,7 +1665,7 @@ pub(super) mod linux_impl {
             plan.stage_dir.as_c_str(),
             Some(c"tmpfs"),
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-            Some(c"mode=0700,size=16777216"),
+            Some(plan.stage_tmpfs_opts.as_c_str()),
         )
         .map_err(|e| (&b"mount(stage tmpfs)"[..], e as i32))?;
 
@@ -1363,17 +1779,17 @@ pub(super) mod linux_impl {
             plan.newroot_dev_shm.as_c_str(),
             Some(c"tmpfs"),
             MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-            Some(c"mode=1777"),
+            Some(plan.shm_tmpfs_opts.as_c_str()),
         )
         .map_err(|e| (&b"mount(/dev/shm)"[..], e as i32))?;
         mkdir_cstr(&plan.newroot_dev_pts, 0o755)?;
 
-        // 4. Writable scratch tmpfs trees (`/tmp`, `/output`, `/cargo`, `/home/sandbox`).
+        // 4. Size-bounded writable scratch tmpfs trees (`/tmp`, `/output`, `/cargo`, `/home/sandbox`).
         for (dir, mode, opts) in [
-            (&plan.newroot_tmp, 0o1777, c"mode=1777"),
-            (&plan.newroot_output, 0o755, c"mode=0755"),
-            (&plan.newroot_cargo, 0o755, c"mode=0755"),
-            (&plan.newroot_home, 0o755, c"mode=0755"),
+            (&plan.newroot_tmp, 0o1777, plan.tmp_tmpfs_opts.as_c_str()),
+            (&plan.newroot_output, 0o755, plan.dir_tmpfs_opts.as_c_str()),
+            (&plan.newroot_cargo, 0o755, plan.dir_tmpfs_opts.as_c_str()),
+            (&plan.newroot_home, 0o755, plan.dir_tmpfs_opts.as_c_str()),
         ] {
             mkdir_cstr(dir, mode)?;
             mount(
@@ -1490,6 +1906,7 @@ pub(super) mod linux_impl {
     fn install_landlock(
         ruleset_fd: i32,
         ro_access: BitFlags<AccessFs>,
+        non_exec_ro_access: BitFlags<AccessFs>,
         rw_access: BitFlags<AccessFs>,
         dev_dir_access: BitFlags<AccessFs>,
         dev_node_access: BitFlags<AccessFs>,
@@ -1507,9 +1924,9 @@ pub(super) mod linux_impl {
             }
         }
         if has_ca_certs {
-            add_landlock_path_rule(ruleset_fd, c"/etc/ssl/certs", ro_access)?;
+            add_landlock_path_rule(ruleset_fd, c"/etc/ssl/certs", non_exec_ro_access)?;
         }
-        add_landlock_path_rule(ruleset_fd, c"/proc", ro_access)?;
+        add_landlock_path_rule(ruleset_fd, c"/proc", non_exec_ro_access)?;
         add_landlock_path_rule(ruleset_fd, c"/dev", dev_dir_access)?;
         for dev in dev_binds {
             add_landlock_path_rule(ruleset_fd, dev.sandbox_abs.as_c_str(), dev_node_access)?;
@@ -1611,26 +2028,35 @@ pub(super) mod linux_impl {
         res
     }
 
-    fn apply_rlimits(cpu_secs: u64, as_bytes: Option<u64>, nofile: Option<u64>) {
+    fn apply_rlimits(rlimits: EffectiveRlimits) -> Result<(), (&'static [u8], i32)> {
         // Always forbid core dumps inside the sandbox (`RLIMIT_CORE = 0`).
-        set_rlimit_clamped(libc::RLIMIT_CORE, 0);
-        set_rlimit_clamped(libc::RLIMIT_CPU, cpu_secs);
-        if let Some(mem_as) = as_bytes {
-            set_rlimit_clamped(libc::RLIMIT_AS, mem_as);
+        set_rlimit_checked(libc::RLIMIT_CORE, 0)?;
+        set_rlimit_checked(libc::RLIMIT_CPU, rlimits.cpu_secs)?;
+        if let Some(mem_as) = rlimits.as_bytes {
+            set_rlimit_checked(libc::RLIMIT_AS, mem_as)?;
         }
-        if let Some(nf) = nofile {
-            set_rlimit_clamped(libc::RLIMIT_NOFILE, nf);
+        if let Some(nf) = rlimits.nofile {
+            set_rlimit_checked(libc::RLIMIT_NOFILE, nf)?;
         }
+        if let Some(nproc) = rlimits.nproc {
+            // Applied inside the sandbox's new user namespace, where Linux
+            // `ucounts` (>= 5.14) tracks `RLIMIT_NPROC` per user namespace.
+            set_rlimit_checked(libc::RLIMIT_NPROC, nproc)?;
+        }
+        Ok(())
     }
 
-    fn set_rlimit_clamped(resource: libc::__rlimit_resource_t, desired: u64) {
+    fn set_rlimit_checked(
+        resource: libc::__rlimit_resource_t,
+        desired: u64,
+    ) -> Result<(), (&'static [u8], i32)> {
         let mut current = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         // SAFETY: `current` is valid writable storage for `getrlimit`.
         if unsafe { libc::getrlimit(resource, &mut current) } != 0 {
-            return;
+            return Err((b"getrlimit", last_errno()));
         }
         let target = if current.rlim_max == libc::RLIM_INFINITY {
             desired as libc::rlim_t
@@ -1641,7 +2067,10 @@ pub(super) mod linux_impl {
             rlim_cur: target,
             rlim_max: target,
         };
-        let _ = unsafe { libc::setrlimit(resource, &updated) };
+        if unsafe { libc::setrlimit(resource, &updated) } != 0 {
+            return Err((b"setrlimit", last_errno()));
+        }
+        Ok(())
     }
 
     fn drop_all_capabilities() -> Result<(), i32> {
@@ -1664,12 +2093,19 @@ pub(super) mod linux_impl {
         }
 
         unsafe {
-            let _ = libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+            if libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0 {
+                let err = last_errno();
+                if err != libc::EINVAL {
+                    return Err(err);
+                }
+            }
             for cap in 0..=63 {
-                if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0
-                    && last_errno() == libc::EINVAL
-                {
-                    break;
+                if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
+                    let err = last_errno();
+                    if err == libc::EINVAL {
+                        break;
+                    }
+                    return Err(err);
                 }
             }
             let hdr = CapUserHeader {
@@ -1834,6 +2270,7 @@ pub(super) mod linux_impl {
             libc::ENOSPC => b"no space left on device",
             libc::EINVAL => b"invalid argument",
             libc::EBUSY => b"device or resource busy",
+            libc::EMFILE => b"too many open files",
             libc::EROFS => b"read-only file system",
             libc::EOPNOTSUPP => b"operation not supported",
             _ => b"os error",
@@ -1889,79 +2326,6 @@ pub(super) mod linux_impl {
         }
     }
 
-    /// Performs a pure kernel `fork` (`SIGCHLD`, copy-on-write address space)
-    /// via `SYS_clone3` (falling back to `SYS_clone` on `ENOSYS`) without
-    /// invoking glibc's `fork()` wrapper (`__malloc_fork_lock_parent` /
-    /// `pthread_atfork`), which is unsafe after a multi-threaded `clone`.
-    fn raw_fork_sigchld() -> libc::pid_t {
-        #[repr(C, align(8))]
-        struct CloneArgs {
-            flags: u64,
-            pidfd: u64,
-            child_tid: u64,
-            parent_tid: u64,
-            exit_signal: u64,
-            stack: u64,
-            stack_size: u64,
-            tls: u64,
-            set_tid: u64,
-            set_tid_size: u64,
-            cgroup: u64,
-        }
-
-        let args = CloneArgs {
-            flags: 0,
-            pidfd: 0,
-            child_tid: 0,
-            parent_tid: 0,
-            exit_signal: libc::SIGCHLD as u64,
-            stack: 0,
-            stack_size: 0,
-            tls: 0,
-            set_tid: 0,
-            set_tid_size: 0,
-            cgroup: 0,
-        };
-        // SAFETY: `args` is properly aligned and sized for `SYS_clone3` with
-        // zero flags and `exit_signal = SIGCHLD` (equivalent to `fork()`).
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_clone3,
-                &args as *const CloneArgs,
-                std::mem::size_of::<CloneArgs>(),
-            )
-        };
-        if rc >= 0 {
-            return rc as libc::pid_t;
-        }
-        if last_errno() != libc::ENOSYS {
-            return -1;
-        }
-        #[cfg(target_arch = "s390x")]
-        let fallback = unsafe {
-            libc::syscall(
-                libc::SYS_clone,
-                0usize,
-                libc::SIGCHLD as libc::c_ulong,
-                0usize,
-                0usize,
-                0usize,
-            )
-        };
-        #[cfg(not(target_arch = "s390x"))]
-        let fallback = unsafe {
-            libc::syscall(
-                libc::SYS_clone,
-                libc::SIGCHLD as libc::c_ulong,
-                0usize,
-                0usize,
-                0usize,
-                0usize,
-            )
-        };
-        fallback as libc::pid_t
-    }
-
     fn last_errno() -> i32 {
         unsafe { *libc::__errno_location() }
     }
@@ -1972,7 +2336,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cgroup_manager_enrolls_and_cleans_up_when_delegated_and_degrades_when_readonly() {
+    fn resource_limits_validate_and_compute_exact_rlimits() {
+        assert!(ResourceLimits::default().validate().is_ok());
+        assert!(
+            ResourceLimits {
+                memory_max_bytes: Some(1024),
+                ..ResourceLimits::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ResourceLimits {
+                pids_max: Some(4),
+                ..ResourceLimits::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ResourceLimits {
+                cpu_quota_percent: Some(0),
+                ..ResourceLimits::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ResourceLimits {
+                max_open_files: Some(10),
+                ..ResourceLimits::default()
+            }
+            .validate()
+            .is_err()
+        );
+
+        let limits = ResourceLimits {
+            memory_max_bytes: Some(256 * 1024 * 1024),
+            pids_max: Some(64),
+            cpu_quota_percent: Some(150),
+            max_open_files: Some(128),
+        };
+        assert!(limits.validate().is_ok());
+        let eff = limits.effective_rlimits(Duration::from_secs(20));
+        assert_eq!(eff.cpu_secs, 25);
+        assert_eq!(eff.as_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(eff.nproc, Some(64));
+        assert_eq!(eff.nofile, Some(128));
+        assert_eq!(limits.scratch_tmpfs_bytes(), 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cgroup_manager_migrates_self_leaf_reuses_parent_and_records_runtime_failures() {
         let tmp = tempfile::tempdir().unwrap();
         let cg_root = tmp.path().join("cgroup");
         let slice = cg_root.join("user.slice/app.scope");
@@ -1986,11 +2401,45 @@ mod tests {
             false,
         );
         assert!(degraded.status().cgroup_degraded);
-        assert_eq!(degraded.status().mode, "rlimit_fallback");
-        assert!(degraded.enroll_process(12345).is_none());
+        assert_eq!(degraded.status().mode, ResourceLimitsMode::RlimitFallback);
+        assert!(degraded.prepare_scope().unwrap().is_none());
 
-        // 2. Simulate a mock cgroupfs directory by pre-Testing leaf limit formatting
-        //    directly on a leaf directory with writable controller files.
+        // 2. Verify idempotent `robigus-supervisor` parent resolution.
+        let sup_leaf = slice.join("robigus-supervisor");
+        std::fs::create_dir_all(&sup_leaf).unwrap();
+        let reuse = CgroupManager::detect_in_root(
+            &cg_root,
+            "0::/user.slice/app.scope/robigus-supervisor\n",
+            ResourceLimits::default(),
+            false,
+        );
+        assert_eq!(reuse.parent_dir(), None);
+
+        // 3. Verify `prepare_scope` fails closed (without `O_CREAT` fabricating
+        //    regular files when controller pseudo-files are absent) and updates
+        //    `status()` to `cgroup_degraded = true`.
+        let active_mgr = CgroupManager {
+            parent_dir: Some(slice.clone()),
+            controllers: vec!["memory".into(), "pids".into(), "cpu".into()],
+            status: ResourceLimitsStatus {
+                mode: ResourceLimitsMode::CgroupV2,
+                cgroup_degraded: false,
+                detail: "cgroup v2 controllers active: memory, pids, cpu".into(),
+            },
+            runtime_degradation: Arc::new(Mutex::new(None)),
+            limits: ResourceLimits {
+                memory_max_bytes: Some(536_870_912),
+                pids_max: Some(128),
+                cpu_quota_percent: Some(200),
+                max_open_files: Some(512),
+            },
+        };
+        assert!(!active_mgr.status().cgroup_degraded);
+        assert!(active_mgr.prepare_scope().is_err());
+        assert!(active_mgr.status().cgroup_degraded);
+        assert_eq!(active_mgr.status().mode, ResourceLimitsMode::RlimitFallback);
+
+        // 4. Verify `write_existing_cgroup_file` + `CgroupScope::terminate_and_cleanup`.
         let leaf = slice.join("robigus-run-mock");
         std::fs::create_dir_all(&leaf).unwrap();
         for f in [
@@ -2002,38 +2451,19 @@ mod tests {
         ] {
             std::fs::write(leaf.join(f), "").unwrap();
         }
-        let active_mgr = CgroupManager {
-            parent_dir: Some(slice.clone()),
-            controllers: vec!["memory".into(), "pids".into(), "cpu".into()],
-            status: ResourceLimitsStatus {
-                mode: "cgroup_v2".into(),
-                cgroup_degraded: false,
-                detail: "cgroup v2 controllers active: memory, pids, cpu".into(),
-            },
-            limits: ResourceLimits {
-                memory_max_bytes: Some(536_870_912),
-                pids_max: Some(128),
-                cpu_quota_percent: Some(200),
-                max_open_files: Some(512),
-            },
-        };
-        assert!(!active_mgr.status().cgroup_degraded);
-
-        let scope = CgroupScope {
-            leaf_dir: leaf.clone(),
-        };
-        std::fs::write(leaf.join("memory.max"), "536870912\n").unwrap();
-        std::fs::write(leaf.join("pids.max"), "128\n").unwrap();
-        std::fs::write(leaf.join("cpu.max"), "200000 100000\n").unwrap();
-        std::fs::write(leaf.join("cgroup.procs"), "4242\n").unwrap();
+        write_existing_cgroup_file(&leaf.join("memory.max"), "536870912\n").unwrap();
+        write_existing_cgroup_file(&leaf.join("pids.max"), "128\n").unwrap();
+        write_existing_cgroup_file(&leaf.join("cpu.max"), "200000 100000\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(leaf.join("cpu.max")).unwrap(),
             "200000 100000\n"
         );
-        // Remove simulated controller files before Drop calls `remove_dir` on standard tmpfs.
         for f in ["cgroup.procs", "memory.max", "pids.max", "cpu.max"] {
             std::fs::remove_file(leaf.join(f)).unwrap();
         }
+        let scope = CgroupScope {
+            leaf_dir: leaf.clone(),
+        };
         scope.terminate_and_cleanup();
         assert_eq!(
             std::fs::read_to_string(leaf.join("cgroup.kill")).unwrap(),

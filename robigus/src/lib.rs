@@ -73,9 +73,9 @@ pub use predicate::{Atom, Configuration, DEFAULT_DNF_TERM_CAP, DnfError, Evaluat
 pub use registry::{CRATES_IO_INDEX, IndexRecord, RegistryClient, RegistrySpec};
 pub use sandbox::proxy::{Allowlist, DEFAULT_ALLOWLIST, HostName, ProxyPolicy};
 pub use sandbox::{
-    CommandSpec, NetworkAccess, ProcessOutput, ProcessStatus, ResourceLimits, ResourceLimitsStatus,
-    Sandbox, SandboxError, SandboxMode, SandboxPreference, SourceMount, establish_sandbox,
-    establish_sandbox_with_limits,
+    CommandSpec, NetworkAccess, ProcessOutput, ProcessStatus, ResourceLimits, ResourceLimitsMode,
+    ResourceLimitsStatus, Sandbox, SandboxError, SandboxMode, SandboxPreference, SourceMount,
+    establish_sandbox, establish_sandbox_with_limits,
 };
 pub use solver::DependencyProvider;
 pub use store::{

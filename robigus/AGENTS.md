@@ -877,7 +877,7 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 - Use `tracing` for structured logging; never use `println!` for diagnostics in library code.
 - Avoid `unwrap` and `expect` in library code; return `Result`.
 - Use `spawn_blocking` for blocking I/O and CPU-bound work.
-- `#![forbid(unsafe_code)]` at the crate root, with narrowly scoped `#[allow(unsafe_code)]` only inside `sandbox.rs` where `nix`/`landlock` require it.
+- `#![deny(unsafe_code)]` at the crate root (required by `rustc` so a submodule may opt in), with narrowly scoped `#[allow(unsafe_code)]` only inside `sandbox/native.rs` where `nix`, `landlock`, and post-`fork()` syscalls require it.
 - Document all public APIs with rustdoc and examples.
 
 ## 19. Folder Structure
