@@ -244,11 +244,31 @@ jobs:
 
       - name: Run delegated cgroup v2 enforcement tests
         run: |
-          sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" --scope -p Delegate=yes \
-            env PATH="$PATH" HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-            ROB_REQUIRE_BWRAP=1 ROB_REQUIRE_NATIVE=1 ROB_REQUIRE_CGROUP_V2=1 \
-            cargo test --locked -p robigus --test sandbox cgroup_v2_delegation
+          # Use a transient `.service` unit (`--wait --pipe --collect`, NOT
+          # `--scope`): `.scope` units have no `User=`/`Group=` property in
+          # systemd, leaving the scope cgroup owned by root, whereas a `.service`
+          # unit with `--uid`/`--gid` and `-p Delegate=yes` has PID 1 chown the
+          # delegated cgroup subtree to the unprivileged runner user.
+          sudo systemd-run --wait --pipe --collect \
+            --uid="$(id -u)" --gid="$(id -g)" \
+            --working-directory="$PWD" \
+            -p Delegate=yes \
+            -E PATH="$PATH" \
+            -E HOME="$HOME" \
+            -E CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+            -E RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            -E ROB_REQUIRE_BWRAP=1 \
+            -E ROB_REQUIRE_NATIVE=1 \
+            -E ROB_REQUIRE_CGROUP_V2=1 \
+            -- /bin/bash -euc '
+              id
+              cat /proc/self/cgroup
+              cg="/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)"
+              ls -ld "$cg" "$cg/cgroup.procs" "$cg/cgroup.subtree_control"
+              cat "$cg/cgroup.controllers"
+              test -w "$cg" && test -w "$cg/cgroup.procs" && test -w "$cg/cgroup.subtree_control"
+              cargo test --locked -p robigus --test sandbox cgroup_v2_delegation -- --nocapture
+            '
 
   # Umbrella job for branch protection: point required status checks at this
   # single job instead of enumerating every job name.
