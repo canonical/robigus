@@ -65,6 +65,41 @@ pub(crate) fn filter_file() -> Result<File, String> {
     }
 }
 
+/// Builds the compiled BPF socket/keyring/io_uring policy for direct
+/// installation by the native sandbox backend (WP-3.5).
+pub(crate) fn bpf_program() -> Result<seccompiler::BpfProgram, String> {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        supported::policy()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        target_endian = "little",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        Err(format!(
+            "sandbox seccomp is unsupported on {}/{}; use native little-endian 64-bit Linux x86_64, aarch64 or riscv64",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     target_pointer_width = "64",

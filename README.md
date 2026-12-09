@@ -9,7 +9,7 @@ This repository is a Cargo workspace with two crates:
 
 | Crate | What it is | Status |
 |---|---|---|
-| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestone M1 (foundations) and Rust/Cargo analysis + expansion (`analyze`, `print --why`) are implemented; C/C++ analysis and LLM sub-agents arrive in M3. |
+| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestones M1 and M2 are implemented, along with M3's C/C++ static + `pkg-config` analyzer and native (`Landlock` + `seccomp` + namespaces) sandbox; build observation, LLM sub-agents, and cross-validation remain in M3. |
 | [`rapt`](rapt/) | Library and `rapt` CLI for querying the Ubuntu archive: package and source records, dependencies, reverse dependencies, `madison`-style version tables. | Usable; robigus will use it for Ubuntu archive mapping in Phase 2. |
 
 The two crates are independent today. robigus answers *"what does this project depend on?"*; rapt answers *"what does Ubuntu already provide?"*. Phase 2 joins them to decide which dependencies the archive satisfies and which must be packaged.
@@ -28,7 +28,7 @@ flowchart TD
 
 robigus analyzes a target software project, discovers and expands its full transitive dependency graph, and persists that graph so it can later be mapped onto the Ubuntu archive. The normative specification is [`robigus/AGENTS.md`](robigus/AGENTS.md); progress is tracked in [`robigus/plans/phase_1_plan.md`](robigus/plans/phase_1_plan.md).
 
-### What is implemented (Milestones M1 and M2)
+### What is implemented (Milestones M1, M2, and M3 in progress)
 
 - **Acquisition** (`fetch`): git repositories (pinned commits, recursive submodules), source tarballs (gzip, xz, zstd), local paths, and published crates from crates.io or any compatible sparse registry, stored in a content-addressed cache. Crates are verified against the registry index checksum. Extraction is hardened against path traversal, escaping links, device nodes, setuid entries, and decompression bombs. Downloads follow at most 5 redirects and never downgrade from HTTPS to HTTP.
 - **Registry authentication** (`credentials`): private registries that require a token are supported through an environment variable, a Cargo-protocol credential process, or a `0600` token file. robigus never stores tokens or reads Cargo's credentials; tokens go only to their registry's hosts over HTTPS and never appear in logs, errors or records (see `robigus/SECURITY.md`).
@@ -38,11 +38,12 @@ robigus analyzes a target software project, discovers and expands its full trans
 - **Debian versions** (`dpkg`): dpkg-compatible version parsing and comparison, tested against `dpkg --compare-versions`.
 - **Persistence** (`store`): one SQLite database per analysis, with forward-only migrations, per-node analysis status (`Not_Started`, `Started`, `Complete`, `Error`) for resumable runs, recorded tool invocations, and an integrity checker.
 - **Export** (`export`): lossless JSON snapshots and lossy Graphviz DOT.
-- **Sandbox** (`sandbox`): a mandatory, fail-closed bubblewrap sandbox for any project code robigus runs (see [Sandbox requirements](#sandbox-requirements)).
+- **Sandbox** (`sandbox`): a mandatory, fail-closed sandbox with two Linux backends — `bubblewrap` (`--sandbox bwrap`, preferred by `--sandbox auto`) and the native `Landlock` + `seccomp` + namespaces backend (`--sandbox native`) — plus cgroup v2 / `rlimit` resource bounds (see [Sandbox requirements](#sandbox-requirements)).
 - **Allowlist proxy** (`sandbox::proxy`): sandboxed commands that need the network reach it only through an allowlisting forward proxy. It enforces the host allowlist, `Host`/`CONNECT`/TLS SNI agreement and public-only upstream addresses, relays TLS without interception, and logs every request.
 - **Rust/Cargo analysis & expansion** (`analyzers::cargo`, `expand`, `analyze`): sandboxed `cargo metadata` behind the allowlist proxy (with offline `toml_edit` fallback), `Cargo.lock` v1–v4 checksum/commit verification, static `build.rs` scanning, concurrent `BTreeSet` expansion (`--jobs`), Tarjan SCC cycle completion, depth/node/time limits, resumable runs, and `print --why` feature provenance.
+- **C/C++ analysis** (`analyzers::cpp`): static CMake, Meson, Autotools, and Make dependency extraction, `#include <...>` header scanning, and sandboxed `pkg-config` version verification.
 
-Not yet implemented: the C/C++ analyzer, the native (Landlock) sandbox, and LLM-assisted analysis (Milestone M3).
+Not yet implemented: build observation (`WP-3.4`), LLM-assisted analysis (`WP-3.6`), and cross-method validation (`WP-3.7`).
 
 ### `tsp-analyzer` quickstart
 
@@ -132,12 +133,11 @@ Every public item has rustdoc, most entry points with examples: `cargo doc -p ro
 
 robigus never executes project code (build scripts, `cargo metadata`, …) outside a sandbox, and there is no way to turn the sandbox off. If no sandbox can be established, commands that need one exit with code `4` and list every mechanism tried and why it failed.
 
-The bubblewrap backend requires:
+`--sandbox auto` (the default) prefers `bubblewrap` and falls back to the `native` Linux backend when `/usr/bin/bwrap` (≥ 0.11) is unavailable:
 
-- Linux with unprivileged user namespaces enabled. On Ubuntu, the AppArmor restriction on unprivileged user namespaces must permit `/usr/bin/bwrap`.
-- `/usr/bin/bwrap` from **bubblewrap 0.11 or newer**, which provides read-only overlay mounts. That means Ubuntu 26.04 LTS or later; Ubuntu 24.04 ships 0.9.0, which is rejected.
-- `/usr/bin/bash`, which is used to close inherited file descriptors before bubblewrap starts.
-- An unprivileged user. robigus refuses to run as root.
+- **Common requirements**: Linux with unprivileged user/mount/PID/network namespaces enabled, OverlayFS permitted in user namespaces, and an unprivileged user (robigus refuses to run as root).
+- **`bwrap` backend (`--sandbox bwrap`)**: `/usr/bin/bwrap` from **bubblewrap 0.11 or newer** (Ubuntu 26.04 LTS or later; Ubuntu 24.04's 0.9.0 is rejected) and `/usr/bin/bash` (used to close inherited file descriptors before bubblewrap starts). On Ubuntu, AppArmor must permit `/usr/bin/bwrap` to create user namespaces.
+- **`native` backend (`--sandbox native`)**: Linux kernel with **Landlock LSM** enabled (`ABI ≥ 1`) and unprivileged user namespaces permitted for the `tsp-analyzer` process. No external `bwrap` or `bash` binary is needed (`/bin/sh` is used inside the sandbox).
 
 Inside the sandbox, only the system runtime (`/usr`, `/bin`, `/lib`, `/lib64`) and a read-only view of the source are visible. The home directory, environment, host sockets, and network are not. Toolchains therefore come from the system: install the distribution `cargo` and `rustc` packages, because a rustup toolchain under `~/.cargo` is not visible inside the sandbox.
 
@@ -200,10 +200,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo deny check && cargo audit
 ```
 
-The sandbox integration tests skip, with a printed reason, when bubblewrap cannot be established, for example when run as root. To make every skip a failure, run them as an unprivileged user with namespace support:
+The sandbox integration tests skip, with a printed reason, when a backend cannot be established, for example when run as root. To make every skip a failure, run them as an unprivileged user with namespace support:
 
 ```bash
-ROB_REQUIRE_BWRAP=1 cargo test -p robigus --test sandbox
+ROB_REQUIRE_BWRAP=1 ROB_REQUIRE_NATIVE=1 cargo test -p robigus --test sandbox
 ```
 
 Add `ROB_NETWORK_TESTS=1` to also run the live smoke test, which resolves a crates.io dependency with `cargo metadata` through the proxy and needs internet access.

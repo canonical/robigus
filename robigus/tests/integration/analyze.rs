@@ -126,22 +126,30 @@ fn build_crate_archive(
     (bytes, hex)
 }
 
-fn skip_sandbox(test: &str, reason: &str) {
+fn skip_sandbox_for(pref: SandboxPreference, test: &str, reason: &str) {
+    let req_var = match pref {
+        SandboxPreference::Bwrap | SandboxPreference::Auto => "ROB_REQUIRE_BWRAP",
+        SandboxPreference::Native => "ROB_REQUIRE_NATIVE",
+    };
     assert!(
-        std::env::var_os("ROB_REQUIRE_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1")),
+        std::env::var_os(req_var).as_deref() != Some(std::ffi::OsStr::new("1")),
         "{test}: required sandbox test cannot run: {reason}"
     );
     let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {reason}");
 }
 
-async fn bwrap_ready(test: &str) -> bool {
-    if let Err(error) = establish_sandbox(SandboxPreference::Bwrap).await {
-        skip_sandbox(test, &format!("{error}; attempts: {:?}", error.attempts));
+async fn sandbox_ready(pref: SandboxPreference, test: &str) -> bool {
+    if let Err(error) = establish_sandbox(pref).await {
+        skip_sandbox_for(
+            pref,
+            test,
+            &format!("{error}; attempts: {:?}", error.attempts),
+        );
         return false;
     }
     for bin in ["/usr/bin/cargo", "/usr/bin/rustc", "/usr/bin/python3"] {
         if !Path::new(bin).exists() {
-            skip_sandbox(test, &format!("{bin} is required"));
+            skip_sandbox_for(pref, test, &format!("{bin} is required"));
             return false;
         }
     }
@@ -1072,17 +1080,89 @@ async fn e2e_sandbox_fail_closed_exit_4_and_unsupported_trees() {
     let proj = tmp.path().join("feature_gated");
     copy_dir_normalized(&fixture_dir("feature_gated"), &proj);
 
-    // 1. While the native Landlock backend is unimplemented (pre-WP-3.5) or
-    //    unavailable on this host, `--sandbox native` fails closed with exit
-    //    code 4 BEFORE opening/creating `--db`.
-    if establish_sandbox(SandboxPreference::Native).await.is_err() {
-        let native_db = tmp.path().join("native_absent.db");
-        cli_with_db(tmp.path(), &native_db)
-            .args(["--sandbox", "native", "analyze"])
+    // 1. When a requested sandbox backend cannot be established, `analyze`
+    //    fails closed with exit code 4 BEFORE opening/creating `--db`.
+    let bwrap_unavailable = establish_sandbox(SandboxPreference::Bwrap).await.is_err();
+    let native_unavailable = establish_sandbox(SandboxPreference::Native).await.is_err();
+    let fail_closed_db = tmp.path().join("sandbox_absent.db");
+    if bwrap_unavailable || native_unavailable {
+        let flag = if bwrap_unavailable && native_unavailable {
+            "auto"
+        } else if bwrap_unavailable {
+            "bwrap"
+        } else {
+            "native"
+        };
+        cli_with_db(tmp.path(), &fail_closed_db)
+            .args(["--sandbox", flag, "analyze"])
             .arg(&proj)
             .assert()
-            .code(4);
-        assert!(!native_db.exists());
+            .code(4)
+            .stderr(predicate::str::contains("no sandbox available"));
+        assert!(!fail_closed_db.exists());
+    } else {
+        // Both backends work on this host: invoke `tsp-analyzer` inside a user
+        // namespace with nested user namespaces disabled so `--sandbox auto`
+        // fails closed across both backends with exit code 4.
+        let exe = PathBuf::from(assert_cmd::cargo::cargo_bin!("tsp-analyzer"))
+            .canonicalize()
+            .unwrap();
+        let exe_dir = exe.parent().unwrap();
+        let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+        cmd.env_clear()
+            .env("HOME", tmp.path())
+            .env("TMPDIR", tmp.path())
+            .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .current_dir(tmp.path())
+            .args([
+                "--unshare-user",
+                "--disable-userns",
+                "--assert-userns-disabled",
+                "--unshare-pid",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+            ]);
+        for rt_path in ["/bin", "/lib", "/lib64"] {
+            let p = Path::new(rt_path);
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(p).unwrap();
+                    cmd.arg("--symlink").arg(target).arg(rt_path);
+                } else if meta.is_dir() {
+                    cmd.args(["--ro-bind", rt_path, rt_path]);
+                }
+            }
+        }
+        cmd.args([
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+        ])
+        .arg(exe_dir)
+        .arg(exe_dir)
+        .arg("--bind")
+        .arg(tmp.path())
+        .arg(tmp.path())
+        .arg("--")
+        .arg(&exe)
+        .arg("--db")
+        .arg(&fail_closed_db)
+        .args(["--sandbox", "auto", "analyze"])
+        .arg(&proj);
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no sandbox available"), "stderr: {stderr}");
+        assert!(stderr.contains("bubblewrap"), "stderr: {stderr}");
+        assert!(stderr.contains("native"), "stderr: {stderr}");
+        assert!(!fail_closed_db.exists());
     }
 
     // 2. Empty source directory (zero manifests/markers) fails with exit code 1
@@ -1593,10 +1673,12 @@ async fn e2e_wall_clock_interruption_leaves_started_and_resumes_to_completion() 
     cli_with_db(tmp.path(), &db).arg("check").assert().success();
 }
 
-#[tokio::test]
-async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
-    let test_name = "e2e_sandboxed_bwrap_online_analyze_check_print_export";
-    if !bwrap_ready(test_name).await {
+async fn check_e2e_sandboxed_online_analyze_check_print_export(
+    pref: SandboxPreference,
+    mode_flag: &str,
+    test_name: &str,
+) {
+    if !sandbox_ready(pref, test_name).await {
         return;
     }
 
@@ -1611,11 +1693,11 @@ async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
 
     let canary_secret = "canary_bwrap_host_secret_wp25";
     let canary_token = "canary_bwrap_cargo_token_wp25";
-    let db = tmp.path().join("bwrap_e2e.db");
+    let db = tmp.path().join("sandbox_e2e.db");
     let assert_run = cli_with_db(tmp.path(), &db)
         .env("ROBIGUS_E2E_SECRET_CANARY", canary_secret)
         .env("CARGO_REGISTRIES_CRATES_IO_TOKEN", canary_token)
-        .args(["--sandbox", "bwrap", "--format", "json", "analyze"])
+        .args(["--sandbox", mode_flag, "--format", "json", "analyze"])
         .arg(&proj)
         .assert()
         .success();
@@ -1627,7 +1709,7 @@ async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
 
     let summary: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(summary["network_mode"], "allowlist");
-    assert_eq!(summary["sandbox_mode"], "bwrap");
+    assert_eq!(summary["sandbox_mode"], mode_flag);
     assert_eq!(summary["node_count"], 2);
     assert_eq!(summary["edge_count"], 2);
     assert_eq!(summary["unresolved_count"], 1);
@@ -1659,16 +1741,17 @@ async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
     let snap: Value = serde_json::from_slice(&export_out).unwrap();
     assert!(snap["metadata"]["toolchain"]["cargo"].is_string());
     assert!(snap["metadata"]["toolchain"]["rustc"].is_string());
+    assert!(snap["metadata"]["options"]["resource_limits"]["mode"].is_string());
 
     let invocations = snap["invocations"].as_array().unwrap();
     assert!(
         !invocations.is_empty(),
-        "online bwrap run must record cargo metadata ToolInvocation"
+        "online sandbox run must record cargo metadata ToolInvocation"
     );
 
-    // `analyze` derives `<db>.logs` as the persistent workspace, and
-    // `BwrapSandbox` records `log_path` as a workspace-relative directory
-    // containing `stdout.log` and `stderr.log`.
+    // `analyze` derives `<db>.logs` as the persistent workspace, and both
+    // backends record `log_path` as a workspace-relative directory containing
+    // `stdout.log` and `stderr.log`.
     let mut logs_ws_os = db.as_os_str().to_os_string();
     logs_ws_os.push(".logs");
     let logs_ws = PathBuf::from(logs_ws_os);
@@ -1705,6 +1788,26 @@ async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
         .assert()
         .success()
         .stdout(predicate::str::starts_with("digraph {"));
+}
+
+#[tokio::test]
+async fn e2e_sandboxed_bwrap_online_analyze_check_print_export() {
+    check_e2e_sandboxed_online_analyze_check_print_export(
+        SandboxPreference::Bwrap,
+        "bwrap",
+        "e2e_sandboxed_bwrap_online_analyze_check_print_export",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn e2e_sandboxed_native_online_analyze_check_print_export() {
+    check_e2e_sandboxed_online_analyze_check_print_export(
+        SandboxPreference::Native,
+        "native",
+        "e2e_sandboxed_native_online_analyze_check_print_export",
+    )
+    .await;
 }
 
 #[tokio::test]

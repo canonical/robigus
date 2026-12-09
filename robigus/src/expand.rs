@@ -57,7 +57,7 @@ use crate::model::{
 use crate::predicate::Configuration;
 use crate::registry::RegistrySpec;
 use crate::sandbox::proxy::{Allowlist, HostName, ProxyPolicy};
-use crate::sandbox::{NetworkAccess, Sandbox, SandboxPreference, establish_sandbox};
+use crate::sandbox::{NetworkAccess, Sandbox, SandboxPreference, establish_sandbox_with_limits};
 use crate::store::{Analysis, AnalysisMetadata, Store};
 
 const MAX_SYMLINK_HOPS: usize = 40;
@@ -315,12 +315,16 @@ pub async fn analyze_with_report(
     // Fail closed before touching the filesystem/database whenever tool
     // introspection may execute (`!offline`) or the caller explicitly requested
     // a specific sandbox backend (`Bwrap` / `Native`).
-    let sandbox: Option<Arc<dyn Sandbox>> =
-        if !offline || !matches!(options.sandbox, SandboxPreference::Auto) {
-            Some(Arc::from(establish_sandbox(options.sandbox).await?))
-        } else {
-            None
-        };
+    let sandbox: Option<Arc<dyn Sandbox>> = if !offline
+        || !matches!(options.sandbox, SandboxPreference::Auto)
+    {
+        Some(Arc::from(
+            establish_sandbox_with_limits(options.sandbox, options.analyzer_limits.resource_limits)
+                .await?,
+        ))
+    } else {
+        None
+    };
 
     // Reject a `--db` or explicit `workspace` path inside a local source tree
     // before walking or creating any files (prevents digest self-mutation on
@@ -880,11 +884,14 @@ pub async fn expand(
         Some(sb) => sb.mode().as_str().to_string(),
         None => "offline".to_string(),
     };
-    let options_value = build_options_json(
-        &config.limits,
-        &config.extra_metadata_options,
-        prior_metadata.as_ref(),
-    );
+    let mut extra_options = config.extra_metadata_options.clone();
+    if let Some(ref sb) = config.sandbox
+        && let Some(rl_status) = sb.resource_limits_status()
+        && let Ok(val) = serde_json::to_value(&rl_status)
+    {
+        extra_options.insert("resource_limits".to_string(), val);
+    }
+    let options_value = build_options_json(&config.limits, &extra_options, prior_metadata.as_ref());
     let now_str = crate::clock::now_rfc3339().map_err(StoreError::from)?;
 
     let metadata = AnalysisMetadata {

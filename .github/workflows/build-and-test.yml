@@ -110,7 +110,7 @@ jobs:
           command: check
 
   sandbox:
-    name: Unprivileged bubblewrap sandbox
+    name: Unprivileged bubblewrap and native sandboxes
     # An ephemeral GitHub-hosted VM provides sudo for package/policy setup;
     # the probe and tests themselves must run as the unprivileged runner user.
     # Ubuntu 26.04 is required: the sandbox uses read-only overlays
@@ -134,7 +134,7 @@ jobs:
           /usr/bin/rustc --version
           /usr/bin/pkg-config --version
 
-      - name: Check unprivileged bubblewrap namespaces
+      - name: Check unprivileged bubblewrap and native namespaces
         run: |
           test "$(id -u)" -ne 0 || { echo '::error::Sandbox job must not run as root'; exit 1; }
           test "$(awk '/^CapEff:/ {print $2}' /proc/self/status)" = 0000000000000000 || {
@@ -153,14 +153,16 @@ jobs:
             exit 1
           fi
           uname -r
+          cat /sys/kernel/security/lsm 2>/dev/null || true
+          echo
           for knob in kernel.unprivileged_userns_clone user.max_user_namespaces \
                       kernel.apparmor_restrict_unprivileged_userns; do
             sysctl "$knob" 2>/dev/null || true
           done
 
           # Match the backend's namespaces and read-only runtime overlay. The
-          # test suite itself exercises the full policy, including seccomp.
-          # bwrap's stderr is kept so a failure is diagnosable from the log.
+          # test suite itself exercises the full policy, including seccomp and
+          # Landlock. bwrap's stderr is kept so a failure is diagnosable.
           probe_bwrap() {
             local empty status
             empty=$(mktemp -d)
@@ -180,10 +182,14 @@ jobs:
             fi
             return "$status"
           }
-          if ! probe_bwrap; then
+          probe_native_userns() {
+            timeout 10 unshare -Ur /usr/bin/true 2> "$RUNNER_TEMP/native-probe.err"
+          }
+          if ! probe_bwrap || ! probe_native_userns; then
             # Ubuntu restricts unprivileged user namespaces through AppArmor
-            # (kernel.apparmor_restrict_unprivileged_userns=1), and its
-            # bwrap-userns-restrict profile confines bwrap further. Lifting the
+            # (kernel.apparmor_restrict_unprivileged_userns=1); even when bwrap's
+            # packaged profile permits bwrap, unprofiled test binaries exercising
+            # the native backend are blocked unless lifted. Lifting the
             # restriction system-wide is acceptable ONLY because this is a
             # disposable GitHub-hosted VM; it mirrors upstream bubblewrap's CI.
             # It must never be done on a shared or long-lived host.
@@ -195,8 +201,14 @@ jobs:
                 echo '::error::Unprivileged bubblewrap namespace probe failed after lifting the AppArmor restriction'
                 exit 1
               }
+              probe_native_userns || {
+                cat "$RUNNER_TEMP/native-probe.err" || true
+                echo '::error::Unprivileged native user-namespace probe failed after lifting the AppArmor restriction'
+                exit 1
+              }
             else
-              echo '::error::Unprivileged bubblewrap namespace probe failed'
+              cat "$RUNNER_TEMP/native-probe.err" 2>/dev/null || true
+              echo '::error::Unprivileged sandbox namespace probe failed'
               exit 1
             fi
           fi
@@ -210,11 +222,13 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
-      # ROB_REQUIRE_BWRAP turns every prerequisite skip into a failure, so a
-      # green job means the isolation assertions actually ran.
+      # ROB_REQUIRE_BWRAP and ROB_REQUIRE_NATIVE turn every prerequisite skip
+      # into a failure, so a green job means both backends' isolation assertions
+      # actually ran.
       - name: Run required sandbox integration tests
         env:
           ROB_REQUIRE_BWRAP: "1"
+          ROB_REQUIRE_NATIVE: "1"
         run: cargo test --locked -p robigus --test sandbox --test cargo_analyzer --test cpp_analyzer --test integration
 
   # Umbrella job for branch protection: point required status checks at this

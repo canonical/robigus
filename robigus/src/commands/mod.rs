@@ -223,6 +223,80 @@ mod tests {
 
     #[tokio::test]
     async fn analyze_fails_closed_before_opening_database_when_sandbox_unavailable() {
+        let bwrap_unavailable = robigus::establish_sandbox(robigus::SandboxPreference::Bwrap)
+            .await
+            .is_err();
+        let native_unavailable = robigus::establish_sandbox(robigus::SandboxPreference::Native)
+            .await
+            .is_err();
+
+        let sandbox_flag = if bwrap_unavailable && native_unavailable {
+            "auto"
+        } else if bwrap_unavailable {
+            "bwrap"
+        } else if native_unavailable {
+            "native"
+        } else {
+            // Both `bwrap` and `native` are available on this host: re-invoke
+            // this test inside a user namespace with nested user namespaces
+            // disabled (`user.max_user_namespaces = 0`) so both mechanisms
+            // genuinely fail closed.
+            assert!(
+                std::env::var_os("ROB_TEST_FORCE_NO_USERNS").is_none(),
+                "nested user namespaces unexpectedly succeeded inside disabled-userns scope"
+            );
+            let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+            let exe_dir = exe.parent().unwrap();
+            let mut cmd = std::process::Command::new("/usr/bin/bwrap");
+            cmd.args([
+                "--unshare-user",
+                "--disable-userns",
+                "--assert-userns-disabled",
+                "--unshare-pid",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+            ]);
+            for rt_path in ["/bin", "/lib", "/lib64"] {
+                let p = Path::new(rt_path);
+                if let Ok(meta) = std::fs::symlink_metadata(p) {
+                    if meta.file_type().is_symlink() {
+                        let target = std::fs::read_link(p).unwrap();
+                        cmd.arg("--symlink").arg(target).arg(rt_path);
+                    } else if meta.is_dir() {
+                        cmd.args(["--ro-bind", rt_path, rt_path]);
+                    }
+                }
+            }
+            cmd.args([
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind",
+            ])
+            .arg(exe_dir)
+            .arg(exe_dir)
+            .arg("--")
+            .arg(&exe)
+            .args([
+                "--exact",
+                "commands::tests::analyze_fails_closed_before_opening_database_when_sandbox_unavailable",
+            ])
+            .env("TMPDIR", "/tmp")
+            .env("ROB_TEST_FORCE_NO_USERNS", "1");
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "nested fail-closed check failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.db");
         let cli = Cli::try_parse_from([
@@ -230,13 +304,16 @@ mod tests {
             "--db",
             path.to_str().unwrap(),
             "--sandbox",
-            "native",
+            sandbox_flag,
             "analyze",
             "https://example.invalid/source.tar.gz",
         ])
         .unwrap();
         let error = run(&cli, &Config::default()).await.unwrap_err();
-        assert!(matches!(error, CliError::Sandbox(_)));
+        assert!(
+            matches!(error, CliError::Sandbox(_)),
+            "expected CliError::Sandbox, got {error:?}"
+        );
         assert_eq!(error.exit_code(), 4);
         assert!(!path.exists());
     }

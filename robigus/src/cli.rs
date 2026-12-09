@@ -39,6 +39,11 @@ max_depth = 10 # max shortest distance from roots (0 = roots only)
 max_nodes = 5000 # positive integer
 wall_clock = 3600 # seconds, positive integer
 tool_timeout = 900 # seconds, positive integer
+[limits.sandbox]
+memory_max = 4294967296 # bytes, positive integer (cgroup v2 / rlimit)
+pids_max = 512 # positive integer (cgroup v2)
+cpu_quota_percent = 400 # positive integer, 100 = 1 core (cgroup v2)
+max_open_files = 1024 # positive integer (RLIMIT_NOFILE)
 [configuration]
 # Optional primary Configuration override for analyze and print:
 # arches = [\"amd64\", \"arm64\"], platform = \"linux\", series = \"noble\",
@@ -406,6 +411,16 @@ pub struct LimitsConfig {
     pub extraction: ExtractionConfig,
     pub git: GitConfig,
     pub expansion: ExpansionConfig,
+    pub sandbox: SandboxLimitsConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxLimitsConfig {
+    pub memory_max: Option<NonZeroU64>,
+    pub pids_max: Option<NonZeroU64>,
+    pub cpu_quota_percent: Option<std::num::NonZeroU32>,
+    pub max_open_files: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -570,6 +585,33 @@ impl Config {
 
     pub fn analyzer_limits(&self) -> robigus::AnalyzerLimits {
         let defaults = robigus::AnalyzerLimits::default();
+        let rl_defaults = defaults.resource_limits;
+        let resource_limits = robigus::ResourceLimits {
+            memory_max_bytes: self
+                .limits
+                .sandbox
+                .memory_max
+                .map(NonZeroU64::get)
+                .or(rl_defaults.memory_max_bytes),
+            pids_max: self
+                .limits
+                .sandbox
+                .pids_max
+                .map(NonZeroU64::get)
+                .or(rl_defaults.pids_max),
+            cpu_quota_percent: self
+                .limits
+                .sandbox
+                .cpu_quota_percent
+                .map(std::num::NonZeroU32::get)
+                .or(rl_defaults.cpu_quota_percent),
+            max_open_files: self
+                .limits
+                .sandbox
+                .max_open_files
+                .map(NonZeroU64::get)
+                .or(rl_defaults.max_open_files),
+        };
         robigus::AnalyzerLimits {
             tool_timeout: self
                 .limits
@@ -578,6 +620,7 @@ impl Config {
                 .map_or(defaults.tool_timeout, |secs| {
                     Duration::from_secs(secs.get())
                 }),
+            resource_limits,
             ..defaults
         }
     }

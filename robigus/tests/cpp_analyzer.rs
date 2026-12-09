@@ -35,12 +35,16 @@ fn write_bytes(root: &Path, rel: &str, contents: &[u8]) {
     std::fs::write(full, contents).expect("write fixture bytes");
 }
 
-async fn maybe_bwrap(test: &str) -> Option<Box<dyn Sandbox>> {
-    match establish_sandbox(SandboxPreference::Bwrap).await {
+async fn maybe_sandbox(pref: SandboxPreference, test: &str) -> Option<Box<dyn Sandbox>> {
+    let req_var = match pref {
+        SandboxPreference::Bwrap | SandboxPreference::Auto => "ROB_REQUIRE_BWRAP",
+        SandboxPreference::Native => "ROB_REQUIRE_NATIVE",
+    };
+    match establish_sandbox(pref).await {
         Ok(sb) => Some(sb),
         Err(error) => {
             assert!(
-                std::env::var_os("ROB_REQUIRE_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1")),
+                std::env::var_os(req_var).as_deref() != Some(std::ffi::OsStr::new("1")),
                 "{test}: required sandbox test cannot run: {error}; attempts: {:?}",
                 error.attempts
             );
@@ -397,16 +401,18 @@ async fn pkg_config_timeout_or_sandbox_error_degrades_to_skipped_without_failing
     }));
 }
 
-#[tokio::test]
-async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
-    let test = "sandboxed_bwrap_pkg_config_resolves_fixture_pc_files";
-    let Some(sandbox) = maybe_bwrap(test).await else {
+async fn check_sandboxed_pkg_config_resolves_fixture_pc_files(pref: SandboxPreference, test: &str) {
+    let req_var = match pref {
+        SandboxPreference::Bwrap | SandboxPreference::Auto => "ROB_REQUIRE_BWRAP",
+        SandboxPreference::Native => "ROB_REQUIRE_NATIVE",
+    };
+    let Some(sandbox) = maybe_sandbox(pref, test).await else {
         return;
     };
     if !Path::new("/usr/bin/pkg-config").is_file() {
         assert!(
-            std::env::var_os("ROB_REQUIRE_BWRAP").as_deref() != Some(std::ffi::OsStr::new("1")),
-            "{test}: /usr/bin/pkg-config is required when ROB_REQUIRE_BWRAP=1"
+            std::env::var_os(req_var).as_deref() != Some(std::ffi::OsStr::new("1")),
+            "{test}: /usr/bin/pkg-config is required when {req_var}=1"
         );
         let _ = writeln!(
             std::io::stderr(),
@@ -416,11 +422,13 @@ async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let proj = dir.path().join("bwrap_pc");
+    let proj = dir.path().join("sandbox_pc");
     copy_dir_normalized(&fixture_dir("cpp_make"), &proj);
 
     let fetched = fetch_path(&proj).await.unwrap();
-    let store = Store::open(&dir.path().join("bwrap_pc.db")).await.unwrap();
+    let store = Store::open(&dir.path().join("sandbox_pc.db"))
+        .await
+        .unwrap();
     let ws = dir.path().join("work");
     std::fs::create_dir_all(&ws).unwrap();
 
@@ -455,6 +463,24 @@ async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
             .any(|r| r.strategy == AnalysisStrategy::ToolIntrospection
                 && r.status == PlanStatus::Complete)
     );
+}
+
+#[tokio::test]
+async fn sandboxed_bwrap_pkg_config_resolves_fixture_pc_files() {
+    check_sandboxed_pkg_config_resolves_fixture_pc_files(
+        SandboxPreference::Bwrap,
+        "sandboxed_bwrap_pkg_config_resolves_fixture_pc_files",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sandboxed_native_pkg_config_resolves_fixture_pc_files() {
+    check_sandboxed_pkg_config_resolves_fixture_pc_files(
+        SandboxPreference::Native,
+        "sandboxed_native_pkg_config_resolves_fixture_pc_files",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), and WP-3.3 (sandboxed `pkg-config` resolution) are implemented and pass local gates; WP-3.4–WP-3.7 and remote CI remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), and WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits) are implemented and pass local gates (including the live unprivileged `ROB_REQUIRE_NATIVE=1` sandbox, Cargo, `pkg-config`, and CLI E2E suites); WP-3.4, WP-3.6, WP-3.7, and remote CI remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -658,13 +658,11 @@ Files: `robigus/src/sandbox/native.rs`.
 
 Tasks:
 
-- [ ] `unshare` user/mount/PID/network namespaces via `nix`; Landlock ruleset (read-only source, writable tmpfs); seccomp allowlist via `seccompiler` (new dep — note: spec §6.3 lists only `landlock` + `nix`; `seccompiler` is added to cover the seccomp requirement).
-- [ ] cgroup v2 limits (memory/pids/CPU) when delegation is available; otherwise fall back to timeouts + process limits and record the degradation in metadata.
-- [ ] `--sandbox native` selects this backend; `auto` prefers bwrap.
+- [x] `unshare` user/mount/PID/network namespaces via `nix`; Landlock ruleset (read-only source, writable tmpfs); seccomp allowlist via `seccompiler` (new dep — note: spec §6.3 lists only `landlock` + `nix`; `seccompiler` is added to cover the seccomp requirement).
+- [x] cgroup v2 limits (memory/pids/CPU) when delegation is available; otherwise fall back to timeouts + process limits and record the degradation in metadata.
+- [x] `--sandbox native` selects this backend; `auto` prefers bwrap.
 
-Tests: run the WP-1.7 sandbox suite against the native backend (runner-gated).
-
-Acceptance: §10.2 satisfied on hosts without bwrap.
+**Status: met locally.** Implemented in `robigus/src/sandbox/native.rs` (with crate-root `#![deny(unsafe_code)]` and narrowly scoped `#[allow(unsafe_code)]` solely on `native::linux_impl` and `statfs` magic check) and wired through `robigus/src/sandbox.rs`, `robigus/src/analyzers/mod.rs`, `robigus/src/expand.rs`, and `robigus/src/cli.rs` (`[limits.sandbox]`). Uses an allocation-free post-`fork()` 3-process architecture (outer supervisor outside the sandbox PID namespace writing unforgeable completion JSON, sandbox PID 1 init constructing `MS_PRIVATE` staged `nodev,nosuid` OverlayFS mounts, `/proc`, `/dev`, and scratch tmpfs trees before `pivot_root` + `user.max_user_namespaces = 0`, and workload PID 2 enforcing `rlimit`s, a `HardRequirement` `landlock` ruleset, capability drop, `seccompiler` BPF filter, and `close_range` fd sanitation, including `PR_SET_DUMPABLE` handling when host core dumps were previously disabled by `credentials`). Enforces per-invocation cgroup v2 (`memory.max`, `pids.max`, `cpu.max`, cleaned up via `cgroup.kill`) when delegated, degrading to wall-clock timeouts + `rlimit`s (`RLIMIT_CORE = 0`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_AS`) on both backends and recording `metadata.options["resource_limits"]`. Verified live as an unprivileged user with `ROB_REQUIRE_NATIVE=1` across all 25 `native::*` tests in `robigus/tests/sandbox.rs`, all 15 `cargo_analyzer` tests, `sandboxed_native_pkg_config_resolves_fixture_pc_files`, and `e2e_sandboxed_native_online_analyze_check_print_export`; CI's `sandbox` job now sets both `ROB_REQUIRE_BWRAP=1` and `ROB_REQUIRE_NATIVE=1`. Not yet run in remote CI.
 
 ### WP-3.6 — LLM sub-agents (L, ~5d)
 
@@ -705,7 +703,7 @@ Tests: fixture with a known divergence between methods.
 | MSRV CI job (1.97.1) | WP-1.1 | Updated from 1.93.1 to allow `gix` 0.91 / `faster-hex` 2.1 (resolving `heapless` RUSTSEC-2026-0574..0582) |
 | `cargo deny` (licenses + advisories) | WP-1.1 | Passed remotely on the PR and locally |
 | Nightly fuzz CI job | WP-1.3 | Scheduled/manual workflow with predicate and dpkg targets; fails if no targets are found and uploads crash artifacts on failure. Passed remotely after the M1 merge |
-| Sandbox-capable CI job | WP-1.7, WP-2.1 | Required unprivileged `ROB_REQUIRE_BWRAP=1` job in the CI gate on `ubuntu-26.04` (bubblewrap ≥ 0.11, distribution `cargo`/`rustc`, `python3`). Passed remotely for M1. The live proxy test needs `ROB_NETWORK_TESTS=1`, which the job does not set yet |
+| Sandbox-capable CI job | WP-1.7, WP-2.1, WP-3.5 | Required unprivileged `ROB_REQUIRE_BWRAP=1` + `ROB_REQUIRE_NATIVE=1` job in the CI gate on `ubuntu-26.04` (bubblewrap ≥ 0.11, Landlock LSM, distribution `cargo`/`rustc`/`pkg-config`, `python3`). Passed remotely for M1 (`bwrap`). The live proxy test needs `ROB_NETWORK_TESTS=1`, which the job does not set yet |
 | Push-trigger CI | WP-1.1 | Build/test workflow triggers on pushes to `main` and PRs targeting `main` |
 | rustdoc with examples | each WP | Every public item in `robigus` and `rapt` is documented, and both crates enable `#![warn(missing_docs)]` (CI's `-D warnings` makes a gap a failure). Key entry points have doctests (graph, predicates, dpkg, features, store, export, detection, fetch, sandbox); new APIs must keep this up |
 | Workspace README | DoD | `README.md` at the workspace root gives an overview of both crates, a `tsp-analyzer` quickstart, library examples, sandbox host requirements, and the development workflow. Update it when `analyze` lands (M2) |
@@ -778,7 +776,7 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 | `gix` API churn | Build breakage | Low | Pin version; isolate behind `fetch.rs` |
 | cargo-fuzz nightly job maintenance | CI noise | Low | Scheduled job, separate from the PR gate |
 | CI runner lacks namespace support or a new enough bubblewrap | Sandbox job fails | Low on `ubuntu-26.04` (observed on `ubuntu-24.04`; resolved) | The required job sets `ROB_REQUIRE_BWRAP=1`, so missing support fails rather than skips; pinned to `ubuntu-26.04` with a bubblewrap ≥ 0.11 check; AppArmor restriction lifted only on the disposable VM |
-| Host bubblewrap older than 0.11 (e.g. Ubuntu 24.04's 0.9.0) | Tool unusable on that host | Medium on LTS installs | Fail closed with an explicit version diagnostic; document the requirement; the native backend (WP-3.5) is the long-term fallback |
+| Host bubblewrap older than 0.11 (e.g. Ubuntu 24.04's 0.9.0) or absent | `--sandbox bwrap` unavailable | Mitigated | `--sandbox bwrap` fails closed with an explicit version diagnostic; `--sandbox auto` falls back automatically to the WP-3.5 native backend (`Landlock` + `seccomp` + namespaces) |
 | Regex-based `build.rs` analysis false positives | Wrong edges | Medium | L2 confidence cap; build observation (WP-3.4) cross-checks |
 | Private registries differ from crates.io (download-URL markers, index casing, extra `config.json` fields) | Registry fetches fail or hit the wrong URL | Medium | Implement the registry protocol's full `dl` rules, not crates.io's layout (WP-2.6); `wiremock` registries for each `dl` form; permissive `config.json` parsing |
 | Registry token leaks (logs, errors, store, exports, other hosts, sandbox, core dumps) | Exposure of private source code | Medium without controls | WP-2.6 design: no token storage; per-registry host scoping; no forwarding on redirects or `http`; redacted `RegistryToken` zeroed on drop; core dumps disabled; tokens never enter the sandbox; canary-token tests across every output |
