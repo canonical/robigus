@@ -47,7 +47,7 @@ use crate::fetch::{
 };
 use crate::model::{
     AnalysisStrategy, AnalyzerId, BuildSystem, Ecosystem, GitReference, PackageId, PackageVersion,
-    PlanRow, PlanStatus, PlanSubject, SourceKind,
+    PlanRow, PlanStatus, PlanSubject, SourceKind, TargetKind,
 };
 use crate::registry::{CRATES_IO_INDEX, RegistrySpec};
 use crate::sandbox::proxy::{Allowlist, HostName, is_public};
@@ -788,16 +788,36 @@ pub(crate) async fn analyze_package(
         if matches!(ctx.network, NetworkAccess::Offline) {
             build_args.push("--offline".to_string());
         }
-        crate::analyzers::observation::observe_cargo_build(
-            package,
+        let mut bin_names = BTreeSet::new();
+        let mut lib_stem = None;
+        if let Some(node) = output.nodes.iter().find(|n| &n.id == package) {
+            for t in &node.targets {
+                match t.kind {
+                    TargetKind::Binary => {
+                        bin_names.insert(t.name.clone());
+                    }
+                    TargetKind::RustLib { .. } | TargetKind::SharedLibrary { .. } => {
+                        lib_stem = Some(t.name.replace('-', "_"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let member = crate::analyzers::observation::CargoObservedMember {
+            id: package.clone(),
+            bin_names,
+            lib_stem,
+            has_build_script: true,
+        };
+        crate::analyzers::observation::observe_cargo_single_package(
+            &member,
             ctx.root,
             &canonical_root,
             &build_args,
-            &[],
             ctx,
             &mut output,
         )
-        .await?;
+        .await;
         output.normalize();
     }
 
@@ -855,7 +875,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
         })
         .await
         .map_err(|error| AnalyzerError::Task(error.to_string()))?;
-        maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await?;
+        maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await;
         output.normalize();
         return Ok(output);
     }
@@ -933,7 +953,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
             output.toolchain = toolchain;
-            maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await?;
+            maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await;
             output.normalize();
             Ok(output)
         }
@@ -1266,9 +1286,9 @@ async fn maybe_observe_cargo_workspace(
     manifests: &WorkspaceManifests,
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
-) -> Result<(), AnalyzerError> {
+) {
     if !ctx.limits.observe_build {
-        return Ok(());
+        return;
     }
 
     if let Some((_, ref cfg_reason)) = manifests.cargo_config_error {
@@ -1292,10 +1312,54 @@ async fn maybe_observe_cargo_workspace(
             row.detail = Some(msg.clone());
             output.plan.push(row);
         }
-        return Ok(());
+        return;
     }
 
-    let prefix_args = build_cargo_neutralization_prefix(manifests);
+    let members: Vec<crate::analyzers::observation::CargoObservedMember> = manifests
+        .packages
+        .values()
+        .filter(|p| p.is_workspace_member)
+        .map(|p| {
+            let mut bin_names = BTreeSet::new();
+            let mut lib_stem = None;
+            for t in &p.targets {
+                match t.kind {
+                    TargetKind::Binary => {
+                        bin_names.insert(t.name.clone());
+                    }
+                    TargetKind::RustLib { .. } | TargetKind::SharedLibrary { .. } => {
+                        lib_stem = Some(t.name.replace('-', "_"));
+                    }
+                    _ => {}
+                }
+            }
+            if bin_names.is_empty() && lib_stem.is_none() {
+                bin_names.insert(p.id.name.clone());
+                lib_stem = Some(p.id.name.replace('-', "_"));
+            }
+            crate::analyzers::observation::CargoObservedMember {
+                id: p.id.clone(),
+                bin_names,
+                lib_stem,
+                has_build_script: p.build_script.is_some(),
+            }
+        })
+        .collect();
+
+    if members.is_empty() {
+        return;
+    }
+
+    let mut args = build_cargo_neutralization_prefix(manifests);
+    if matches!(ctx.network, NetworkAccess::Offline) {
+        args.push("--offline".to_string());
+    }
+    args.push("--workspace".to_string());
+    let feature_args = configured_feature_args(manifests, ctx);
+    if !feature_args.is_empty() {
+        args.push(format!("--features={}", feature_args.join(",")));
+    }
+
     let env_map = build_cargo_metadata_env(manifests);
     let cred_vars: Vec<String> = env_map
         .keys()
@@ -1303,36 +1367,16 @@ async fn maybe_observe_cargo_workspace(
         .cloned()
         .collect();
 
-    for pkg in manifests
-        .packages
-        .values()
-        .filter(|p| p.is_workspace_member)
-    {
-        let mut args = prefix_args.clone();
-        if matches!(ctx.network, NetworkAccess::Offline) {
-            args.push("--offline".to_string());
-        }
-        args.push(format!("--package={}", pkg.id.name));
-        if let Some(pkg_feats) = ctx.configuration.features.get(&pkg.id.name)
-            && !pkg_feats.is_empty()
-        {
-            let joined = pkg_feats.iter().cloned().collect::<Vec<_>>().join(",");
-            args.push(format!("--features={joined}"));
-        }
-
-        crate::analyzers::observation::observe_cargo_build(
-            &pkg.id,
-            &manifests.cargo_root_rel,
-            &manifests.canonical_tree_root,
-            &args,
-            &cred_vars,
-            ctx,
-            output,
-        )
-        .await?;
-    }
-
-    Ok(())
+    crate::analyzers::observation::observe_cargo_workspace_members(
+        &members,
+        &manifests.cargo_root_rel,
+        &manifests.canonical_tree_root,
+        &args,
+        &cred_vars,
+        ctx,
+        output,
+    )
+    .await;
 }
 
 fn build_cargo_metadata_env(manifests: &WorkspaceManifests) -> BTreeMap<String, String> {

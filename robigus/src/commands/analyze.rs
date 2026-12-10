@@ -78,6 +78,11 @@ pub async fn run(
     if args.observe_build {
         analyzer_limits.observe_build = true;
     }
+    if analyzer_limits.observe_build && !cli.offline {
+        eprintln!(
+            "notice: build observation (--observe-build / observation.enabled) executes project build scripts with allowlisted network access; pass --offline or narrow [network] allowlist for untrusted sources"
+        );
+    }
 
     let options = AnalysisOptions {
         db_path: db_path.to_path_buf(),

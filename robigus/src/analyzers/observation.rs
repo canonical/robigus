@@ -1,36 +1,50 @@
 //! Sandboxed build observation: executes `configure`, `cmake`, `meson setup`,
 //! `make`, and `cargo build` inside the sandbox, captures `pkg-config` calls
-//! through a `PATH`-shimmed wrapper, and extracts ELF `DT_NEEDED` entries with
-//! [`goblin`] (spec §5.3, §7.6, §10, §11; WP-3.4).
+//! through a read-only `PATH`-shimmed wrapper over a host pipe, and extracts
+//! ELF `DT_NEEDED` entries on the host with [`goblin`] after the sandbox exits
+//! (spec §5.3, §7.6, §10, §11; WP-3.4).
 //!
 //! # Security and Trust Model
 //!
 //! Project build scripts (`./configure`, `CMakeLists.txt`, `meson.build`,
 //! `Makefile`, `build.rs`) are untrusted code:
 //!
-//! 1. Execution always runs inside the mandatory [`crate::Sandbox`] under wall-clock
-//!    timeouts and cgroup v2 / `rlimit` bounds, with [`SourceMount::Scratch`] so
-//!    zero bytes are ever written to the host source tree and zero writable host
-//!    directories are mounted into the sandbox.
-//! 2. The outer observation harness duplicates its standard output onto a
-//!    private descriptor (`fd 9`), closes `fd 9` in the child subshell before
-//!    invoking the untrusted build tool (redirecting all build stdout/stderr to
-//!    `stderr.log`), and after the build finishes streams a bounded in-memory
-//!    `tar` bundle containing the `pkg-config` shim log and newly produced ELF
-//!    binaries over `fd 9` (`stdout.log`).
-//! 3. On the host, [`goblin::elf::Elf::parse`] inspects ELF bytes inside
-//!    `tokio::task::spawn_blocking` under strict entry-count and byte-size caps
-//!    without extracting files to disk.
-//! 4. Because untrusted build code controls its own runtime invocations,
-//!    [`EvidenceMethod::BuildObservation`] is capped at tier **L3 (`70`)**
-//!    unless an independent host-side static method (`SourceScan`,
-//!    `BuildScript`, or `Manifest`) already declared a matching requirement on
-//!    the same package, in which case cross-validation elevates confidence to
-//!    tier **L4 (`85`)** (spec §5.3).
+//! 1. Execution always runs inside the mandatory [`crate::Sandbox`]
+//!    ([`Sandbox::run_observed`]) under dedicated wall-clock timeouts
+//!    ([`crate::AnalyzerLimits::observation_timeout`]), per-analysis run caps
+//!    ([`crate::AnalyzerLimits::max_observations`]), and cgroup v2 / `rlimit`
+//!    bounds (including `RLIMIT_FSIZE`), with [`SourceMount::Scratch`] so zero
+//!    bytes are ever written to the host source tree.
+//! 2. The `pkg-config` shim and `/usr/bin/{gcc,g++,mawk}` compiler fallbacks
+//!    are staged on the host and mounted into the sandbox at `/robigus-shim` as
+//!    a **read-only `nodev,nosuid` overlay** (enforced by `MS_RDONLY` and
+//!    Landlock), so untrusted build scripts cannot overwrite or replace the
+//!    shim.
+//! 3. Shim records are tagged with a per-invocation 128-bit random nonce and
+//!    written directly to a **write-only host kernel pipe (`fd 8`)** that cannot
+//!    be read, rewound, truncated, or unlinked from inside the sandbox.
+//! 4. After the build subshell exits, the harness sweeps `/proc/[0-9]*` with
+//!    `SIGKILL` to terminate any lingering background processes before copying
+//!    in-tree ELF outputs to `/output/.robigus-intree-elfs/`, and **all ELF
+//!    collection and [`goblin::elf::Elf::parse`] inspection runs on the host
+//!    after [`Sandbox::run_observed`] returns** (when the sandbox PID namespace
+//!    and cgroup are completely terminated), walking `/output` component-by-
+//!    component with `O_NOFOLLOW | O_NONBLOCK` (`S_IFREG`, caller-UID check;
+//!    cross-mount hardlinks are kernel-impossible via `EXDEV`).
+//! 5. Observation is strictly best-effort: setup, timeout, I/O, or parse
+//!    failures record an [`AnalyzerDiagnostic`] and a [`PlanStatus::Skipped`]
+//!    plan row without aborting `analyze` or marking static nodes `Error`.
+//! 6. [`EvidenceMethod::BuildObservation`] is capped at tier **L3 (`70`)**
+//!    unless **both** the build exited `0` **and** an independent host-side
+//!    static method (`SourceScan`, `BuildScript`, `Manifest`, or `Lockfile`)
+//!    already declared a matching requirement on the same package, in which
+//!    case cross-validation elevates confidence to tier **L4 (`85`)**.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use goblin::elf::Elf;
@@ -49,28 +63,30 @@ use crate::model::{
     RequirementKind, VersionConstraint,
 };
 use crate::predicate::Predicate;
-use crate::sandbox::{CommandSpec, ProcessStatus, Sandbox, SourceMount};
+use crate::sandbox::{CommandSpec, ObservationMount, ProcessStatus, Sandbox, SourceMount};
 
-/// Tier L4 confidence when build observation agrees with static analysis
-/// (spec §5.3: two independent methods agree).
+/// Tier L4 confidence when a successful build observation (`exit 0`) agrees
+/// with independent host-side static analysis (spec §5.3).
 pub const CROSS_CHECKED_OBSERVATION_CONFIDENCE: Confidence = Confidence::new(85);
 
-/// Tier L3 confidence when a dependency is observed only during a build step
-/// without static corroboration (spec §5.3: `<= 79`).
+/// Tier L3 confidence when a dependency is observed without static
+/// corroboration or from a partial/nonzero build exit (spec §5.3: `<= 79`).
 pub const STANDALONE_OBSERVATION_CONFIDENCE: Confidence = Confidence::new(70);
 
-/// Maximum size of a single ELF binary read from the observation bundle (32 MiB).
+/// Maximum size of a single ELF binary read on the host (32 MiB).
 const MAX_SINGLE_ELF_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Maximum number of ELF binaries parsed from one build observation bundle.
+/// Maximum total ELF bytes read across one observation run (64 MiB).
+const MAX_TOTAL_ELF_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum number of ELF binaries parsed from one observation run.
 const MAX_ELF_ARTIFACTS: usize = 64;
 
-/// Maximum number of tar entries inspected in one observation bundle.
-const MAX_TAR_ENTRIES: usize = 256;
+/// Maximum directory entries traversed under `/output` on the host.
+const MAX_WALK_ENTRIES: usize = 4_096;
 
-/// Maximum size of text metadata files (`pkg-config.log`, `toolchain.tsv`,
-/// `elf_manifest.tsv`) inside an observation bundle (1 MiB).
-const MAX_META_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum directory recursion depth when walking `/output` on the host.
+const MAX_WALK_DEPTH: usize = 16;
 
 /// Maximum number of distinct observed requirements emitted per package.
 const MAX_OBSERVED_FINDINGS: usize = 512;
@@ -82,7 +98,17 @@ const STDERR_EXCERPT_LIMIT: u64 = 4_096;
 /// arguments without colliding with spaces or tabs inside version expressions.
 const ARG_SEP: char = '\x1f';
 
-/// Fixed POSIX `/bin/sh` harness executed inside the sandbox (`SourceMount::Scratch`).
+/// Sentinel token substituted by the shim when an argument contains a newline
+/// or `\x1f`, preserving positional alignment without allowing token injection.
+const INVALID_ARG_PLACEHOLDER: &str = "__ROBIGUS_INVALID_ARG__";
+
+/// Marker prefix emitted to `stderr` when the required build tool binary is
+/// absent inside the sandbox runtime.
+const TOOL_MISSING_MARKER: &str = "robigus-observe-tool-missing:";
+
+static NONCE_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Fixed POSIX `/bin/sh` harness executed inside [`Sandbox::run_observed`].
 ///
 /// Positional parameters:
 /// - `$1`: build mode (`cmake` | `meson` | `autotools` | `make` | `cargo`)
@@ -97,74 +123,35 @@ pc_libdir="$3"
 cargo_cred_vars="$4"
 shift 4
 
-obs="/tmp/.robigus-obs-$$"
-mkdir -p "$obs/bin" "$obs/bundle/logs" "$obs/bundle/elf" || exit 125
+ROBIGUS_HARNESS_PID="$$"
+export ROBIGUS_HARNESS_PID
 
-cat > "$obs/bin/pkg-config" <<ROBIGUS_SHIM_EOF
-#!/bin/sh
-sep=\$(printf '\037')
-rec="ROBIGUS_PC"
-for arg in "\$@"; do
-  case "\$arg" in
-    *'
-'*|*"\$sep"*) ;;
-    *) rec="\${rec}\${sep}\${arg}" ;;
-  esac
-done
-printf '%s\n' "\$rec" >> "$obs/bundle/logs/pkg-config.log" 2>/dev/null || true
-if [ -x /usr/bin/pkg-config ]; then
-  exec /usr/bin/pkg-config "\$@"
-fi
-exit 127
-ROBIGUS_SHIM_EOF
-chmod 0755 "$obs/bin/pkg-config" || exit 125
-
-# On Debian/Ubuntu, `/usr/bin/{cc,c++,awk}` symlink through `/etc/alternatives`
-# (which is intentionally unmounted inside the sandbox); populate `$obs/bin`
-# fallbacks pointing directly at the `/usr/bin` implementations.
-if [ ! -x /usr/bin/cc ]; then
-  if [ -x /usr/bin/gcc ]; then ln -s /usr/bin/gcc "$obs/bin/cc";
-  elif [ -x /usr/bin/clang ]; then ln -s /usr/bin/clang "$obs/bin/cc"; fi
-fi
-if [ ! -x /usr/bin/c++ ]; then
-  if [ -x /usr/bin/g++ ]; then ln -s /usr/bin/g++ "$obs/bin/c++";
-  elif [ -x /usr/bin/clang++ ]; then ln -s /usr/bin/clang++ "$obs/bin/c++"; fi
-fi
-if [ ! -x /usr/bin/awk ]; then
-  if [ -x /usr/bin/mawk ]; then ln -s /usr/bin/mawk "$obs/bin/awk";
-  elif [ -x /usr/bin/gawk ]; then ln -s /usr/bin/gawk "$obs/bin/awk"; fi
-fi
-
-: > "$obs/bundle/logs/pkg-config.log"
-: > "$obs/bundle/logs/toolchain.tsv"
-: > "$obs/bundle/logs/elf_manifest.tsv"
-
-find /source -type f 2>/dev/null | sort > "$obs/pre_files.txt" || : > "$obs/pre_files.txt"
+# Keep the pre-build `/source` file list in shell memory (never in `/tmp`,
+# where untrusted build processes could edit it).
+pre_files=$(find /source -type f 2>/dev/null | sort) || pre_files=""
 
 rec_ver() {
   tname="$1"; tbin="$2"; shift 2
   if [ -x "$tbin" ]; then
     tver=$("$tbin" "$@" 2>/dev/null | head -n 1) || true
     if [ -n "$tver" ]; then
-      printf '%s\t%s\n' "$tname" "$tver" >> "$obs/bundle/logs/toolchain.tsv"
+      printf 'ROBIGUS_TC\t%s\t%s\n' "$tname" "$tver" >&8 2>/dev/null || true
     fi
   fi
 }
 
 rec_cc_ver() {
   if [ -x /usr/bin/cc ]; then rec_ver cc /usr/bin/cc --version
-  elif [ -x "$obs/bin/cc" ]; then rec_ver cc "$obs/bin/cc" --version
+  elif [ -x /robigus-shim/cc ]; then rec_ver cc /robigus-shim/cc --version
   fi
 }
 
 rec_ver pkg-config /usr/bin/pkg-config --version
 
-exec 9>&1
 set +e
 (
-  exec 9>&-
-  PATH="$obs/bin:$PATH"
-  PKG_CONFIG="$obs/bin/pkg-config"
+  PATH="/robigus-shim:$PATH"
+  PKG_CONFIG="/robigus-shim/pkg-config"
   export PATH PKG_CONFIG
   if [ -n "$pc_path" ]; then
     PKG_CONFIG_PATH="$pc_path"
@@ -177,14 +164,14 @@ set +e
 
   case "$mode" in
     cmake)
-      [ -x /usr/bin/cmake ] || { echo "robigus-observe: /usr/bin/cmake is not installed"; exit 126; }
+      [ -x /usr/bin/cmake ] || { echo "robigus-observe-tool-missing: /usr/bin/cmake is not installed" >&2; exit 126; }
       rec_ver cmake /usr/bin/cmake --version
       rec_cc_ver
       /usr/bin/cmake -S . -B /output/cmake-build -DCMAKE_BUILD_TYPE=Release &&
         /usr/bin/cmake --build /output/cmake-build --parallel 2
       ;;
     meson)
-      [ -x /usr/bin/meson ] || { echo "robigus-observe: /usr/bin/meson is not installed"; exit 126; }
+      [ -x /usr/bin/meson ] || { echo "robigus-observe-tool-missing: /usr/bin/meson is not installed" >&2; exit 126; }
       rec_ver meson /usr/bin/meson --version
       rec_cc_ver
       /usr/bin/meson setup /output/meson-build . &&
@@ -197,7 +184,7 @@ set +e
         if [ -x /usr/bin/autoreconf ]; then
           /usr/bin/autoreconf -fi || exit $?
         else
-          echo "robigus-observe: ./configure is absent and /usr/bin/autoreconf is not installed"
+          echo "robigus-observe-tool-missing: ./configure is absent and /usr/bin/autoreconf is not installed" >&2
           exit 126
         fi
       fi
@@ -205,13 +192,13 @@ set +e
         { [ ! -x /usr/bin/make ] || /usr/bin/make -j2; }
       ;;
     make)
-      [ -x /usr/bin/make ] || { echo "robigus-observe: /usr/bin/make is not installed"; exit 126; }
+      [ -x /usr/bin/make ] || { echo "robigus-observe-tool-missing: /usr/bin/make is not installed" >&2; exit 126; }
       rec_ver make /usr/bin/make --version
       rec_cc_ver
       /usr/bin/make -j2
       ;;
     cargo)
-      [ -x /usr/bin/cargo ] || { echo "robigus-observe: /usr/bin/cargo is not installed"; exit 126; }
+      [ -x /usr/bin/cargo ] || { echo "robigus-observe-tool-missing: /usr/bin/cargo is not installed" >&2; exit 126; }
       rec_ver cargo /usr/bin/cargo --version
       rec_ver rustc /usr/bin/rustc --version
       rec_cc_ver
@@ -228,57 +215,60 @@ set +e
       /usr/bin/cargo build "$@"
       ;;
     *)
-      echo "robigus-observe: unsupported build mode: $mode"
+      echo "robigus-observe: unsupported build mode: $mode" >&2
       exit 125
       ;;
   esac
-) >&2
+)
 build_rc=$?
+
+# Terminate and reap any leftover background processes spawned by the build
+# inside this isolated PID namespace before inspecting `/source` scratch files.
+for _pass in 1 2; do
+  for pdir in /proc/[0-9]*; do
+    pid="${pdir#/proc/}"
+    case "$pid" in
+      1|"$ROBIGUS_HARNESS_PID") ;;
+      *) kill -KILL "$pid" 2>/dev/null || true ;;
+    esac
+  done
+done
+wait 2>/dev/null || true
+
 set -e
-
-printf '%s\n' "$build_rc" > "$obs/bundle/logs/exit_code.txt"
-
+# Copy newly created in-tree ELF regular files from `/source` (`Scratch`
+# upperdir) into `/output/.robigus-intree-elfs/` so the host `O_NOFOLLOW`
+# collector can inspect them after the sandbox exits.
+intree_dst="/output/.robigus-intree-elfs"
+mkdir -p "$intree_dst" 2>/dev/null || true
 idx=0
-total_bytes=0
-max_total=67108864
-find /output /source -type f ! -type l -size +16c -size -33554432c 2>/dev/null | sort > "$obs/cand_files.txt" || : > "$obs/cand_files.txt"
-
-while IFS= read -r f; do
+total_copied=0
+max_copy=67108864
+find /source -type f ! -type l -size +16c -size -33554432c 2>/dev/null | sort | while IFS= read -r f; do
   [ -n "$f" ] || continue
   case "$f" in
-    *'	'*|*'
-'*)
-      continue
-      ;;
-    /source/*)
-      if grep -Fxq "$f" "$obs/pre_files.txt" 2>/dev/null; then
-        continue
-      fi
-      ;;
-    /output/target/*/deps/*|/output/target/*/incremental/*|*.o|*.d|*.rlib|*.rmeta|*.a)
-      continue
-      ;;
+    *.o|*.d|*.rlib|*.rmeta|*.a) continue ;;
   esac
-  magic=$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \n') || continue
-  if [ "$magic" != "7f454c46" ]; then
+  if printf '%s\n' "$pre_files" | grep -Fxq -- "$f" 2>/dev/null; then
     continue
   fi
+  magic=$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \n') || continue
+  [ "$magic" = "7f454c46" ] || continue
   sz=$(wc -c < "$f" 2>/dev/null | tr -d ' \n') || continue
   case "$sz" in ''|*[!0-9]*) continue ;; esac
-  if [ $((total_bytes + sz)) -gt "$max_total" ]; then
+  if [ $((total_copied + sz)) -gt "$max_copy" ]; then
     break
   fi
-  total_bytes=$((total_bytes + sz))
+  total_copied=$((total_copied + sz))
   idx=$((idx + 1))
-  cp -f "$f" "$obs/bundle/elf/$idx.elf" 2>/dev/null || continue
-  printf '%s\t%s\n' "$idx" "$f" >> "$obs/bundle/logs/elf_manifest.tsv"
+  base="${f##*/}"
+  cp -f "$f" "$intree_dst/${idx}_${base}" 2>/dev/null || continue
   if [ "$idx" -ge 64 ]; then
     break
   fi
-done < "$obs/cand_files.txt"
+done
 
-tar -cf - -C "$obs/bundle" logs elf >&9
-exec 9>&-
+exec 8>&- 2>/dev/null || true
 exit "$build_rc"
 "#;
 
@@ -286,20 +276,20 @@ exit "$build_rc"
 /// [`goblin`] (WP-3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObservedElf {
-    /// Path of the artifact inside the sandbox (`/output/...` or `/source/...`).
+    /// Path of the artifact relative to `/output`.
     pub path: PathBuf,
     /// `DT_SONAME` declared by the artifact itself, when present.
     pub soname: Option<String>,
-    /// `true` when the artifact is an `ET_DYN` shared object carrying a
-    /// `DT_SONAME` or a `.so` / `.so.*` filename.
+    /// `true` when the artifact is an `ET_DYN` shared object that declares an
+    /// explicit `DT_SONAME`.
     pub is_shared_lib: bool,
     /// Validated, sorted, deduplicated `DT_NEEDED` shared-library entries
     /// (excluding dynamic loader entries such as `ld-linux-*.so.*`).
     pub needed: Vec<String>,
 }
 
-/// One `pkg-config` invocation captured by the `PATH`-shimmed wrapper during a
-/// sandboxed build step (WP-3.4).
+/// One `pkg-config` invocation captured by the read-only `PATH`-shimmed wrapper
+/// during a sandboxed build step (WP-3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObservedPkgConfigCall {
     /// Raw command-line arguments passed to `pkg-config`.
@@ -309,27 +299,37 @@ pub struct ObservedPkgConfigCall {
     pub modules: Vec<(String, Option<VersionConstraint>)>,
 }
 
-/// Parsed results collected from a single sandboxed build-observation run.
+/// Parsed results collected on the host after a sandboxed build-observation run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct BuildObservationReport {
-    /// Exit code of the inner build step (`Some(126)` when the build tool is
-    /// absent in the sandbox runtime).
+    /// Exit code of the inner build step.
     pub build_exit_code: Option<i32>,
     /// Tool versions (`cc`, `make`, `cmake`, `meson`, `pkg-config`, `cargo`,
     /// `rustc`) observed inside the sandbox.
     pub toolchain: BTreeMap<String, String>,
-    /// Captured `pkg-config` wrapper invocations.
+    /// Authenticated `pkg-config` wrapper invocations read from the host pipe.
     pub pkg_config_calls: Vec<ObservedPkgConfigCall>,
-    /// Parsed `ET_EXEC` / `ET_DYN` ELF artifacts produced during the build.
+    /// Parsed `ET_EXEC` / `ET_DYN` ELF artifacts read from `/output` with
+    /// `O_NOFOLLOW`.
     pub elf_artifacts: Vec<ObservedElf>,
+}
+
+/// Metadata describing one Cargo workspace member for attributing artifacts
+/// produced by a single `cargo build --workspace` observation run.
+#[derive(Debug, Clone)]
+pub(crate) struct CargoObservedMember {
+    pub(crate) id: PackageId,
+    pub(crate) bin_names: BTreeSet<String>,
+    pub(crate) lib_stem: Option<String>,
+    pub(crate) has_build_script: bool,
 }
 
 /// Parses an ELF binary from `bytes` with [`goblin`] and extracts its
 /// `DT_SONAME` and `DT_NEEDED` entries (WP-3.4).
 ///
-/// Relocatable object files (`ET_REL`, `.o`) succeed with an empty `needed`
-/// list. Malformed or non-ELF inputs return [`AnalyzerError::ToolOutput`]
-/// without panicking.
+/// Requires both `ET_DYN` and an explicit `DT_SONAME` to classify an artifact
+/// as `is_shared_lib`, preventing bare `.so`-named executables or decoys
+/// without `DT_SONAME` from being treated as in-tree shared libraries.
 ///
 /// # Examples
 ///
@@ -357,12 +357,7 @@ pub fn parse_elf_artifact(
         .filter(|s| is_valid_soname(s))
         .map(str::to_string);
 
-    let fname = relative_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let looks_like_so = fname.ends_with(".so") || fname.contains(".so.");
-    let is_shared_lib = elf.header.e_type == ET_DYN && (soname.is_some() || looks_like_so);
+    let is_shared_lib = elf.header.e_type == ET_DYN && soname.is_some();
 
     let mut needed_set = BTreeSet::new();
     if is_exec_or_dyn {
@@ -401,8 +396,6 @@ pub fn soname_link_stem(soname: &str) -> Option<&str> {
     if let Some(stem) = rest.strip_suffix(".so") {
         return (!stem.is_empty()).then_some(stem);
     }
-    // Match `<stem>.so.<digits[.digits...]>`, using the rightmost `.so.` whose
-    // suffix is purely numeric/dot version components.
     for (idx, _) in rest.rmatch_indices(".so.") {
         let stem = &rest[..idx];
         let ver_tail = &rest[idx + 4..];
@@ -420,13 +413,6 @@ pub fn soname_link_stem(soname: &str) -> Option<&str> {
 
 /// Parses a shimmed `pkg-config` argument vector into validated
 /// `(module_name, optional_version_constraint)` pairs (WP-3.4).
-///
-/// Handles `--exists`, `--cflags*`, `--libs*`, `--modversion`,
-/// `--atleast-version[=]`, `--exact-version[=]`, `--max-version[=]`, `--`
-/// option terminators, comma-separated module lists, and inline operators such
-/// as `"zlib >= 1.2.8"`. Meta-queries (`--version`,
-/// `--atleast-pkgconfig-version`, `--list-all`, `--list-package-names`,
-/// `--dump-personality`) return an empty list.
 ///
 /// # Examples
 ///
@@ -463,7 +449,7 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
         if arg.is_empty() {
             continue;
         }
-        if !options_done {
+        if !options_done && arg != INVALID_ARG_PLACEHOLDER {
             if arg == "--" {
                 options_done = true;
                 continue;
@@ -480,15 +466,21 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
                 return Vec::new();
             }
             if let Some(val) = strip_opt_value(arg, "--atleast-version", argv, &mut idx) {
-                global_constraint = Some((DebianOperator::Ge, val));
+                if val != INVALID_ARG_PLACEHOLDER {
+                    global_constraint = Some((DebianOperator::Ge, val));
+                }
                 continue;
             }
             if let Some(val) = strip_opt_value(arg, "--exact-version", argv, &mut idx) {
-                global_constraint = Some((DebianOperator::Eq, val));
+                if val != INVALID_ARG_PLACEHOLDER {
+                    global_constraint = Some((DebianOperator::Eq, val));
+                }
                 continue;
             }
             if let Some(val) = strip_opt_value(arg, "--max-version", argv, &mut idx) {
-                global_constraint = Some((DebianOperator::Le, val));
+                if val != INVALID_ARG_PLACEHOLDER {
+                    global_constraint = Some((DebianOperator::Le, val));
+                }
                 continue;
             }
             if matches!(arg, "--variable" | "--define-variable") {
@@ -504,8 +496,6 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
         positional.push(arg.to_string());
     }
 
-    // Tokenize positional arguments on commas and whitespace while preserving
-    // `<module> <op> <ver>` triples.
     let mut tokens: Vec<&str> = Vec::new();
     for pos in &positional {
         for chunk in pos.split(',') {
@@ -522,7 +512,7 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
     while t < tokens.len() {
         let raw_mod = tokens[t];
         t += 1;
-        if !is_valid_pkg_config_module(raw_mod) {
+        if raw_mod == INVALID_ARG_PLACEHOLDER || !is_valid_pkg_config_module(raw_mod) {
             continue;
         }
         let inline_constraint = if t + 1 < tokens.len()
@@ -530,7 +520,9 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
         {
             let ver = tokens[t + 1];
             t += 2;
-            build_debian_constraint(op, ver)
+            (ver != INVALID_ARG_PLACEHOLDER)
+                .then(|| build_debian_constraint(op, ver))
+                .flatten()
         } else {
             None
         };
@@ -545,32 +537,33 @@ pub fn parse_pkg_config_invocation(argv: &[String]) -> Vec<(String, Option<Versi
     out
 }
 
-/// Runs sandboxed build observation across C/C++ packages discovered by
+/// Best-effort sandboxed build observation across C/C++ packages discovered by
 /// [`crate::CppAnalyzer`] when `ctx.limits.observe_build` is enabled (WP-3.4).
+///
+/// Infallible by design: any setup, timeout, I/O, or parsing failure records an
+/// [`AnalyzerDiagnostic`] and a [`PlanStatus::Skipped`] plan row without
+/// failing the node or aborting `analyze`.
 pub(crate) async fn observe_cpp_packages(
     pkg_dirs_and_systems: &BTreeMap<PackageId, (PathBuf, BTreeSet<BuildSystem>)>,
     canonical_tree_root: &Path,
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
-) -> Result<(), AnalyzerError> {
+) {
     if !ctx.limits.observe_build || pkg_dirs_and_systems.is_empty() {
-        return Ok(());
+        return;
     }
 
     let Some(sandbox) = ctx.sandbox else {
         for (pkg_id, (_, systems)) in pkg_dirs_and_systems {
-            let primary_bs = select_cpp_build_system(systems);
-            let mut row = PlanRow::new(
-                PlanSubject::Package(pkg_id.clone()),
+            push_skipped_plan(
+                output,
+                pkg_id,
                 AnalyzerId::Cpp,
-                AnalysisStrategy::BuildObservation,
-                primary_bs,
-                PlanStatus::Skipped,
+                select_cpp_build_system(systems),
+                "no sandbox available: build observation skipped".to_string(),
             );
-            row.detail = Some("no sandbox available: build observation skipped".to_string());
-            output.plan.push(row);
         }
-        return Ok(());
+        return;
     };
 
     let pc_env = crate::analyzers::cpp::pkg_config::build_pkg_config_env(
@@ -584,15 +577,13 @@ pub(crate) async fn observe_cpp_packages(
 
     for (pkg_id, (pkg_rel_dir, systems)) in pkg_dirs_and_systems {
         let Some(bs) = select_cpp_build_system(systems) else {
-            let mut row = PlanRow::new(
-                PlanSubject::Package(pkg_id.clone()),
+            push_skipped_plan(
+                output,
+                pkg_id,
                 AnalyzerId::Cpp,
-                AnalysisStrategy::BuildObservation,
                 None,
-                PlanStatus::Skipped,
+                "no executable C/C++ build system detected for package".to_string(),
             );
-            row.detail = Some("no executable C/C++ build system detected for package".to_string());
-            output.plan.push(row);
             continue;
         };
 
@@ -604,12 +595,26 @@ pub(crate) async fn observe_cpp_packages(
             BuildSystem::BuildScript => continue,
         };
 
-        run_single_observation(
+        if !ctx
+            .store
+            .try_claim_observation_run(ctx.limits.max_observations)
+        {
+            let msg = format!(
+                "build observation skipped: max_observations limit ({}) reached",
+                ctx.limits.max_observations
+            );
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: pkg_rel_dir.clone(),
+                message: msg.clone(),
+            });
+            push_skipped_plan(output, pkg_id, AnalyzerId::Cpp, Some(bs), msg);
+            continue;
+        }
+
+        let exec_outcome = execute_sandboxed_observation(
             sandbox,
             ctx,
-            pkg_id,
-            AnalyzerId::Cpp,
-            Some(bs),
+            Some(pkg_id),
             pkg_rel_dir,
             mode_str,
             &pc_path,
@@ -617,42 +622,73 @@ pub(crate) async fn observe_cpp_packages(
             "",
             &[],
             PathBuf::from("cpp/observation"),
-            output,
         )
-        .await?;
-    }
+        .await;
 
-    Ok(())
+        finalize_single_pkg_observation(
+            pkg_id,
+            AnalyzerId::Cpp,
+            Some(bs),
+            pkg_rel_dir,
+            mode_str,
+            exec_outcome,
+            output,
+        );
+    }
 }
 
-/// Runs sandboxed `cargo build` observation for a Cargo workspace or package
-/// when `ctx.limits.observe_build` is enabled (WP-3.4).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn observe_cargo_build(
-    pkg_id: &PackageId,
+/// Runs **one** `cargo build --workspace` observation across an entire Cargo
+/// root and attributes discovered ELF `DT_NEEDED` and `pkg-config` findings to
+/// matching workspace members (WP-3.4).
+pub(crate) async fn observe_cargo_workspace_members(
+    members: &[CargoObservedMember],
     cargo_subdir: &Path,
     canonical_tree_root: &Path,
     cargo_args: &[String],
     cred_env_vars: &[String],
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
-) -> Result<(), AnalyzerError> {
-    if !ctx.limits.observe_build {
-        return Ok(());
+) {
+    if !ctx.limits.observe_build || members.is_empty() {
+        return;
     }
 
     let Some(sandbox) = ctx.sandbox else {
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            AnalyzerId::Cargo,
-            AnalysisStrategy::BuildObservation,
-            Some(BuildSystem::BuildScript),
-            PlanStatus::Skipped,
-        );
-        row.detail = Some("no sandbox available: cargo build observation skipped".to_string());
-        output.plan.push(row);
-        return Ok(());
+        for m in members {
+            push_skipped_plan(
+                output,
+                &m.id,
+                AnalyzerId::Cargo,
+                Some(BuildSystem::BuildScript),
+                "no sandbox available: cargo build observation skipped".to_string(),
+            );
+        }
+        return;
     };
+
+    if !ctx
+        .store
+        .try_claim_observation_run(ctx.limits.max_observations)
+    {
+        let msg = format!(
+            "cargo build observation skipped: max_observations limit ({}) reached",
+            ctx.limits.max_observations
+        );
+        output.diagnostics.push(AnalyzerDiagnostic {
+            path: cargo_subdir.to_path_buf(),
+            message: msg.clone(),
+        });
+        for m in members {
+            push_skipped_plan(
+                output,
+                &m.id,
+                AnalyzerId::Cargo,
+                Some(BuildSystem::BuildScript),
+                msg.clone(),
+            );
+        }
+        return;
+    }
 
     let pc_env = crate::analyzers::cpp::pkg_config::build_pkg_config_env(
         sandbox,
@@ -669,12 +705,11 @@ pub(crate) async fn observe_cargo_build(
         .collect::<Vec<_>>()
         .join(" ");
 
-    run_single_observation(
+    let attributed_pkg = (members.len() == 1).then(|| &members[0].id);
+    let exec_outcome = execute_sandboxed_observation(
         sandbox,
         ctx,
-        pkg_id,
-        AnalyzerId::Cargo,
-        Some(BuildSystem::BuildScript),
+        attributed_pkg,
         cargo_subdir,
         "cargo",
         &pc_path,
@@ -682,18 +717,129 @@ pub(crate) async fn observe_cargo_build(
         &joined_cred_vars,
         cargo_args,
         PathBuf::from("cargo/observation"),
+    )
+    .await;
+
+    match exec_outcome {
+        ObservationExecOutcome::Skipped(reason) => {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: cargo_subdir.to_path_buf(),
+                message: reason.clone(),
+            });
+            for m in members {
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(m.id.clone()),
+                    AnalyzerId::Cargo,
+                    AnalysisStrategy::BuildObservation,
+                    Some(BuildSystem::BuildScript),
+                    PlanStatus::Skipped,
+                );
+                row.attempts = 1;
+                row.detail = Some(reason.clone());
+                output.plan.push(row);
+            }
+        }
+        ObservationExecOutcome::Ran {
+            exit_code,
+            stderr_excerpt,
+            report,
+        } => {
+            for (tool, ver) in &report.toolchain {
+                output
+                    .toolchain
+                    .entry(tool.clone())
+                    .or_insert_with(|| ver.clone());
+            }
+            let allow_l4 = exit_code == 0;
+            let partitioned = partition_cargo_workspace_report(members, &report, &output.edges);
+
+            if exit_code != 0 {
+                let msg = if stderr_excerpt.is_empty() {
+                    format!("cargo build exited with status {exit_code}")
+                } else {
+                    format!("cargo build exited with status {exit_code}: {stderr_excerpt}")
+                };
+                output.diagnostics.push(AnalyzerDiagnostic {
+                    path: cargo_subdir.to_path_buf(),
+                    message: msg,
+                });
+            }
+
+            for m in members {
+                let member_report = partitioned.get(&m.id).cloned().unwrap_or_default();
+                let applied =
+                    apply_observation_report(&m.id, "cargo", &member_report, allow_l4, output);
+                let (status, detail) = if exit_code == 0 {
+                    (
+                        PlanStatus::Complete,
+                        format!(
+                            "cargo build succeeded: {} ELF artifact(s), {} pkg-config call(s) ({applied} finding(s) recorded)",
+                            member_report.elf_artifacts.len(),
+                            member_report.pkg_config_calls.len(),
+                        ),
+                    )
+                } else {
+                    let base = if stderr_excerpt.is_empty() {
+                        format!("cargo build exited with status {exit_code}")
+                    } else {
+                        format!("cargo build exited with status {exit_code}: {stderr_excerpt}")
+                    };
+                    (
+                        PlanStatus::Skipped,
+                        format!("{base} ({applied} partial L3 finding(s) recorded)"),
+                    )
+                };
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(m.id.clone()),
+                    AnalyzerId::Cargo,
+                    AnalysisStrategy::BuildObservation,
+                    Some(BuildSystem::BuildScript),
+                    status,
+                );
+                row.attempts = 1;
+                row.detail = Some(detail);
+                output.plan.push(row);
+            }
+        }
+    }
+}
+
+/// Runs best-effort `cargo build` observation for a single expanded Cargo
+/// dependency package when `ctx.limits.observe_build` is enabled (WP-3.4).
+pub(crate) async fn observe_cargo_single_package(
+    pkg: &CargoObservedMember,
+    cargo_subdir: &Path,
+    canonical_tree_root: &Path,
+    cargo_args: &[String],
+    ctx: &AnalysisContext<'_>,
+    output: &mut AnalyzerOutput,
+) {
+    observe_cargo_workspace_members(
+        std::slice::from_ref(pkg),
+        cargo_subdir,
+        canonical_tree_root,
+        cargo_args,
+        &[],
+        ctx,
         output,
     )
-    .await
+    .await;
+}
+
+enum ObservationExecOutcome {
+    Skipped(String),
+    Ran {
+        exit_code: i32,
+        stderr_excerpt: String,
+        report: BuildObservationReport,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_single_observation(
+async fn execute_sandboxed_observation(
     sandbox: &dyn Sandbox,
     ctx: &AnalysisContext<'_>,
-    pkg_id: &PackageId,
-    analyzer_id: AnalyzerId,
-    build_system: Option<BuildSystem>,
+    pkg_id: Option<&PackageId>,
     source_subdir: &Path,
     mode_str: &str,
     pc_path: &str,
@@ -701,12 +847,29 @@ async fn run_single_observation(
     cargo_cred_vars: &str,
     extra_build_args: &[String],
     log_dir: PathBuf,
-    output: &mut AnalyzerOutput,
-) -> Result<(), AnalyzerError> {
-    let attributed_pkg = match ctx.store.contains_package(pkg_id).await {
-        Ok(true) => Some(pkg_id.clone()),
-        Ok(false) => None,
-        Err(error) => return Err(crate::sandbox::SandboxError::Store(error).into()),
+) -> ObservationExecOutcome {
+    let attributed_pkg = match pkg_id {
+        Some(id) => match ctx.store.contains_package(id).await {
+            Ok(true) => Some(id.clone()),
+            Ok(false) => None,
+            Err(err) => {
+                return ObservationExecOutcome::Skipped(format!(
+                    "{mode_str} build observation skipped (store lookup failed: {})",
+                    bounded(&err.to_string())
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let nonce = generate_shim_nonce_hex();
+    let (shim_dir, output_dir) = match prepare_host_observation_dirs(&nonce) {
+        Ok(dirs) => dirs,
+        Err(reason) => {
+            return ObservationExecOutcome::Skipped(format!(
+                "{mode_str} build observation skipped ({reason})"
+            ));
+        }
     };
 
     let mut args = vec![
@@ -725,6 +888,7 @@ async fn run_single_observation(
         env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
     }
 
+    let eff_timeout = ctx.limits.observation_timeout.min(ctx.limits.tool_timeout);
     let spec = CommandSpec {
         program: PathBuf::from("/bin/sh"),
         args,
@@ -732,7 +896,7 @@ async fn run_single_observation(
         source_mount: SourceMount::Scratch,
         source_subdir: source_subdir.to_path_buf(),
         env,
-        timeout: ctx.limits.tool_timeout,
+        timeout: eff_timeout,
         network: ctx.network.clone(),
         workspace: ctx.workspace.to_path_buf(),
         log_dir,
@@ -741,13 +905,93 @@ async fn run_single_observation(
         tool_version: None,
     };
 
-    let run_out = match sandbox.run(&spec).await {
+    let observed_out = match sandbox
+        .run_observed(
+            &spec,
+            ObservationMount {
+                ro_shim_dir: shim_dir.path(),
+                output_dir: output_dir.path(),
+            },
+        )
+        .await
+    {
         Ok(out) => out,
         Err(sandbox_err) => {
-            let reason = format!(
+            return ObservationExecOutcome::Skipped(format!(
                 "{mode_str} build observation skipped ({})",
                 bounded(&sandbox_err.to_string())
-            );
+            ));
+        }
+    };
+
+    let run_out = observed_out.process;
+    if matches!(
+        run_out.status,
+        ProcessStatus::TimedOut | ProcessStatus::Signaled
+    ) {
+        let stderr = read_capped_string(&run_out.stderr_path, STDERR_EXCERPT_LIMIT).await;
+        return ObservationExecOutcome::Skipped(format_non_exit_status(
+            mode_str,
+            run_out.status,
+            eff_timeout,
+            &stderr,
+        ));
+    }
+
+    let exit_code = match run_out.status {
+        ProcessStatus::Exited(code) => code,
+        _ => 1,
+    };
+    let raw_stderr = read_capped_string(&run_out.stderr_path, STDERR_EXCERPT_LIMIT).await;
+    if exit_code == 126
+        && let Some(missing_line) = raw_stderr
+            .lines()
+            .find_map(|l| l.strip_prefix(TOOL_MISSING_MARKER))
+    {
+        return ObservationExecOutcome::Skipped(bounded(missing_line.trim()));
+    }
+
+    // All sandbox processes have now exited and been reaped. Walk `output_dir`
+    // on the host using component-by-component `O_NOFOLLOW | O_NONBLOCK` and
+    // parse ELF files with `goblin`.
+    let out_root = output_dir.path().to_path_buf();
+    let shim_bytes = observed_out.shim_log;
+    let collect_res = tokio::task::spawn_blocking(move || {
+        collect_observed_artifacts_blocking(&out_root, &shim_bytes, &nonce, exit_code)
+    })
+    .await;
+
+    drop(output_dir);
+    drop(shim_dir);
+
+    match collect_res {
+        Ok(Ok(report)) => ObservationExecOutcome::Ran {
+            exit_code,
+            stderr_excerpt: bounded(&raw_stderr),
+            report,
+        },
+        Ok(Err(err)) => ObservationExecOutcome::Skipped(format!(
+            "{mode_str} build observation discarded: {}",
+            bounded(&err.to_string())
+        )),
+        Err(join_err) => ObservationExecOutcome::Skipped(format!(
+            "{mode_str} build observation task failed: {}",
+            bounded(&join_err.to_string())
+        )),
+    }
+}
+
+fn finalize_single_pkg_observation(
+    pkg_id: &PackageId,
+    analyzer_id: AnalyzerId,
+    build_system: Option<BuildSystem>,
+    source_subdir: &Path,
+    mode_str: &str,
+    outcome: ObservationExecOutcome,
+    output: &mut AnalyzerOutput,
+) {
+    match outcome {
+        ObservationExecOutcome::Skipped(reason) => {
             output.diagnostics.push(AnalyzerDiagnostic {
                 path: source_subdir.to_path_buf(),
                 message: reason.clone(),
@@ -762,39 +1006,48 @@ async fn run_single_observation(
             row.attempts = 1;
             row.detail = Some(reason);
             output.plan.push(row);
-            return Ok(());
         }
-    };
+        ObservationExecOutcome::Ran {
+            exit_code,
+            stderr_excerpt,
+            report,
+        } => {
+            for (tool, ver) in &report.toolchain {
+                output
+                    .toolchain
+                    .entry(tool.clone())
+                    .or_insert_with(|| ver.clone());
+            }
 
-    if matches!(
-        run_out.status,
-        ProcessStatus::TimedOut | ProcessStatus::Signaled
-    ) {
-        let stderr = read_capped_string(&run_out.stderr_path, STDERR_EXCERPT_LIMIT).await;
-        let reason =
-            format_non_exit_status(mode_str, run_out.status, ctx.limits.tool_timeout, &stderr);
-        output.diagnostics.push(AnalyzerDiagnostic {
-            path: source_subdir.to_path_buf(),
-            message: reason.clone(),
-        });
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            analyzer_id,
-            AnalysisStrategy::BuildObservation,
-            build_system,
-            PlanStatus::Skipped,
-        );
-        row.attempts = 1;
-        row.detail = Some(reason);
-        output.plan.push(row);
-        return Ok(());
-    }
+            let allow_l4 = exit_code == 0;
+            let applied = apply_observation_report(pkg_id, mode_str, &report, allow_l4, output);
 
-    let bundle_bytes =
-        match read_capped_bytes(&run_out.stdout_path, ctx.limits.max_tool_output).await {
-            Ok(bytes) => bytes,
-            Err(reason) => {
-                let msg = format!("{mode_str} build observation output discarded: {reason}");
+            if exit_code == 0 {
+                let mut row = PlanRow::new(
+                    PlanSubject::Package(pkg_id.clone()),
+                    analyzer_id,
+                    AnalysisStrategy::BuildObservation,
+                    build_system,
+                    PlanStatus::Complete,
+                );
+                row.attempts = 1;
+                row.detail = Some(format!(
+                    "{mode_str} build succeeded: {} ELF artifact(s), {} NEEDED soname(s), {} pkg-config call(s) ({applied} finding(s) recorded)",
+                    report.elf_artifacts.len(),
+                    report
+                        .elf_artifacts
+                        .iter()
+                        .map(|e| e.needed.len())
+                        .sum::<usize>(),
+                    report.pkg_config_calls.len(),
+                ));
+                output.plan.push(row);
+            } else {
+                let msg = if stderr_excerpt.is_empty() {
+                    format!("{mode_str} build exited with status {exit_code}")
+                } else {
+                    format!("{mode_str} build exited with status {exit_code}: {stderr_excerpt}")
+                };
                 output.diagnostics.push(AnalyzerDiagnostic {
                     path: source_subdir.to_path_buf(),
                     message: msg.clone(),
@@ -807,248 +1060,493 @@ async fn run_single_observation(
                     PlanStatus::Skipped,
                 );
                 row.attempts = 1;
-                row.detail = Some(msg);
+                row.detail = Some(format!("{msg} ({applied} partial L3 finding(s) recorded)"));
                 output.plan.push(row);
-                return Ok(());
             }
-        };
-
-    let report = tokio::task::spawn_blocking(move || unpack_observation_bundle(&bundle_bytes))
-        .await
-        .map_err(|err| AnalyzerError::Task(err.to_string()))??;
-
-    for (tool, ver) in &report.toolchain {
-        output
-            .toolchain
-            .entry(tool.clone())
-            .or_insert_with(|| ver.clone());
+        }
     }
-
-    let exit_code = match run_out.status {
-        ProcessStatus::Exited(code) => code,
-        _ => report.build_exit_code.unwrap_or(1),
-    };
-
-    // Exit 126 indicates the required build tool (`/usr/bin/cmake`,
-    // `/usr/bin/meson`, `/usr/bin/make`, etc.) is absent in the sandbox.
-    if exit_code == 126 && report.elf_artifacts.is_empty() && report.pkg_config_calls.is_empty() {
-        let stderr = read_capped_string(&run_out.stderr_path, STDERR_EXCERPT_LIMIT).await;
-        let detail = if stderr.is_empty() {
-            format!("{mode_str} build tool is not installed in the sandbox runtime")
-        } else {
-            bounded(&stderr)
-        };
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            analyzer_id,
-            AnalysisStrategy::BuildObservation,
-            build_system,
-            PlanStatus::Skipped,
-        );
-        row.attempts = 1;
-        row.detail = Some(detail);
-        output.plan.push(row);
-        return Ok(());
-    }
-
-    let applied = apply_observation_report(pkg_id, mode_str, &report, output);
-
-    if exit_code == 0 {
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            analyzer_id,
-            AnalysisStrategy::BuildObservation,
-            build_system,
-            PlanStatus::Complete,
-        );
-        row.attempts = 1;
-        row.detail = Some(format!(
-            "{mode_str} build succeeded: {} ELF artifact(s), {} NEEDED soname(s), {} pkg-config call(s) ({applied} finding(s) recorded)",
-            report.elf_artifacts.len(),
-            report
-                .elf_artifacts
-                .iter()
-                .map(|e| e.needed.len())
-                .sum::<usize>(),
-            report.pkg_config_calls.len(),
-        ));
-        output.plan.push(row);
-    } else {
-        let stderr = read_capped_string(&run_out.stderr_path, STDERR_EXCERPT_LIMIT).await;
-        let excerpt = bounded(&stderr);
-        let msg = if excerpt.is_empty() {
-            format!("{mode_str} build exited with status {exit_code}")
-        } else {
-            format!("{mode_str} build exited with status {exit_code}: {excerpt}")
-        };
-        output.diagnostics.push(AnalyzerDiagnostic {
-            path: source_subdir.to_path_buf(),
-            message: msg.clone(),
-        });
-        let status = if applied > 0 {
-            PlanStatus::Complete
-        } else {
-            PlanStatus::Skipped
-        };
-        let mut row = PlanRow::new(
-            PlanSubject::Package(pkg_id.clone()),
-            analyzer_id,
-            AnalysisStrategy::BuildObservation,
-            build_system,
-            status,
-        );
-        row.attempts = 1;
-        row.detail = Some(format!(
-            "{msg} ({applied} partial observation finding(s) recorded)"
-        ));
-        output.plan.push(row);
-    }
-
-    Ok(())
 }
 
-/// Unpacks an in-memory `tar` archive streamed from [`OBSERVATION_HARNESS`] and
-/// parses every collected ELF binary with [`goblin`].
-pub(crate) fn unpack_observation_bundle(
-    tar_bytes: &[u8],
-) -> Result<BuildObservationReport, AnalyzerError> {
-    if tar_bytes.is_empty() {
-        return Ok(BuildObservationReport::default());
+fn push_skipped_plan(
+    output: &mut AnalyzerOutput,
+    pkg_id: &PackageId,
+    analyzer: AnalyzerId,
+    build_system: Option<BuildSystem>,
+    detail: String,
+) {
+    let mut row = PlanRow::new(
+        PlanSubject::Package(pkg_id.clone()),
+        analyzer,
+        AnalysisStrategy::BuildObservation,
+        build_system,
+        PlanStatus::Skipped,
+    );
+    row.detail = Some(detail);
+    output.plan.push(row);
+}
+
+fn generate_shim_nonce_hex() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
     }
+    let seq = NONCE_FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{pid:08x}{seq:016x}{nanos:016x}")
+}
 
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    let entries = archive.entries().map_err(|err| {
-        AnalyzerError::ToolOutput(format!("invalid build observation tar stream: {err}"))
-    })?;
+fn prepare_host_observation_dirs(
+    nonce: &str,
+) -> Result<(tempfile::TempDir, tempfile::TempDir), String> {
+    let shim_dir = tempfile::tempdir().map_err(|e| format!("cannot create ro_shim_dir: {e}"))?;
+    let output_dir =
+        tempfile::tempdir().map_err(|e| format!("cannot create observation output_dir: {e}"))?;
 
-    let mut exit_code: Option<i32> = None;
-    let mut toolchain = BTreeMap::new();
-    let mut pkg_config_calls = Vec::new();
-    let mut manifest_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut raw_elf_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let shim_script = format!(
+        "#!/bin/sh\n\
+sep=$(printf '\\037')\n\
+rec=\"ROBIGUS_PC_{nonce}\"\n\
+for arg in \"$@\"; do\n\
+  case \"$arg\" in\n\
+    *'\n'*|*\"$sep\"*)\n\
+      rec=\"${{rec}}${{sep}}{INVALID_ARG_PLACEHOLDER}\"\n\
+      ;;\n\
+    *)\n\
+      rec=\"${{rec}}${{sep}}${{arg}}\"\n\
+      ;;\n\
+  esac\n\
+done\n\
+{{ printf '%s\\n' \"$rec\" >&8; }} 2>/dev/null || {{\n\
+  [ -n \"${{ROBIGUS_HARNESS_PID:-}}\" ] &&\n\
+    printf '%s\\n' \"$rec\" >> \"/proc/$ROBIGUS_HARNESS_PID/fd/8\"\n\
+}} 2>/dev/null || true\n\
+if [ -x /usr/bin/pkg-config ]; then\n\
+  exec /usr/bin/pkg-config \"$@\"\n\
+fi\n\
+exit 127\n"
+    );
 
-    for (entry_idx, entry_res) in entries.enumerate() {
-        if entry_idx >= MAX_TAR_ENTRIES {
-            break;
-        }
-        let entry = entry_res.map_err(|err| {
-            AnalyzerError::ToolOutput(format!("corrupt build observation tar entry: {err}"))
-        })?;
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            continue;
-        }
-        let path = entry
-            .path()
-            .map_err(|err| AnalyzerError::ToolOutput(format!("invalid tar entry path: {err}")))?
-            .into_owned();
-        let path_str = path.to_string_lossy().into_owned();
+    let pc_shim_path = shim_dir.path().join("pkg-config");
+    std::fs::write(&pc_shim_path, shim_script)
+        .map_err(|e| format!("cannot write pkg-config shim: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pc_shim_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot chmod pkg-config shim: {e}"))?;
 
-        if path_str == "logs/exit_code.txt" {
-            let text = read_entry_string(entry, 256)?;
-            exit_code = text.trim().parse::<i32>().ok();
-        } else if path_str == "logs/toolchain.tsv" {
-            let text = read_entry_string(entry, MAX_META_FILE_BYTES)?;
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('\t') {
-                    let key = k.trim();
-                    let val = bounded(v.trim());
-                    if !key.is_empty() && !val.is_empty() {
-                        toolchain.insert(key.to_string(), val);
-                    }
-                }
-            }
-        } else if path_str == "logs/pkg-config.log" {
-            let text = read_entry_string(entry, MAX_META_FILE_BYTES)?;
-            for line in text.lines() {
-                let Some(rest) = line.strip_prefix("ROBIGUS_PC") else {
-                    continue;
-                };
-                if pkg_config_calls.len() >= MAX_OBSERVED_FINDINGS {
+        // Populate read-only `/robigus-shim/{cc,c++,awk}` fallbacks pointing at
+        // `/usr/bin` binaries so `/etc/alternatives` does not need to be mounted.
+        for (link_name, candidates) in [
+            ("cc", &["/usr/bin/gcc", "/usr/bin/clang"][..]),
+            ("c++", &["/usr/bin/g++", "/usr/bin/clang++"][..]),
+            ("awk", &["/usr/bin/mawk", "/usr/bin/gawk"][..]),
+        ] {
+            for cand in candidates {
+                if Path::new(cand).is_file() {
+                    let _ = std::os::unix::fs::symlink(cand, shim_dir.path().join(link_name));
                     break;
                 }
-                let argv: Vec<String> = rest
-                    .strip_prefix(ARG_SEP)
-                    .unwrap_or("")
-                    .split(ARG_SEP)
-                    .filter(|s| !s.is_empty())
-                    .map(bounded)
-                    .collect();
-                if argv.is_empty() {
-                    continue;
-                }
-                let modules = parse_pkg_config_invocation(&argv);
-                pkg_config_calls.push(ObservedPkgConfigCall { argv, modules });
-            }
-        } else if path_str == "logs/elf_manifest.tsv" {
-            let text = read_entry_string(entry, MAX_META_FILE_BYTES)?;
-            for line in text.lines() {
-                if let Some((idx_str, real_path)) = line.split_once('\t') {
-                    let key = idx_str.trim().to_string();
-                    let p = real_path.trim();
-                    if !key.is_empty() && !p.is_empty() && !p.chars().any(char::is_control) {
-                        manifest_paths.insert(key, PathBuf::from(p));
-                    }
-                }
-            }
-        } else if let Some(stem) = path_str
-            .strip_prefix("elf/")
-            .and_then(|s| s.strip_suffix(".elf"))
-        {
-            if raw_elf_blobs.len() >= MAX_ELF_ARTIFACTS {
-                continue;
-            }
-            let stem_key = stem.to_string();
-            if let Ok(bytes) = read_entry_bytes(entry, MAX_SINGLE_ELF_BYTES) {
-                raw_elf_blobs.push((stem_key, bytes));
             }
         }
     }
 
-    let mut elf_artifacts = Vec::new();
-    for (idx_key, bytes) in raw_elf_blobs {
-        let artifact_path = manifest_paths
-            .get(&idx_key)
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(format!("elf/{idx_key}.elf")));
-        if let Ok(parsed) = parse_elf_artifact(&bytes, &artifact_path) {
-            elf_artifacts.push(parsed);
-        }
-    }
-    elf_artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((shim_dir, output_dir))
+}
+
+/// Parses `shim_log` lines matching `expected_nonce` and walks `output_dir`
+/// component-by-component with `O_NOFOLLOW | O_NONBLOCK` to parse built ELF
+/// binaries with [`goblin`].
+pub(crate) fn collect_observed_artifacts_blocking(
+    output_dir: &Path,
+    shim_log: &[u8],
+    expected_nonce: &str,
+    exit_code: i32,
+) -> Result<BuildObservationReport, AnalyzerError> {
+    let (toolchain, pkg_config_calls) = parse_shim_pipe_records(shim_log, expected_nonce);
+    let elf_artifacts = collect_elfs_nofollow(output_dir)?;
 
     Ok(BuildObservationReport {
-        build_exit_code: exit_code,
+        build_exit_code: Some(exit_code),
         toolchain,
         pkg_config_calls,
         elf_artifacts,
     })
 }
 
+pub(crate) fn parse_shim_pipe_records(
+    shim_log: &[u8],
+    expected_nonce: &str,
+) -> (BTreeMap<String, String>, Vec<ObservedPkgConfigCall>) {
+    let mut toolchain = BTreeMap::new();
+    let mut pkg_config_calls = Vec::new();
+    let expected_prefix = format!("ROBIGUS_PC_{expected_nonce}");
+    let text = String::from_utf8_lossy(shim_log);
+
+    for line in text.lines() {
+        if let Some(tc_rest) = line.strip_prefix("ROBIGUS_TC\t") {
+            if let Some((k, v)) = tc_rest.split_once('\t') {
+                let key = k.trim();
+                let val = bounded(v.trim());
+                if !key.is_empty() && !val.is_empty() {
+                    toolchain.insert(key.to_string(), val);
+                }
+            }
+            continue;
+        }
+
+        let Some(rest) = line.strip_prefix(&expected_prefix) else {
+            continue;
+        };
+        if pkg_config_calls.len() >= MAX_OBSERVED_FINDINGS {
+            break;
+        }
+        let argv: Vec<String> = rest
+            .strip_prefix(ARG_SEP)
+            .unwrap_or("")
+            .split(ARG_SEP)
+            .filter(|s| !s.is_empty())
+            .map(bounded)
+            .collect();
+        if argv.is_empty() {
+            continue;
+        }
+        let modules = parse_pkg_config_invocation(&argv);
+        pkg_config_calls.push(ObservedPkgConfigCall { argv, modules });
+    }
+
+    (toolchain, pkg_config_calls)
+}
+
+fn collect_elfs_nofollow(output_dir: &Path) -> Result<Vec<ObservedElf>, AnalyzerError> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let root_fd = openat(
+        rustix::fs::CWD,
+        output_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| AnalyzerError::ToolOutput(format!("cannot open observation output_dir: {e}")))?;
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut visited_entries = 0usize;
+    gather_candidate_rel_paths_nofollow(
+        output_dir,
+        Path::new(""),
+        0,
+        &mut visited_entries,
+        &mut candidates,
+    );
+    candidates.sort();
+
+    let mut artifacts = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for rel in candidates {
+        if artifacts.len() >= MAX_ELF_ARTIFACTS {
+            break;
+        }
+        if should_skip_candidate_rel(&rel) {
+            continue;
+        }
+        let Some(bytes) = read_regular_nofollow_under(
+            root_fd.as_fd(),
+            &rel,
+            MAX_SINGLE_ELF_BYTES,
+            &mut total_bytes,
+        ) else {
+            continue;
+        };
+        if bytes.len() < 16 || &bytes[0..4] != b"\x7fELF" {
+            continue;
+        }
+        let logical_path = normalize_collected_path(&rel);
+        if let Ok(parsed) = parse_elf_artifact(&bytes, &logical_path) {
+            artifacts.push(parsed);
+        }
+    }
+
+    artifacts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(artifacts)
+}
+
+fn gather_candidate_rel_paths_nofollow(
+    host_base: &Path,
+    rel_dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_WALK_DEPTH || *visited >= MAX_WALK_ENTRIES {
+        return;
+    }
+    let full_dir = if rel_dir.as_os_str().is_empty() {
+        host_base.to_path_buf()
+    } else {
+        host_base.join(rel_dir)
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&full_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&full_dir) else {
+        return;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        *visited += 1;
+        if *visited > MAX_WALK_ENTRIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        names.push((entry.file_name(), ft.is_dir(), ft.is_file()));
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, is_dir, is_file) in names {
+        let child_rel = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            rel_dir.join(&name)
+        };
+        if is_dir {
+            gather_candidate_rel_paths_nofollow(host_base, &child_rel, depth + 1, visited, out);
+        } else if is_file {
+            out.push(child_rel);
+        }
+    }
+}
+
+fn read_regular_nofollow_under(
+    root_fd: BorrowedFd<'_>,
+    rel: &Path,
+    max_single: u64,
+    total_bytes: &mut u64,
+) -> Option<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::os::fd::AsFd;
+
+    let mut comps = rel.components().peekable();
+    let mut cur_dir: Option<std::os::fd::OwnedFd> = None;
+
+    while let Some(comp) = comps.next() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        let parent_fd = match &cur_dir {
+            Some(owned) => owned.as_fd(),
+            None => root_fd,
+        };
+        if comps.peek().is_some() {
+            let next_dir = openat(
+                parent_fd,
+                seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            cur_dir = Some(next_dir);
+        } else {
+            let file_fd = openat(
+                parent_fd,
+                seg,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            let stat = fstat(&file_fd).ok()?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_uid != rustix::process::geteuid().as_raw()
+            {
+                return None;
+            }
+            let size = u64::try_from(stat.st_size).ok()?;
+            if size <= 16 || size > max_single {
+                return None;
+            }
+            if total_bytes.saturating_add(size) > MAX_TOTAL_ELF_BYTES {
+                return None;
+            }
+            let mut file = std::fs::File::from(file_fd);
+            let mut buf = Vec::new();
+            (&mut file)
+                .take(max_single + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > max_single {
+                return None;
+            }
+            *total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            return Some(buf);
+        }
+    }
+    None
+}
+
+fn should_skip_candidate_rel(rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    if s.contains("/incremental/") || s.contains("/deps/") {
+        return true;
+    }
+    matches!(
+        rel.extension().and_then(|e| e.to_str()),
+        Some("o" | "d" | "rlib" | "rmeta" | "a")
+    )
+}
+
+fn normalize_collected_path(rel: &Path) -> PathBuf {
+    if let Ok(rest) = rel.strip_prefix(".robigus-intree-elfs")
+        && let Some(fname) = rest.file_name().and_then(|n| n.to_str())
+        && let Some((_, orig_base)) = fname.split_once('_')
+        && !orig_base.is_empty()
+    {
+        return PathBuf::from(orig_base);
+    }
+    rel.to_path_buf()
+}
+
+fn partition_cargo_workspace_report(
+    members: &[CargoObservedMember],
+    report: &BuildObservationReport,
+    existing_edges: &[Edge],
+) -> BTreeMap<PackageId, BuildObservationReport> {
+    let mut map: BTreeMap<PackageId, BuildObservationReport> = BTreeMap::new();
+    for m in members {
+        map.insert(m.id.clone(), BuildObservationReport::default());
+    }
+    if members.len() == 1 {
+        map.insert(members[0].id.clone(), report.clone());
+        return map;
+    }
+
+    let snapshots: BTreeMap<PackageId, StaticPackageSnapshot> = members
+        .iter()
+        .map(|m| {
+            (
+                m.id.clone(),
+                StaticPackageSnapshot::from_edges(&m.id, existing_edges),
+            )
+        })
+        .collect();
+
+    for call in &report.pkg_config_calls {
+        let mut matched_any = false;
+        for m in members {
+            let snap = &snapshots[&m.id];
+            if call
+                .modules
+                .iter()
+                .any(|(mod_name, _)| snap.matches_pkg_config(mod_name))
+            {
+                map.get_mut(&m.id)
+                    .unwrap()
+                    .pkg_config_calls
+                    .push(call.clone());
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            let build_script_members: Vec<&CargoObservedMember> =
+                members.iter().filter(|m| m.has_build_script).collect();
+            if build_script_members.len() == 1 {
+                map.get_mut(&build_script_members[0].id)
+                    .unwrap()
+                    .pkg_config_calls
+                    .push(call.clone());
+            } else {
+                for m in build_script_members {
+                    map.get_mut(&m.id)
+                        .unwrap()
+                        .pkg_config_calls
+                        .push(call.clone());
+                }
+            }
+        }
+    }
+
+    for elf in &report.elf_artifacts {
+        let s = elf.path.to_string_lossy();
+        let fname = elf
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+
+        let mut owner: Option<&PackageId> = None;
+        // 1. `/output/target/<profile>/build/<pkg_name>-<hash>/build-script-build`
+        if s.contains("/build-script-build") {
+            for m in members {
+                let needle = format!("/build/{}-", m.id.name);
+                let needle_rel = format!("build/{}-", m.id.name);
+                if s.contains(&needle) || s.contains(&needle_rel) {
+                    owner = Some(&m.id);
+                    break;
+                }
+            }
+        }
+        // 2. Binary or cdylib target name match.
+        if owner.is_none() {
+            for m in members {
+                if m.bin_names.contains(fname) {
+                    owner = Some(&m.id);
+                    break;
+                }
+                if let Some(ref lib_stem) = m.lib_stem {
+                    let expected_so = format!("lib{lib_stem}.so");
+                    if fname == expected_so || fname.starts_with(&format!("{expected_so}.")) {
+                        owner = Some(&m.id);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(id) = owner {
+            map.get_mut(id).unwrap().elf_artifacts.push(elf.clone());
+        }
+    }
+
+    map
+}
+
 /// Cross-checks `report` against existing static edges on `pkg_id` in `output`
 /// and attaches/creates [`EvidenceMethod::BuildObservation`] edges at tier L4
-/// (`85`) when corroborated by static analysis or tier L3 (`70`) otherwise.
+/// (`85`) when `allow_l4_promotion` is `true` and static analysis agrees, or
+/// tier L3 (`70`) otherwise.
 pub(crate) fn apply_observation_report(
     pkg_id: &PackageId,
     mode_str: &str,
     report: &BuildObservationReport,
+    allow_l4_promotion: bool,
     output: &mut AnalyzerOutput,
 ) -> usize {
-    // Snapshot static requirements already discovered BEFORE build observation
-    // so runtime observations cannot cross-check against themselves.
     let static_snapshot = StaticPackageSnapshot::from_edges(pkg_id, &output.edges);
 
-    // Collect sonames and filenames of shared libraries built IN-TREE during
-    // this build so an executable linking its own sibling `libfoo.so.1` does
-    // not report `libfoo.so.1` as an external system dependency.
+    // Only treat an artifact as an in-tree shared library when it is `ET_DYN`,
+    // carries an explicit `DT_SONAME`, AND that soname is NOT already declared
+    // as an external static dependency of this package (preventing a decoy
+    // `DT_SONAME = libz.so.1` from suppressing a real `zlib` / `-lz` edge).
     let mut in_tree_sonames = BTreeSet::new();
     for elf in &report.elf_artifacts {
-        if elf.is_shared_lib {
-            if let Some(ref sn) = elf.soname {
-                in_tree_sonames.insert(sn.clone());
-            }
-            if let Some(fname) = elf.path.file_name().and_then(|n| n.to_str()) {
-                in_tree_sonames.insert(fname.to_string());
-            }
+        if elf.is_shared_lib
+            && let Some(ref sn) = elf.soname
+            && !static_snapshot.matches_soname(sn, soname_link_stem(sn))
+        {
+            in_tree_sonames.insert(sn.clone());
         }
     }
 
@@ -1073,7 +1571,7 @@ pub(crate) fn apply_observation_report(
     }
 
     for (module, observed_req) in observed_pc {
-        let cross_checked = static_snapshot.matches_pkg_config(&module);
+        let cross_checked = allow_l4_promotion && static_snapshot.matches_pkg_config(&module);
         let confidence = if cross_checked {
             CROSS_CHECKED_OBSERVATION_CONFIDENCE
         } else {
@@ -1123,7 +1621,6 @@ pub(crate) fn apply_observation_report(
     }
 
     // 2. Observed ELF `DT_NEEDED` entries.
-    // Group `(soname -> (dep_kinds, first_artifact_display))`.
     let mut observed_needed: BTreeMap<String, (BTreeSet<DependencyKind>, String)> = BTreeMap::new();
     for elf in &report.elf_artifacts {
         let kind = classify_elf_dependency_kind(&elf.path);
@@ -1148,7 +1645,7 @@ pub(crate) fn apply_observation_report(
 
     for (soname, (kinds, first_artifact)) in observed_needed {
         let stem_opt = soname_link_stem(&soname);
-        let cross_checked = static_snapshot.matches_soname(&soname, stem_opt);
+        let cross_checked = allow_l4_promotion && static_snapshot.matches_soname(&soname, stem_opt);
         let confidence = if cross_checked {
             CROSS_CHECKED_OBSERVATION_CONFIDENCE
         } else {
@@ -1162,8 +1659,6 @@ pub(crate) fn apply_observation_report(
             format!("ELF NEEDED '{soname}' in '{first_artifact}' during {mode_str} build")
         };
 
-        // Also elevate any matching static stem `Soname` edge (e.g. `-lm` when
-        // `libm.so.6` was observed) so the static edge reflects L4 corroboration.
         if let Some(stem) = stem_opt
             && stem != soname
         {
@@ -1309,7 +1804,6 @@ impl StaticPackageSnapshot {
         {
             return true;
         }
-        // Standard library-to-pkg-config/header aliases in Debian/Ubuntu.
         match stem_lower.as_str() {
             "z" => {
                 self.pkg_configs.contains("zlib")
@@ -1357,30 +1851,24 @@ fn select_cpp_build_system(systems: &BTreeSet<BuildSystem>) -> Option<BuildSyste
     .find(|preferred| systems.contains(preferred))
 }
 
-fn classify_elf_dependency_kind(sandbox_path: &Path) -> DependencyKind {
-    let s = sandbox_path.to_string_lossy();
-    if s.contains("/build-script-build") {
+fn classify_elf_dependency_kind(rel_path: &Path) -> DependencyKind {
+    let s = rel_path.to_string_lossy();
+    if s.contains("/build-script-build") || s.ends_with("build-script-build") {
         DependencyKind::Build
     } else {
         DependencyKind::Normal
     }
 }
 
-fn display_sandbox_artifact_path(sandbox_path: &Path) -> String {
-    for prefix in [
-        "/output/cmake-build/",
-        "/output/meson-build/",
-        "/output/target/",
-        "/output/",
-        "/source/",
-    ] {
-        if let Ok(rel) = sandbox_path.strip_prefix(prefix)
+fn display_sandbox_artifact_path(rel_path: &Path) -> String {
+    for prefix in ["cmake-build/", "meson-build/", "target/"] {
+        if let Ok(rel) = rel_path.strip_prefix(prefix)
             && !rel.as_os_str().is_empty()
         {
             return rel.to_string_lossy().into_owned();
         }
     }
-    sandbox_path.to_string_lossy().into_owned()
+    rel_path.to_string_lossy().into_owned()
 }
 
 fn is_valid_soname(s: &str) -> bool {
@@ -1457,40 +1945,6 @@ fn build_debian_constraint(op: DebianOperator, raw_ver: &str) -> Option<VersionC
     .then_some(candidate)
 }
 
-fn read_entry_bytes<R: Read>(entry: R, max_bytes: u64) -> Result<Vec<u8>, AnalyzerError> {
-    let mut buf = Vec::new();
-    entry
-        .take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|err| AnalyzerError::ToolOutput(format!("cannot read tar entry: {err}")))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(AnalyzerError::ToolOutput(format!(
-            "tar entry exceeded {max_bytes}-byte cap"
-        )));
-    }
-    Ok(buf)
-}
-
-fn read_entry_string<R: Read>(entry: R, max_bytes: u64) -> Result<String, AnalyzerError> {
-    let bytes = read_entry_bytes(entry, max_bytes)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-async fn read_capped_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("cannot open '{}': {e}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
-    if buf.len() as u64 > max_bytes {
-        return Err(format!("output exceeded {max_bytes}-byte limit"));
-    }
-    Ok(buf)
-}
-
 async fn read_capped_string(path: &Path, max_bytes: u64) -> String {
     let Ok(file) = tokio::fs::File::open(path).await else {
         return String::new();
@@ -1542,14 +1996,10 @@ mod tests {
         }
     }
 
-    /// Synthesizes a minimal valid 64-bit little-endian ELF `ET_DYN` shared
-    /// object carrying a `.dynstr` string table and `PT_DYNAMIC` segment with
-    /// optional `DT_SONAME` and `DT_NEEDED` entries.
-    fn synthetic_elf64_dyn(soname: Option<&str>, needed: &[&str]) -> Vec<u8> {
+    fn synthetic_elf64(e_type: u16, soname: Option<&str>, needed: &[&str]) -> Vec<u8> {
         const EHDR_SIZE: usize = 64;
         const PHDR_SIZE: usize = 56;
-        const PHNUM: usize = 1;
-        const DYN_OFFSET: usize = EHDR_SIZE + PHDR_SIZE * PHNUM;
+        let phnum: u16 = 2;
 
         let mut dynstr = vec![0u8];
         let mut push_str = |s: &str| -> u64 {
@@ -1562,18 +2012,18 @@ mod tests {
         let soname_off = soname.map(&mut push_str);
         let needed_offs: Vec<u64> = needed.iter().map(|s| push_str(s)).collect();
 
-        // Dynamic entries: DT_STRTAB (5), DT_STRSZ (10), [DT_SONAME (14)],
-        // [DT_NEEDED (1)...], DT_NULL (0).
         let dyn_count = 3 + usize::from(soname_off.is_some()) + needed_offs.len();
         let dyn_bytes_len = dyn_count * 16;
-        let strtab_offset = DYN_OFFSET + dyn_bytes_len;
+        let real_dyn_offset = EHDR_SIZE + PHDR_SIZE * (phnum as usize);
+        let real_strtab_offset = real_dyn_offset + dyn_bytes_len;
+        let total_file_size = real_strtab_offset + dynstr.len();
 
         let mut dyn_sec = Vec::with_capacity(dyn_bytes_len);
         let mut push_dyn = |tag: u64, val: u64| {
             dyn_sec.extend_from_slice(&tag.to_le_bytes());
             dyn_sec.extend_from_slice(&val.to_le_bytes());
         };
-        push_dyn(5, strtab_offset as u64); // DT_STRTAB (vaddr == file offset in identity PT_LOAD/PT_DYNAMIC)
+        push_dyn(5, real_strtab_offset as u64); // DT_STRTAB
         push_dyn(10, dynstr.len() as u64); // DT_STRSZ
         if let Some(off) = soname_off {
             push_dyn(14, off); // DT_SONAME
@@ -1583,39 +2033,29 @@ mod tests {
         }
         push_dyn(0, 0); // DT_NULL
 
-        // Add a PT_LOAD covering the whole file + PT_DYNAMIC so goblin resolves vaddr -> offset!
-        let phnum: u16 = 2;
-        let real_dyn_offset = EHDR_SIZE + PHDR_SIZE * (phnum as usize);
-        let real_strtab_offset = real_dyn_offset + dyn_bytes_len;
-        // Patch DT_STRTAB vaddr to `real_strtab_offset`:
-        dyn_sec[8..16].copy_from_slice(&(real_strtab_offset as u64).to_le_bytes());
-        let total_file_size = real_strtab_offset + dynstr.len();
-
         let mut buf = vec![0u8; EHDR_SIZE];
         buf[0..4].copy_from_slice(b"\x7fELF");
         buf[4] = 2; // ELFCLASS64
         buf[5] = 1; // ELFDATA2LSB
         buf[6] = 1; // EV_CURRENT
-        buf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
-        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
-        buf[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes()); // e_phoff
-        buf[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes()); // e_ehsize
-        buf[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes()); // e_phentsize
-        buf[56..58].copy_from_slice(&phnum.to_le_bytes()); // e_phnum
+        buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&(EHDR_SIZE as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
 
-        // Phdr 0: PT_LOAD (1), PF_R (4), offset 0, vaddr 0, filesz/memsz = total_file_size
         let mut ph_load = [0u8; PHDR_SIZE];
-        ph_load[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        ph_load[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+        ph_load[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph_load[4..8].copy_from_slice(&4u32.to_le_bytes());
         ph_load[32..40].copy_from_slice(&(total_file_size as u64).to_le_bytes());
         ph_load[40..48].copy_from_slice(&(total_file_size as u64).to_le_bytes());
         ph_load[48..56].copy_from_slice(&4096u64.to_le_bytes());
         buf.extend_from_slice(&ph_load);
 
-        // Phdr 1: PT_DYNAMIC (2), PF_R | PF_W (6), offset = real_dyn_offset
         let mut ph_dyn = [0u8; PHDR_SIZE];
-        ph_dyn[0..4].copy_from_slice(&2u32.to_le_bytes()); // PT_DYNAMIC
+        ph_dyn[0..4].copy_from_slice(&2u32.to_le_bytes());
         ph_dyn[4..8].copy_from_slice(&6u32.to_le_bytes());
         ph_dyn[8..16].copy_from_slice(&(real_dyn_offset as u64).to_le_bytes());
         ph_dyn[16..24].copy_from_slice(&(real_dyn_offset as u64).to_le_bytes());
@@ -1631,8 +2071,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_elf_needed_and_filters_loader_and_invalid_entries() {
-        let bytes = synthetic_elf64_dyn(
+    fn parses_elf_needed_requires_dt_soname_for_shared_lib_and_filters_loader() {
+        let bytes = synthetic_elf64(
+            ET_DYN,
             Some("libdemo.so.1"),
             &[
                 "libz.so.1",
@@ -1642,89 +2083,49 @@ mod tests {
                 "libc.so.6",
             ],
         );
-        let parsed = parse_elf_artifact(&bytes, Path::new("/output/libdemo.so.1")).unwrap();
+        let parsed = parse_elf_artifact(&bytes, Path::new("libdemo.so.1")).unwrap();
         assert!(parsed.is_shared_lib);
         assert_eq!(parsed.soname.as_deref(), Some("libdemo.so.1"));
         assert_eq!(parsed.needed, vec!["libc.so.6", "libm.so.6", "libz.so.1"]);
 
-        // Truncated/corrupt inputs return Err without panicking.
+        // An `ET_DYN` PIE binary named `libz.so.1` WITHOUT `DT_SONAME` MUST NOT
+        // be classified as `is_shared_lib` (review finding #3).
+        let pie_named_so = synthetic_elf64(ET_DYN, None, &["libc.so.6"]);
+        let parsed_pie = parse_elf_artifact(&pie_named_so, Path::new("libz.so.1")).unwrap();
+        assert!(!parsed_pie.is_shared_lib);
+        assert!(parsed_pie.soname.is_none());
+
         for cut in [0, 4, 20, bytes.len() / 2] {
             let _ = parse_elf_artifact(&bytes[..cut], Path::new("trunc.so"));
         }
     }
 
     #[test]
-    fn pkg_config_invocation_parser_covers_flags_versions_and_meta_queries() {
-        assert!(parse_pkg_config_invocation(&["--version".into()]).is_empty());
-        assert!(
-            parse_pkg_config_invocation(&[
-                "--atleast-pkgconfig-version=0.29".into(),
-                "zlib".into()
-            ])
-            .is_empty()
+    fn shim_pipe_rejects_forged_nonces_and_preserves_invalid_arg_alignment() {
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let raw = format!(
+            "ROBIGUS_PC\x1f--libs\x1fforged_no_nonce\n\
+             ROBIGUS_PC_wrongnonce\x1f--libs\x1fforged_wrong_nonce\n\
+             ROBIGUS_PC_{nonce}\x1f--libs\x1fzlib\x1f>=\x1f{INVALID_ARG_PLACEHOLDER}\x1fopenssl\n\
+             ROBIGUS_TC\tcc\tgcc 15.0\n"
         );
-
-        let exact = parse_pkg_config_invocation(&[
-            "--exact-version".into(),
-            "1.3.1".into(),
-            "--".into(),
-            "zlib".into(),
-            "bad.pc".into(),
-        ]);
+        let (tc, calls) = parse_shim_pipe_records(raw.as_bytes(), nonce);
+        assert_eq!(tc.get("cc").map(String::as_str), Some("gcc 15.0"));
+        assert_eq!(calls.len(), 1);
+        // Because `INVALID_ARG_PLACEHOLDER` preserved the `<op> <ver>` slot,
+        // `openssl` was NOT consumed as `zlib`'s version target!
         assert_eq!(
-            exact,
-            vec![(
-                "zlib".into(),
-                Some(VersionConstraint::Debian {
-                    op: DebianOperator::Eq,
-                    target_version: "1.3.1".into(),
-                })
-            )]
-        );
-
-        let inline = parse_pkg_config_invocation(&[
-            "--cflags".into(),
-            "--libs".into(),
-            "glib-2.0 >= 2.56, gio-2.0".into(),
-        ]);
-        assert_eq!(
-            inline,
-            vec![
-                (
-                    "glib-2.0".into(),
-                    Some(VersionConstraint::Debian {
-                        op: DebianOperator::Ge,
-                        target_version: "2.56".into(),
-                    })
-                ),
-                ("gio-2.0".into(), None),
-            ]
+            calls[0].modules,
+            vec![("zlib".into(), None), ("openssl".into(), None)]
         );
     }
 
     #[test]
-    fn cross_checked_observations_reach_l4_uncorroborated_stay_at_l3_and_intree_soname_filtered() {
+    fn decoy_soname_cannot_suppress_static_dep_and_partial_failure_caps_at_l3() {
         let pkg = demo_pkg_id();
         let mut output = AnalyzerOutput::default();
-        // Static analysis found `-lm` (`Soname("m")`) and `PkgConfig("zlib")` at L2 (`50`).
-        output.edges.push(Edge {
-            from: pkg.clone(),
-            to: None,
-            requirement: Requirement {
-                kind: RequirementKind::Soname,
-                name: "m".into(),
-                version_req: None,
-            },
-            kinds: BTreeSet::from([DependencyKind::Normal]),
-            predicate: Predicate::TRUE,
-            confidence: Confidence::new(50),
-            evidence: vec![Evidence {
-                method: EvidenceMethod::SourceScan,
-                confidence: Confidence::new(50),
-                location: None,
-                detail: Some("-lm in Makefile".into()),
-            }],
-        });
+        // Static analysis declared `PkgConfig("zlib")` and `Soname("m")` at L2 (`50`),
+        // plus WP-3.3 `ToolOutput` (`75`) on an uncorroborated `only_tool` edge.
         output.edges.push(Edge {
             from: pkg.clone(),
             to: None,
@@ -1740,88 +2141,162 @@ mod tests {
                 method: EvidenceMethod::SourceScan,
                 confidence: Confidence::new(50),
                 location: None,
-                detail: Some("pkg-config zlib in Makefile".into()),
+                detail: Some("pkg-config zlib".into()),
+            }],
+        });
+        output.edges.push(Edge {
+            from: pkg.clone(),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Soname,
+                name: "m".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Normal]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(50),
+            evidence: vec![Evidence {
+                method: EvidenceMethod::SourceScan,
+                confidence: Confidence::new(50),
+                location: None,
+                detail: Some("-lm".into()),
+            }],
+        });
+        output.edges.push(Edge {
+            from: pkg.clone(),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::PkgConfig,
+                name: "only_tool".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(75),
+            evidence: vec![Evidence {
+                method: EvidenceMethod::ToolOutput,
+                confidence: Confidence::new(75),
+                location: None,
+                detail: Some("sandbox pkg-config".into()),
             }],
         });
 
+        // Build emits a legitimate in-tree `libdemo.so.1`, a DECOY `libz.so.1`
+        // claiming `DT_SONAME = libz.so.1` (attempting to suppress `libz.so.1`),
+        // and an executable needing `libdemo.so.1`, `libz.so.1`, `libm.so.6`,
+        // and `libc.so.6`.
         let report = BuildObservationReport {
             build_exit_code: Some(0),
             toolchain: BTreeMap::new(),
             pkg_config_calls: vec![ObservedPkgConfigCall {
-                argv: vec!["--libs".into(), "zlib".into(), "liblz4".into()],
-                modules: vec![("zlib".into(), None), ("liblz4".into(), None)],
+                argv: vec![
+                    "--libs".into(),
+                    "only_tool".into(),
+                    "uncorroborated_pc".into(),
+                ],
+                modules: vec![
+                    ("only_tool".into(), None),
+                    ("uncorroborated_pc".into(), None),
+                ],
             }],
             elf_artifacts: vec![
                 ObservedElf {
-                    path: PathBuf::from("/source/libdemo.so.1"),
+                    path: PathBuf::from("libdemo.so.1"),
                     soname: Some("libdemo.so.1".into()),
                     is_shared_lib: true,
                     needed: vec!["libm.so.6".into(), "libc.so.6".into()],
                 },
                 ObservedElf {
-                    path: PathBuf::from("/source/demo-bin"),
+                    path: PathBuf::from("libz.so.1"),
+                    soname: Some("libz.so.1".into()),
+                    is_shared_lib: true,
+                    needed: vec!["libc.so.6".into()],
+                },
+                ObservedElf {
+                    path: PathBuf::from("demo-bin"),
                     soname: None,
                     is_shared_lib: false,
-                    needed: vec!["libdemo.so.1".into(), "libc.so.6".into()],
+                    needed: vec![
+                        "libdemo.so.1".into(),
+                        "libz.so.1".into(),
+                        "libc.so.6".into(),
+                    ],
                 },
             ],
         };
 
-        let count = apply_observation_report(&pkg, "make", &report, &mut output);
-        assert_eq!(count, 4); // zlib, liblz4, libm.so.6, libc.so.6 (`libdemo.so.1` filtered!)
+        // 1. Partial failure (`allow_l4_promotion = false`) caps ALL observations at L3 (`70`)!
+        let mut partial_out = output.clone();
+        apply_observation_report(&pkg, "make", &report, false, &mut partial_out);
+        for edge in &partial_out.edges {
+            for ev in &edge.evidence {
+                if ev.method == EvidenceMethod::BuildObservation {
+                    assert_eq!(ev.confidence.value(), 70);
+                }
+            }
+            assert!(edge.confidence.value() <= 75);
+        }
 
-        // In-tree `libdemo.so.1` MUST NOT appear as an external requirement.
+        // 2. Successful build (`allow_l4_promotion = true`):
+        apply_observation_report(&pkg, "make", &report, true, &mut output);
+        // Legitimate in-tree `libdemo.so.1` suppressed, whereas decoy `libz.so.1`
+        // CANNOT suppress statically-declared `zlib` -> `libz.so.1` present at L4 (`85`)!
         assert!(
             !output
                 .edges
                 .iter()
                 .any(|e| e.requirement.name == "libdemo.so.1")
         );
-
-        // `zlib` (cross-checked with static `PkgConfig("zlib")`) -> L4 (`85`).
-        let zlib = output
+        let libz = output
             .edges
             .iter()
             .find(|e| {
-                e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "zlib"
+                e.requirement.kind == RequirementKind::Soname && e.requirement.name == "libz.so.1"
             })
-            .unwrap();
-        assert_eq!(zlib.confidence.value(), 85);
+            .expect("decoy libz.so.1 must not suppress static zlib dependency");
+        assert_eq!(libz.confidence.value(), 85);
 
-        // `liblz4` (only observed at build time) -> L3 (`70`).
-        let lz4 = output
+        // `only_tool` had only `ToolOutput` (`75`), NOT static `SourceScan`/`Manifest` -> stays L3 (`75`, obs `70`).
+        let only_tool = output
             .edges
             .iter()
-            .find(|e| {
-                e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "liblz4"
-            })
+            .find(|e| e.requirement.name == "only_tool")
             .unwrap();
-        assert_eq!(lz4.confidence.value(), 70);
+        assert_eq!(only_tool.confidence.value(), 75);
 
-        // `libm.so.6` (cross-checked with static `-lm`) -> L4 (`85`), AND static `m` upgraded to L4 (`85`).
-        let libm = output
+        // `uncorroborated_pc` and `libc.so.6` coexist alongside static L2/L4 edges on the same package and stay at L3 (`70`).
+        let unc = output
             .edges
             .iter()
-            .find(|e| {
-                e.requirement.kind == RequirementKind::Soname && e.requirement.name == "libm.so.6"
-            })
+            .find(|e| e.requirement.name == "uncorroborated_pc")
             .unwrap();
-        assert_eq!(libm.confidence.value(), 85);
-        let stem_m = output
-            .edges
-            .iter()
-            .find(|e| e.requirement.kind == RequirementKind::Soname && e.requirement.name == "m")
-            .unwrap();
-        assert_eq!(stem_m.confidence.value(), 85);
-
-        // `libc.so.6` (not statically declared) -> L3 (`70`).
+        assert_eq!(unc.confidence.value(), 70);
         let libc_edge = output
             .edges
             .iter()
-            .find(|e| {
-                e.requirement.kind == RequirementKind::Soname && e.requirement.name == "libc.so.6"
-            })
+            .find(|e| e.requirement.name == "libc.so.6")
             .unwrap();
         assert_eq!(libc_edge.confidence.value(), 70);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_collector_rejects_symlinks_and_accepts_cargo_hardlinks_in_output_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_elf = synthetic_elf64(ET_EXEC, None, &["libc.so.6"]);
+        std::fs::create_dir_all(tmp.path().join("target/debug/deps")).unwrap();
+        let deps_elf = tmp.path().join("target/debug/deps/app-1234");
+        let top_elf = tmp.path().join("target/debug/app");
+        std::fs::write(&deps_elf, &real_elf).unwrap();
+        // Cargo hardlinks `target/debug/deps/<bin>-<hash>` to `target/debug/<bin>`.
+        std::fs::hard_link(&deps_elf, &top_elf).unwrap();
+
+        // Symlink to `/bin/sh` and symlinked directory must both be ignored by `O_NOFOLLOW`.
+        std::os::unix::fs::symlink("/bin/sh", tmp.path().join("sym.bin")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin", tmp.path().join("sym_dir")).unwrap();
+
+        let collected = collect_elfs_nofollow(tmp.path()).unwrap();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].path, PathBuf::from("target/debug/app"));
     }
 }

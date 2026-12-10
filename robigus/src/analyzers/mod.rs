@@ -64,6 +64,12 @@ pub struct AnalyzerLimits {
     /// `pkg-config` wrapper invocations and ELF `DT_NEEDED` entries
     /// (spec §7.6; WP-3.4; default: `false`).
     pub observe_build: bool,
+    /// Wall-clock limit for each sandboxed build-observation run (default 120
+    /// seconds; shorter than `tool_timeout` so slow builds bound latency).
+    pub observation_timeout: Duration,
+    /// Maximum number of sandboxed build-observation executions across one
+    /// analysis (default: 16).
+    pub max_observations: usize,
 }
 
 impl Default for AnalyzerLimits {
@@ -75,6 +81,8 @@ impl Default for AnalyzerLimits {
             max_manifests: 10_000,
             resource_limits: ResourceLimits::default(),
             observe_build: false,
+            observation_timeout: Duration::from_secs(120),
+            max_observations: 16,
         }
     }
 }

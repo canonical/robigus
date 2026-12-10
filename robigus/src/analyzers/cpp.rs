@@ -369,7 +369,7 @@ async fn analyze_impl(
         ctx,
         &mut output,
     )
-    .await?;
+    .await;
     output.normalize();
     Ok(output)
 }

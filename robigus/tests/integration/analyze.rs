@@ -1987,15 +1987,31 @@ async fn check_e2e_sandboxed_observe_build_cargo_and_config(
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let proj = tmp.path().join("obs_cargo_app");
-    std::fs::create_dir_all(proj.join("src")).unwrap();
+    let proj = tmp.path().join("obs_cargo_ws");
+    std::fs::create_dir_all(proj.join("crates/app/src")).unwrap();
+    std::fs::create_dir_all(proj.join("crates/helper/src")).unwrap();
     std::fs::write(
         proj.join("Cargo.toml"),
-        "[package]\nname = \"obs-cargo-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/app\", \"crates/helper\"]\n",
     )
     .unwrap();
     std::fs::write(
-        proj.join("build.rs"),
+        proj.join("crates/helper/Cargo.toml"),
+        "[package]\nname = \"obs-helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("crates/helper/src/lib.rs"),
+        "pub fn bias() -> f64 { 0.0 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"obs-cargo-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nobs-helper = { path = \"../helper\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("crates/app/build.rs"),
         r#"fn main() {
     let mod_name = format!("{}_{}", "dyn", "cargo_pc");
     let _ = std::process::Command::new("pkg-config")
@@ -2006,15 +2022,15 @@ async fn check_e2e_sandboxed_observe_build_cargo_and_config(
 "#,
     )
     .unwrap();
-    // Call `cos(std::hint::black_box(0.0))` so `-Wl,--as-needed` retains `libm.so.6`.
+    // Call `cos(std::hint::black_box(...))` so `-Wl,--as-needed` retains `libm.so.6`.
     std::fs::write(
-        proj.join("src/main.rs"),
+        proj.join("crates/app/src/main.rs"),
         r#"unsafe extern "C" {
     fn cos(x: f64) -> f64;
 }
 
 fn main() {
-    let x = std::hint::black_box(0.0_f64);
+    let x = std::hint::black_box(obs_helper::bias());
     let y = unsafe { cos(x) };
     std::process::exit(if y > 0.5 { 0 } else { 1 });
 }
@@ -2023,16 +2039,25 @@ fn main() {
     .unwrap();
 
     let cfg_file = tmp.path().join("observe.toml");
-    std::fs::write(&cfg_file, "[observation]\nenabled = true\n").unwrap();
+    std::fs::write(
+        &cfg_file,
+        "[observation]\nenabled = true\ntimeout = 60\nmax_runs = 4\n",
+    )
+    .unwrap();
 
+    // Online `--observe-build` run emits the network-execution notice on stderr,
+    // and executes ONE `cargo build --workspace` for the 2-member workspace.
     let db = tmp.path().join("obs_cargo.db");
     cli_with_db(tmp.path(), &db)
-        .args(["--offline", "--sandbox", mode_flag, "--config"])
+        .args(["--sandbox", mode_flag, "--config"])
         .arg(&cfg_file)
         .args(["--format", "json", "analyze", "--observe-build"])
         .arg(&proj)
         .assert()
-        .success();
+        .success()
+        .stderr(predicate::str::contains(
+            "executes project build scripts with allowlisted network access",
+        ));
 
     cli_with_db(tmp.path(), &db).arg("check").assert().success();
 
@@ -2068,9 +2093,29 @@ fn main() {
     assert_eq!(dyn_pc["edge"]["confidence"], 70);
 
     let plans = snap["plans"].as_array().unwrap();
-    assert!(plans.iter().any(|p| {
-        p["row"]["strategy"] == "build_observation" && p["row"]["status"] == "Complete"
-    }));
+    let obs_complete_count = plans
+        .iter()
+        .filter(|p| p["row"]["strategy"] == "build_observation" && p["row"]["status"] == "Complete")
+        .count();
+    assert_eq!(
+        obs_complete_count, 2,
+        "both workspace members must have Completed BuildObservation plan rows"
+    );
+
+    // Exactly ONE `robigus-observe` invocation ran for the 2-member workspace!
+    let invocations = snap["invocations"].as_array().unwrap();
+    let obs_invocations = invocations
+        .iter()
+        .filter(|inv| {
+            inv["invocation"]["argv"]
+                .as_array()
+                .is_some_and(|argv| argv.iter().any(|a| a == "robigus-observe"))
+        })
+        .count();
+    assert_eq!(
+        obs_invocations, 1,
+        "expected a single workspace-wide cargo build observation invocation"
+    );
 }
 
 #[tokio::test]

@@ -61,7 +61,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CONTROL_FD, NETWORK_WRAPPER, PROXY_BOOTSTRAP, RUNTIME_TREES, SourceMount,
+    CONTROL_FD, NETWORK_WRAPPER, PROXY_BOOTSTRAP, RUNTIME_TREES, SHIM_LOG_FD, SourceMount,
     check_supervisor_completion,
 };
 
@@ -85,6 +85,7 @@ use super::{
 ///     pids_max: Some(256),
 ///     cpu_quota_percent: Some(200),
 ///     max_open_files: Some(512),
+///     max_file_size_bytes: Some(256 * 1024 * 1024),
 /// };
 /// assert_eq!(limits.pids_max, Some(256));
 /// ```
@@ -100,6 +101,10 @@ pub struct ResourceLimits {
     pub cpu_quota_percent: Option<u32>,
     /// Maximum open file descriptors (`RLIMIT_NOFILE`; default: 1024).
     pub max_open_files: Option<u64>,
+    /// Maximum size of any single file written by a sandboxed process
+    /// (`RLIMIT_FSIZE`; default: 512 MiB), bounding log and scratch writes.
+    #[serde(default)]
+    pub max_file_size_bytes: Option<u64>,
 }
 
 /// Computed per-process / per-userns `rlimit` bounds for one execution.
@@ -109,6 +114,7 @@ pub(super) struct EffectiveRlimits {
     pub(super) nofile: Option<u64>,
     pub(super) as_bytes: Option<u64>,
     pub(super) nproc: Option<u64>,
+    pub(super) fsize_bytes: Option<u64>,
 }
 
 impl ResourceLimits {
@@ -118,6 +124,8 @@ impl ResourceLimits {
     pub const MIN_PIDS_MAX: u64 = 8;
     /// Minimum accepted `max_open_files` (32 descriptors).
     pub const MIN_MAX_OPEN_FILES: u64 = 32;
+    /// Minimum accepted `max_file_size_bytes` (64 KiB).
+    pub const MIN_MAX_FILE_SIZE_BYTES: u64 = 64 * 1024;
 
     /// Validates that configured limits meet minimum operational floors without
     /// silently overriding caller-configured values.
@@ -162,17 +170,27 @@ impl ResourceLimits {
                 Self::MIN_MAX_OPEN_FILES
             ));
         }
+        if let Some(fsize) = self.max_file_size_bytes
+            && fsize < Self::MIN_MAX_FILE_SIZE_BYTES
+        {
+            return Err(format!(
+                "sandbox max_file_size ({fsize} bytes) must be at least {} bytes (64 KiB)",
+                Self::MIN_MAX_FILE_SIZE_BYTES
+            ));
+        }
         Ok(())
     }
 
     /// Computes effective `rlimit` bounds (`RLIMIT_CPU`, `RLIMIT_NOFILE`,
-    /// 1:1 `RLIMIT_AS`, and per-userns `RLIMIT_NPROC`) for one execution.
+    /// 1:1 `RLIMIT_AS`, per-userns `RLIMIT_NPROC`, and `RLIMIT_FSIZE`) for one
+    /// execution.
     pub(super) fn effective_rlimits(self, timeout: Duration) -> EffectiveRlimits {
         EffectiveRlimits {
             cpu_secs: timeout.as_secs().saturating_add(5).max(1),
             nofile: self.max_open_files,
             as_bytes: self.memory_max_bytes,
             nproc: self.pids_max,
+            fsize_bytes: self.max_file_size_bytes,
         }
     }
 
@@ -200,6 +218,7 @@ impl Default for ResourceLimits {
             pids_max: Some(512),
             cpu_quota_percent: Some(400),
             max_open_files: Some(1_024),
+            max_file_size_bytes: Some(512 * 1024 * 1024),
         }
     }
 }
@@ -669,6 +688,7 @@ pub(super) async fn probe_native(limits: ResourceLimits) -> Result<NativeSandbox
             Stdio::piped(),
             None,
             None,
+            None,
             limits,
             Duration::from_secs(10),
         )?;
@@ -726,7 +746,7 @@ pub(super) mod linux_impl {
 
     use super::{
         CONTROL_FD, EffectiveRlimits, NETWORK_WRAPPER, PROXY_BOOTSTRAP, RUNTIME_TREES,
-        ResourceLimits, SourceMount,
+        ResourceLimits, SHIM_LOG_FD, SourceMount,
     };
 
     pub(in crate::sandbox) struct LaunchedNative {
@@ -795,6 +815,8 @@ pub(super) mod linux_impl {
         dev_binds: Vec<DevBindPlan>,
         source_overlay: OverlayMountPlan,
         ca_overlay: Option<OverlayMountPlan>,
+        shim_overlay: Option<OverlayMountPlan>,
+        host_output_bind: Option<CString>,
         workdir: CString,
         ruleset_fd: OwnedFd,
         ro_access: BitFlags<AccessFs>,
@@ -807,6 +829,7 @@ pub(super) mod linux_impl {
         rlimits: EffectiveRlimits,
         status_raw_fd: i32,
         control_raw_fd: Option<i32>,
+        shim_raw_fd: Option<i32>,
         _argv_cstrs: Vec<CString>,
         argv_ptrs: Vec<usize>,
         _envp_cstrs: Vec<CString>,
@@ -942,6 +965,7 @@ pub(super) mod linux_impl {
         stdout: Stdio,
         stderr: Stdio,
         network: Option<(OwnedFd, &Path)>,
+        obs_mounts: Option<(&Path, &Path, OwnedFd)>,
         cgroup_procs_file: Option<std::fs::File>,
         limits: ResourceLimits,
         timeout: Duration,
@@ -1107,6 +1131,30 @@ pub(super) mod linux_impl {
             None => (None, None),
         };
 
+        let (shim_fd_holder, shim_overlay, host_output_bind) = match obs_mounts {
+            Some((ro_shim_dir, output_dir, shim_fd)) => {
+                let stage_shim = stage_path.join("shim");
+                let base = format!(
+                    "lowerdir={}:{}",
+                    stage_shim.display(),
+                    stage_empty_path.display()
+                );
+                let shim_plan = OverlayMountPlan {
+                    host_src: cstr_path(ro_shim_dir)?,
+                    stage_src: cstr_path(&stage_shim)?,
+                    target_in_newroot: cstr_path(&newroot_path.join("robigus-shim"))?,
+                    mkdir_parents_in_newroot: Vec::new(),
+                    stage_upper_and_work: None,
+                    read_only: true,
+                    opts_userxattr: CString::new(format!("{base},userxattr"))
+                        .map_err(|e| e.to_string())?,
+                    opts_plain: CString::new(base).map_err(|e| e.to_string())?,
+                };
+                (Some(shim_fd), Some(shim_plan), Some(cstr_path(output_dir)?))
+            }
+            None => (None, None, None),
+        };
+
         let mut wrapper_args: Vec<CString> = Vec::new();
         wrapper_args.push(c"/bin/sh".to_owned());
         wrapper_args.push(c"-c".to_owned());
@@ -1178,6 +1226,8 @@ pub(super) mod linux_impl {
             dev_binds,
             source_overlay,
             ca_overlay,
+            shim_overlay,
+            host_output_bind,
             workdir: cstr_path(sandbox_workdir)?,
             ruleset_fd,
             ro_access,
@@ -1190,6 +1240,7 @@ pub(super) mod linux_impl {
             rlimits,
             status_raw_fd: status_file.as_raw_fd(),
             control_raw_fd: control_fd_holder.as_ref().map(AsRawFd::as_raw_fd),
+            shim_raw_fd: shim_fd_holder.as_ref().map(AsRawFd::as_raw_fd),
             _argv_cstrs: wrapper_args,
             argv_ptrs,
             _envp_cstrs: envp_cstrs,
@@ -1221,10 +1272,11 @@ pub(super) mod linux_impl {
             .spawn()
             .map_err(|e| format!("could not spawn native sandbox supervisor: {e}"))?;
 
-        // Release parent copies of the status file and sandbox control socket so
-        // only the supervisor / bootstrap hold them.
+        // Release parent copies of the status file, control socket, and shim pipe
+        // so only the supervisor / workload hold them.
         drop(status_file);
         drop(control_fd_holder);
+        drop(shim_fd_holder);
 
         Ok(LaunchedNative {
             child,
@@ -1325,6 +1377,9 @@ pub(super) mod linux_impl {
             libc::close(liveness_read);
             if let Some(ctrl) = plan.control_raw_fd {
                 libc::close(ctrl);
+            }
+            if let Some(shim) = plan.shim_raw_fd {
+                libc::close(shim);
             }
         }
 
@@ -1567,6 +1622,7 @@ pub(super) mod linux_impl {
             &plan.dev_binds,
             plan.source_overlay.read_only,
             plan.ca_overlay.is_some(),
+            plan.shim_overlay.is_some(),
         ) {
             fail(step, errno);
         }
@@ -1602,6 +1658,16 @@ pub(super) mod linux_impl {
             }
             None => None,
         };
+        let shim_hi = match plan.shim_raw_fd {
+            Some(shim) => {
+                let hi = unsafe { libc::fcntl(shim, libc::F_DUPFD_CLOEXEC, 10) };
+                if hi < 0 {
+                    fail(b"fcntl(shim_hi)", last_errno());
+                }
+                Some(hi)
+            }
+            None => None,
+        };
 
         for fd in 3..10 {
             unsafe { libc::close(fd) };
@@ -1619,7 +1685,15 @@ pub(super) mod linux_impl {
         if unsafe { libc::dup3(setup_hi, EXEC_PIPE_FD, libc::O_CLOEXEC) } < 0 {
             fail(b"dup3(EXEC_PIPE_FD)", last_errno());
         }
-        close_fds_from(6);
+        if let Some(sh) = shim_hi {
+            // `dup2` clears `FD_CLOEXEC` on `SHIM_LOG_FD` (8) for build observation.
+            if unsafe { libc::dup2(sh, SHIM_LOG_FD) } < 0 {
+                fail(b"dup2(SHIM_LOG_FD)", last_errno());
+            }
+            close_fds_from(9);
+        } else {
+            close_fds_from(6);
+        }
 
         // Apply `rlimit`s AFTER `close_fds_from(6)` so `RLIMIT_NOFILE` is
         // checked against the clean workload descriptor table rather than
@@ -1784,10 +1858,10 @@ pub(super) mod linux_impl {
         .map_err(|e| (&b"mount(/dev/shm)"[..], e as i32))?;
         mkdir_cstr(&plan.newroot_dev_pts, 0o755)?;
 
-        // 4. Size-bounded writable scratch tmpfs trees (`/tmp`, `/output`, `/cargo`, `/home/sandbox`).
+        // 4. Size-bounded writable scratch tmpfs trees (`/tmp`, `/cargo`, `/home/sandbox`),
+        //    plus `/output` (either scratch tmpfs or host-backed observation bind).
         for (dir, mode, opts) in [
             (&plan.newroot_tmp, 0o1777, plan.tmp_tmpfs_opts.as_c_str()),
-            (&plan.newroot_output, 0o755, plan.dir_tmpfs_opts.as_c_str()),
             (&plan.newroot_cargo, 0o755, plan.dir_tmpfs_opts.as_c_str()),
             (&plan.newroot_home, 0o755, plan.dir_tmpfs_opts.as_c_str()),
         ] {
@@ -1801,12 +1875,44 @@ pub(super) mod linux_impl {
             )
             .map_err(|e| (&b"mount(scratch tmpfs)"[..], e as i32))?;
         }
+        mkdir_cstr(&plan.newroot_output, 0o755)?;
+        if let Some(ref host_out) = plan.host_output_bind {
+            mount(
+                Some(host_out.as_c_str()),
+                plan.newroot_output.as_c_str(),
+                None::<&CStr>,
+                MsFlags::MS_BIND,
+                None::<&CStr>,
+            )
+            .map_err(|e| (&b"bind(/output)"[..], e as i32))?;
+            mount(
+                None::<&CStr>,
+                plan.newroot_output.as_c_str(),
+                None::<&CStr>,
+                MsFlags::MS_REMOUNT | MsFlags::MS_BIND | MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                None::<&CStr>,
+            )
+            .map_err(|e| (&b"remount(/output nosuid,nodev)"[..], e as i32))?;
+        } else {
+            mount(
+                Some(c"tmpfs"),
+                plan.newroot_output.as_c_str(),
+                Some(c"tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some(plan.dir_tmpfs_opts.as_c_str()),
+            )
+            .map_err(|e| (&b"mount(/output tmpfs)"[..], e as i32))?;
+        }
         mkdir_cstr(&plan.newroot_home_sandbox, 0o700)?;
 
-        // 5. Source overlay (`/source`) and optional CA certificates (`/etc/ssl/certs`).
+        // 5. Source overlay (`/source`), optional CA certificates (`/etc/ssl/certs`),
+        //    and optional read-only observation shim (`/robigus-shim`).
         mount_overlay_plan(&plan.source_overlay, b"mount(/source overlay)")?;
         if let Some(ref ca) = plan.ca_overlay {
             mount_overlay_plan(ca, b"mount(/etc/ssl/certs overlay)")?;
+        }
+        if let Some(ref shim) = plan.shim_overlay {
+            mount_overlay_plan(shim, b"mount(/robigus-shim overlay)")?;
         }
 
         // 6. Pivot root into `newroot` and detach the host mount namespace.
@@ -1915,6 +2021,7 @@ pub(super) mod linux_impl {
         dev_binds: &[DevBindPlan],
         source_read_only: bool,
         has_ca_certs: bool,
+        has_shim: bool,
     ) -> Result<(), (&'static [u8], i32)> {
         add_landlock_path_rule(ruleset_fd, c"/", BitFlags::from(AccessFs::ReadDir))?;
 
@@ -1925,6 +2032,9 @@ pub(super) mod linux_impl {
         }
         if has_ca_certs {
             add_landlock_path_rule(ruleset_fd, c"/etc/ssl/certs", non_exec_ro_access)?;
+        }
+        if has_shim {
+            add_landlock_path_rule(ruleset_fd, c"/robigus-shim", ro_access)?;
         }
         add_landlock_path_rule(ruleset_fd, c"/proc", non_exec_ro_access)?;
         add_landlock_path_rule(ruleset_fd, c"/dev", dev_dir_access)?;
@@ -2042,6 +2152,9 @@ pub(super) mod linux_impl {
             // Applied inside the sandbox's new user namespace, where Linux
             // `ucounts` (>= 5.14) tracks `RLIMIT_NPROC` per user namespace.
             set_rlimit_checked(libc::RLIMIT_NPROC, nproc)?;
+        }
+        if let Some(fsize) = rlimits.fsize_bytes {
+            set_rlimit_checked(libc::RLIMIT_FSIZE, fsize)?;
         }
         Ok(())
     }
@@ -2376,6 +2489,7 @@ mod tests {
             pids_max: Some(64),
             cpu_quota_percent: Some(150),
             max_open_files: Some(128),
+            max_file_size_bytes: Some(64 * 1024 * 1024),
         };
         assert!(limits.validate().is_ok());
         let eff = limits.effective_rlimits(Duration::from_secs(20));
@@ -2383,6 +2497,7 @@ mod tests {
         assert_eq!(eff.as_bytes, Some(256 * 1024 * 1024));
         assert_eq!(eff.nproc, Some(64));
         assert_eq!(eff.nofile, Some(128));
+        assert_eq!(eff.fsize_bytes, Some(64 * 1024 * 1024));
         assert_eq!(limits.scratch_tmpfs_bytes(), 128 * 1024 * 1024);
     }
 
@@ -2432,6 +2547,7 @@ mod tests {
                 pids_max: Some(128),
                 cpu_quota_percent: Some(200),
                 max_open_files: Some(512),
+                max_file_size_bytes: Some(268_435_456),
             },
         };
         assert!(!active_mgr.status().cgroup_degraded);
