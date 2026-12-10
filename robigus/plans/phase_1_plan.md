@@ -668,20 +668,22 @@ Tasks:
 
 **Spec refs:** §7.6, §5.3, §17.
 
-Files: `robigus/src/analyzers/subagent.rs`, `robigus/src/config.rs`.
+Files: `robigus/src/analyzers/subagent.rs`, `robigus/src/analyzers/subagent/anchors.rs`, `robigus/src/cli.rs`.
 
 Tasks:
 
-- [ ] Opt-in via config (endpoint and model); settle the final schema against the current `[subagent] enabled` placeholder. The endpoint MUST be added to the network allowlist explicitly.
-- [ ] Orchestrator: build context from README/build docs + file inventory; define the sandboxed execution and credential boundary required by spec §17, then call the API through the proxy and parse a structured response (path, start_line, end_line, summary, identifiers). A host-side `reqwest` call alone is not the required sandboxed sub-agent.
-- [ ] **Anchor verification**: define and enforce construct/AST-level verification as required by spec §7.6, not merely line/identifier presence; discard unverifiable claims and record the failure in `analysis_plan`.
-- [ ] **No-code-reproduction**: reject responses containing long verbatim quotes.
-- [ ] Evidence: `EvidenceMethod::LlmSubAgent`, confidence ≤ 79 (L3 cap); never sole evidence when a deterministic method exists — flag when it is.
-- [ ] Record `tool_invocation` with a scrubbed prompt digest; never place host secrets in prompt context.
+- [x] Opt-in via config (endpoint and model); settle the final schema against the current `[subagent] enabled` placeholder. The endpoint MUST be added to the network allowlist explicitly.
+- [x] Orchestrator: build context from README/build docs + file inventory; define the sandboxed execution and credential boundary required by spec §17, then call the API through the proxy and parse a structured response (path, start_line, end_line, summary, identifiers). A host-side `reqwest` call alone is not the required sandboxed sub-agent.
+- [x] **Anchor verification**: define and enforce construct/AST-level verification as required by spec §7.6, not merely line/identifier presence; discard unverifiable claims and record the failure in `analysis_plan`.
+- [x] **No-code-reproduction**: reject responses containing long verbatim quotes.
+- [x] Evidence: `EvidenceMethod::LlmSubAgent`, confidence ≤ 79 (L3 cap); never sole evidence when a deterministic method exists — flag when it is.
+- [x] Record `tool_invocation` with a scrubbed prompt digest; never place host secrets in prompt context.
 
 Tests: `wiremock` mock LLM — valid anchors accepted, invalid anchors discarded, cap enforced, prompt-injection attempt (TSP content instructing exfiltration or policy changes) has no effect.
 
 Acceptance: every §7.6 rule has a passing test.
+
+**Status: met locally.** Implemented in `robigus/src/analyzers/subagent.rs` and `robigus/src/analyzers/subagent/anchors.rs`, wired into `Sandbox::run_subagent`, `ProxyTask::spawn_with_llm`, `SubagentCredentialSource`, `expand`, `Store::check`, `cli.rs` (`[subagent]`), `print`, `check`, and `export`. Enforces `https://` endpoints and explicit `[network]` allowlist entries in CLI config (without widening `ProxyPolicy::ports` for other tools), narrows per-run sandbox proxy egress exclusively to the configured `(host, port, path)`, runs `/usr/bin/python3 -I /robigus-shim/subagent.py` inside the read-only sandbox under `wall_clock` budgets with zero host credentials, caches optional `Bearer` credentials on the host with `CoreDumpGuard` + non-redirecting pinned-DNS `reqwest` + upstream response redaction, records host-computed `--prompt-sha256` and `--response-sha256` digests on `tool = "llm-sub-agent"` (propagating store errors and omitting raw non-2xx bodies from diagnostics), rejects verbatim code reproduction in $O(N + M)$, verifies AST/construct + exact word-boundary token anchors across CMake/Meson/Autoconf/Make/C/Cargo/Rust/Markdown, caps AST claims at L3 (`79`) and prose `DocSectionItem` claims at L1 (`39`), prevents LLM corroboration from raising deterministic edge confidence, rejects sole-LLM `crate`/`Cargo.toml` claims, marks markerless ambiguous roots (`AnalyzerId::Generic`) `Error` when documentation analysis fails to complete, and flags `[llm-only]` / `llm_only` edges across `print`, `print --why`, `check`, and DOT `export`. Verified locally with unit tests, fuzz harness coverage, `wiremock` + `ProxyTask` integration tests (`tests/subagent.rs`), and live unprivileged `ROB_REQUIRE_NATIVE=1` sandbox execution; `ROB_REQUIRE_BWRAP=1` runs on the `ubuntu-26.04` CI runner (not yet run in remote CI).
 
 ### WP-3.7 — Validation strategy (M, ~2d)
 

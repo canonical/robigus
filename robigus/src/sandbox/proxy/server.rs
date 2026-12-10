@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -18,8 +19,71 @@ use super::tls;
 /// Largest request head (request line and headers) the proxy reads.
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
+/// Maximum JSON request body accepted for a scoped `llm-sub-agent` `POST`.
+const MAX_LLM_REQUEST_BODY: usize = 256 * 1024;
+/// Maximum JSON response body relayed back from an `llm-sub-agent` endpoint.
+const MAX_LLM_RESPONSE_BODY: usize = 512 * 1024;
 /// Longest client-supplied text copied into a log record.
 const MAX_LOGGED_TEXT: usize = 512;
+
+/// Cached sub-agent API key shared across calls using the same [`crate::SubagentSpec`].
+pub(crate) type SubagentTokenCell =
+    tokio::sync::OnceCell<Option<Arc<crate::credentials::RegistryToken>>>;
+
+/// Host-observed `(prompt_sha256, Option<response_sha256>)` captured by the proxy.
+pub(crate) type ObservedLlmDigests = std::sync::Mutex<Option<(String, Option<String>)>>;
+
+/// Scoped upstream endpoint configuration for a single sandboxed
+/// `llm-sub-agent` invocation (spec §7.6, §10.2, §17; WP-3.6).
+#[derive(Clone)]
+pub(crate) struct LlmProxyEndpoint {
+    pub(crate) target_url: url::Url,
+    pub(crate) host: HostName,
+    pub(crate) port: u16,
+    pub(crate) origin_path: String,
+    pub(crate) credentials: crate::credentials::SubagentCredentialSource,
+    pub(crate) token_cache: Arc<SubagentTokenCell>,
+    pub(crate) observed_digests: Arc<ObservedLlmDigests>,
+    pub(crate) allow_insecure_http_credentials: bool,
+    pub(crate) request_timeout: Duration,
+}
+
+impl std::fmt::Debug for LlmProxyEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmProxyEndpoint")
+            .field("target_url", &self.target_url)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("origin_path", &self.origin_path)
+            .field("credentials", &self.credentials)
+            .field("token_cache", &"<redacted>")
+            .field(
+                "allow_insecure_http_credentials",
+                &self.allow_insecure_http_credentials,
+            )
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+impl LlmProxyEndpoint {
+    pub(crate) fn take_observed_digests(&self) -> Option<(String, Option<String>)> {
+        self.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 /// Headers never forwarded on plain HTTP requests (RFC 9110 §7.6.1), in
 /// addition to `Host`, `Proxy-*`, and any header named by `Connection`.
 const HOP_BY_HOP: [&str; 6] = [
@@ -174,10 +238,21 @@ fn bounded(text: &str) -> String {
 /// dropped), then stops accepting and waits for the connections in progress,
 /// so their `close` records are written. Dropping the future instead aborts
 /// every connection at once.
+#[cfg(test)]
 pub(crate) async fn serve(
     listener: TcpListener,
     policy: Arc<ProxyPolicy>,
     log: Arc<ProxyLog>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) {
+    serve_with_llm(listener, policy, log, None, shutdown).await;
+}
+
+pub(crate) async fn serve_with_llm(
+    listener: TcpListener,
+    policy: Arc<ProxyPolicy>,
+    log: Arc<ProxyLog>,
+    llm_endpoint: Option<Arc<LlmProxyEndpoint>>,
     mut shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
     let max_permits = policy.max_connections.clamp(1, Semaphore::MAX_PERMITS);
@@ -205,6 +280,7 @@ pub(crate) async fn serve(
                     started: Instant::now(),
                     policy: policy.clone(),
                     log: log.clone(),
+                    llm_endpoint: llm_endpoint.clone(),
                 };
                 connections.spawn(async move {
                     connection.handle(stream).await;
@@ -264,6 +340,11 @@ enum Kind {
     Tunnel,
     /// Absolute-form `http://` request, forwarded with this origin-form target.
     Http { origin: String },
+    /// Scoped `POST` to a configured [`LlmProxyEndpoint`].
+    LlmPost {
+        origin: String,
+        content_length: usize,
+    },
 }
 
 /// Whatever could be parsed from a request head, for logging.
@@ -305,6 +386,7 @@ struct Connection {
     started: Instant,
     policy: Arc<ProxyPolicy>,
     log: Arc<ProxyLog>,
+    llm_endpoint: Option<Arc<LlmProxyEndpoint>>,
 }
 
 impl Connection {
@@ -353,14 +435,18 @@ impl Connection {
     }
 
     async fn handle(&self, mut client: TcpStream) {
-        let parsed = tokio::time::timeout(self.policy.header_timeout, read_request(&mut client))
-            .await
-            .unwrap_or_else(|_| {
-                Err((
-                    Summary::default(),
-                    Refusal::rejected(408, "timed out waiting for the request head"),
-                ))
-            });
+        let allow_llm_post = self.llm_endpoint.is_some();
+        let parsed = tokio::time::timeout(
+            self.policy.header_timeout,
+            read_request(&mut client, allow_llm_post),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                Summary::default(),
+                Refusal::rejected(408, "timed out waiting for the request head"),
+            ))
+        });
         let checked = parsed.and_then(|request| match authorize(&request, &self.policy) {
             Ok(()) => Ok(request),
             Err(refusal) => Err((request.summary(), refusal)),
@@ -373,6 +459,15 @@ impl Connection {
                 return;
             }
         };
+        if let Kind::LlmPost {
+            origin,
+            content_length,
+        } = &request.kind
+        {
+            self.handle_llm_post(client, &request, origin, *content_length)
+                .await;
+            return;
+        }
         let (mut upstream, address) = match connect(&self.policy, &request.host, request.port).await
         {
             Ok(connected) => connected,
@@ -414,7 +509,228 @@ impl Connection {
                     counted_upstream.read,
                 );
             }
+            Kind::LlmPost { .. } => unreachable!("handled above"),
         }
+    }
+
+    async fn handle_llm_post(
+        &self,
+        mut client: TcpStream,
+        request: &Request,
+        origin: &str,
+        content_length: usize,
+    ) {
+        let Some(llm) = self.llm_endpoint.as_deref() else {
+            let refusal = Refusal::rejected(405, "method POST is not supported");
+            self.log_refusal(&request.summary(), &refusal);
+            respond(&mut client, refusal.status).await;
+            return;
+        };
+        if request.host != llm.host || request.port != llm.port || origin != llm.origin_path {
+            let refusal =
+                Refusal::denied("POST target does not match the configured LLM sub-agent endpoint");
+            self.log_refusal(&request.summary(), &refusal);
+            respond(&mut client, refusal.status).await;
+            return;
+        }
+        if request.rest.len() > content_length {
+            let refusal = Refusal::rejected(400, "request body exceeds declared Content-Length");
+            self.log_refusal(&request.summary(), &refusal);
+            respond(&mut client, refusal.status).await;
+            return;
+        }
+        let mut body = Vec::with_capacity(content_length);
+        body.extend_from_slice(&request.rest);
+        let remaining = content_length - body.len();
+        if remaining > 0 {
+            let mut rest_buf = vec![0u8; remaining];
+            let read_res =
+                tokio::time::timeout(self.policy.header_timeout, client.read_exact(&mut rest_buf))
+                    .await;
+            match read_res {
+                Ok(Ok(_)) => body.extend_from_slice(&rest_buf),
+                Ok(Err(err)) => {
+                    let refusal =
+                        Refusal::rejected(400, format!("incomplete POST request body: {err}"));
+                    self.log_refusal(&request.summary(), &refusal);
+                    respond(&mut client, refusal.status).await;
+                    return;
+                }
+                Err(_) => {
+                    let refusal = Refusal::rejected(408, "timed out reading POST request body");
+                    self.log_refusal(&request.summary(), &refusal);
+                    respond(&mut client, refusal.status).await;
+                    return;
+                }
+            }
+        }
+
+        // Record the host-observed request SHA-256 before contacting the upstream
+        // so `tool_invocation` reflects the exact wire payload rather than
+        // trusting self-reported digests from inside the sandbox.
+        let prompt_sha256 = sha256_hex(&body);
+        *llm.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((prompt_sha256.clone(), None));
+
+        let addresses = match resolve_validated_addresses(&self.policy, &llm.host, llm.port).await {
+            Ok(addrs) => addrs,
+            Err(refusal) => {
+                self.log_refusal(&request.summary(), &refusal);
+                respond(&mut client, refusal.status).await;
+                return;
+            }
+        };
+        let Some(&primary_addr) = addresses.first() else {
+            let refusal = Refusal::failed(502, format!("no addresses resolved for {}", llm.host));
+            self.log_refusal(&request.summary(), &refusal);
+            respond(&mut client, refusal.status).await;
+            return;
+        };
+
+        let token = match llm
+            .token_cache
+            .get_or_try_init(|| crate::credentials::obtain_subagent_token(&llm.credentials))
+            .await
+        {
+            Ok(tok) => tok.clone(),
+            Err(reason) => {
+                let refusal = Refusal::failed(502, format!("LLM credential error: {reason}"));
+                self.log_refusal(&request.summary(), &refusal);
+                respond(&mut client, refusal.status).await;
+                return;
+            }
+        };
+        if token.is_some()
+            && llm.target_url.scheme() != "https"
+            && !llm.allow_insecure_http_credentials
+        {
+            let refusal = Refusal::denied("refusing to send LLM credentials over plain HTTP");
+            self.log_refusal(&request.summary(), &refusal);
+            respond(&mut client, refusal.status).await;
+            return;
+        }
+
+        let redact_err = |msg: String| -> String {
+            match &token {
+                Some(tok) => tok.redact(&msg),
+                None => msg,
+            }
+        };
+
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(self.policy.connect_timeout)
+            .timeout(llm.request_timeout)
+            .resolve_to_addrs(llm.host.as_str(), &addresses);
+        if llm.target_url.scheme() == "https" {
+            builder = builder.https_only(true);
+        }
+        let http_client = match builder.build() {
+            Ok(c) => c,
+            Err(err) => {
+                let refusal = Refusal::failed(
+                    502,
+                    redact_err(format!("cannot construct upstream HTTP client: {err}")),
+                );
+                self.log_refusal(&request.summary(), &refusal);
+                respond(&mut client, refusal.status).await;
+                return;
+            }
+        };
+
+        let body_len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let mut req_builder = http_client
+            .post(llm.target_url.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .body(body);
+        if let Some(ref tok) = token {
+            match tok.bearer_header_value() {
+                Ok(hdr) => {
+                    req_builder = req_builder.header(reqwest::header::AUTHORIZATION, hdr);
+                }
+                Err(reason) => {
+                    let refusal = Refusal::failed(502, format!("LLM credential error: {reason}"));
+                    self.log_refusal(&request.summary(), &refusal);
+                    respond(&mut client, refusal.status).await;
+                    return;
+                }
+            }
+        }
+
+        self.log_allowed(request, primary_addr);
+        let mut upstream_resp = match req_builder.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let status = if err.is_timeout() { 504 } else { 502 };
+                let refusal = Refusal::failed(
+                    status,
+                    redact_err(format!("LLM upstream request failed: {err}")),
+                );
+                self.log_refusal(&request.summary(), &refusal);
+                respond(&mut client, status).await;
+                self.log_close(request, primary_addr, body_len, 0);
+                return;
+            }
+        };
+
+        let status_code = upstream_resp.status().as_u16();
+        let mut resp_bytes = Vec::new();
+        loop {
+            match upstream_resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if resp_bytes.len().saturating_add(chunk.len()) > MAX_LLM_RESPONSE_BODY {
+                        respond(&mut client, 502).await;
+                        self.log_close(
+                            request,
+                            primary_addr,
+                            body_len,
+                            u64::try_from(resp_bytes.len()).unwrap_or(u64::MAX),
+                        );
+                        return;
+                    }
+                    resp_bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    respond(&mut client, 502).await;
+                    self.log_close(
+                        request,
+                        primary_addr,
+                        body_len,
+                        u64::try_from(resp_bytes.len()).unwrap_or(u64::MAX),
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Scrub any echoed API key from the response body before relaying it into the sandbox,
+        // and record the host-observed SHA-256 of the scrubbed response bytes.
+        let safe_body = if let Some(ref tok) = token {
+            let text = String::from_utf8_lossy(&resp_bytes);
+            tok.redact(&text).into_bytes()
+        } else {
+            resp_bytes
+        };
+        let resp_sha256 = sha256_hex(&safe_body);
+        *llm.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((prompt_sha256, Some(resp_sha256)));
+        let resp_len = u64::try_from(safe_body.len()).unwrap_or(u64::MAX);
+        let reason_phrase = http_reason_phrase(status_code);
+        let resp_head = format!(
+            "HTTP/1.1 {status_code} {reason_phrase}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            safe_body.len()
+        );
+        let _ = client.write_all(resp_head.as_bytes()).await;
+        let _ = client.write_all(&safe_body).await;
+        let _ = client.shutdown().await;
+        self.log_close(request, primary_addr, body_len, resp_len);
     }
 
     async fn tunnel(
@@ -537,20 +853,34 @@ impl tokio::io::AsyncWrite for CountingStream<'_> {
     }
 }
 
-async fn respond(client: &mut TcpStream, status: u16) {
-    let reason = match status {
+fn http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
+        404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         411 => "Length Required",
         413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
         _ => "Error",
-    };
+    }
+}
+
+async fn respond(client: &mut TcpStream, status: u16) {
+    let reason = http_reason_phrase(status);
     let body = format!("robigus proxy: {status} {reason}\n");
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -561,10 +891,13 @@ async fn respond(client: &mut TcpStream, status: u16) {
 }
 
 /// Reads and parses one request head.
-async fn read_request(client: &mut TcpStream) -> Result<Request, (Summary, Refusal)> {
+async fn read_request(
+    client: &mut TcpStream,
+    allow_llm_post: bool,
+) -> Result<Request, (Summary, Refusal)> {
     let mut buffer = Vec::with_capacity(4096);
     loop {
-        match parse_request(&buffer) {
+        match parse_request_with_mode(&buffer, allow_llm_post) {
             Ok(Some(request)) => return Ok(request),
             Ok(None) if buffer.len() >= MAX_REQUEST_HEAD => {
                 return Err((
@@ -596,7 +929,15 @@ async fn read_request(client: &mut TcpStream) -> Result<Request, (Summary, Refus
 }
 
 /// Parses a complete request head, `Ok(None)` if more bytes are needed.
+#[cfg(test)]
 fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
+    parse_request_with_mode(buffer, false)
+}
+
+fn parse_request_with_mode(
+    buffer: &[u8],
+    allow_llm_post: bool,
+) -> Result<Option<Request>, (Summary, Refusal)> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut parsed = httparse::Request::new(&mut headers);
     let length = match parsed.parse(buffer) {
@@ -629,9 +970,10 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
         return fail(summary, 505, "only HTTP/1.x is supported".into());
     }
 
-    let (kind, authority) = if method == "CONNECT" {
+    let is_llm_post = method == "POST" && allow_llm_post;
+    let (mut kind, authority) = if method == "CONNECT" {
         (Kind::Tunnel, target.clone())
-    } else if method == "GET" || method == "HEAD" {
+    } else if method == "GET" || method == "HEAD" || is_llm_post {
         let Some(rest) = strip_prefix_ignore_case(&target, "http://") else {
             let reason = if strip_prefix_ignore_case(&target, "https://").is_some() {
                 "https:// requests must use CONNECT"
@@ -663,7 +1005,15 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
                 "request target must not contain user information".into(),
             );
         }
-        (Kind::Http { origin }, authority.to_owned())
+        let initial_kind = if is_llm_post {
+            Kind::LlmPost {
+                origin,
+                content_length: 0,
+            }
+        } else {
+            Kind::Http { origin }
+        };
+        (initial_kind, authority.to_owned())
     } else {
         return fail(
             summary,
@@ -674,7 +1024,7 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
 
     let default_port = match kind {
         Kind::Tunnel => None,
-        Kind::Http { .. } => Some(80),
+        Kind::Http { .. } | Kind::LlmPost { .. } => Some(80),
     };
     let (host_text, port) = match split_authority(&authority, default_port) {
         Ok(parts) => parts,
@@ -692,6 +1042,9 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
     summary.host = Some(host.to_string());
 
     let mut host_headers = 0;
+    let mut content_length_headers = 0;
+    let mut parsed_content_length: Option<usize> = None;
+    let mut has_json_content_type = false;
     let mut forwarded = Vec::new();
     let mut connection_tokens = Vec::new();
     for header in parsed.headers.iter() {
@@ -702,7 +1055,7 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
                 let value = std::str::from_utf8(header.value).unwrap_or("").trim();
                 let host_default_port = match kind {
                     Kind::Tunnel => Some(port),
-                    Kind::Http { .. } => Some(80),
+                    Kind::Http { .. } | Kind::LlmPost { .. } => Some(80),
                 };
                 let matches = split_authority(value, host_default_port).ok().is_some_and(
                     |(header_host, header_port)| {
@@ -724,8 +1077,42 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
                 }
             }
             "content-length" => {
-                if std::str::from_utf8(header.value).map(str::trim) != Ok("0") {
+                content_length_headers += 1;
+                if content_length_headers > 1 {
+                    return fail(summary, 400, "multiple Content-Length headers".into());
+                }
+                if is_llm_post {
+                    let raw = std::str::from_utf8(header.value)
+                        .unwrap_or("")
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| ())
+                        .ok();
+                    match raw {
+                        Some(0) => {
+                            return fail(
+                                summary,
+                                400,
+                                "POST request body must not be empty".into(),
+                            );
+                        }
+                        Some(n) if n <= MAX_LLM_REQUEST_BODY => parsed_content_length = Some(n),
+                        Some(_) => {
+                            return fail(summary, 413, "POST request body exceeds 256 KiB".into());
+                        }
+                        None => {
+                            return fail(summary, 400, "invalid Content-Length header".into());
+                        }
+                    }
+                } else if std::str::from_utf8(header.value).map(str::trim) != Ok("0") {
                     return fail(summary, 413, "request bodies are not supported".into());
+                }
+            }
+            "content-type" if is_llm_post => {
+                let ctype = std::str::from_utf8(header.value).unwrap_or("").trim();
+                let media = ctype.split(';').next().unwrap_or("").trim();
+                if media.eq_ignore_ascii_case("application/json") {
+                    has_json_content_type = true;
                 }
             }
             "transfer-encoding" => {
@@ -749,8 +1136,29 @@ fn parse_request(buffer: &[u8]) -> Result<Option<Request>, (Summary, Refusal)> {
     if host_headers > 1 {
         return fail(summary, 400, "more than one Host header".into());
     }
-    if host_headers == 0 && matches!(kind, Kind::Http { .. }) {
+    if host_headers == 0 && matches!(kind, Kind::Http { .. } | Kind::LlmPost { .. }) {
         return fail(summary, 400, "Host header is required".into());
+    }
+    if let Kind::LlmPost {
+        ref mut content_length,
+        ..
+    } = kind
+    {
+        let Some(cl) = parsed_content_length else {
+            return fail(
+                summary,
+                411,
+                "Content-Length header is required for POST".into(),
+            );
+        };
+        if !has_json_content_type {
+            return fail(
+                summary,
+                415,
+                "Content-Type: application/json is required for POST".into(),
+            );
+        }
+        *content_length = cl;
     }
     forwarded.retain(|(name, _)| !connection_tokens.contains(&name.to_ascii_lowercase()));
 
@@ -826,16 +1234,16 @@ fn authorize(request: &Request, policy: &ProxyPolicy) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Resolves the host (pinned addresses first) and connects to the first
-/// reachable address. Refuses names that resolve to any non-public address.
-async fn connect(
+/// Resolves `host:port` (pinned addresses first), rejecting names that resolve
+/// to any non-public address.
+async fn resolve_validated_addresses(
     policy: &ProxyPolicy,
     host: &HostName,
     port: u16,
-) -> Result<(TcpStream, SocketAddr), Refusal> {
+) -> Result<Vec<SocketAddr>, Refusal> {
     let attempt = async {
-        let addresses: Vec<SocketAddr> = match policy.resolve.get(host) {
-            Some(pinned) => pinned.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+        match policy.resolve.get(host) {
+            Some(pinned) => Ok(pinned.iter().map(|ip| SocketAddr::new(*ip, port)).collect()),
             None => {
                 let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
                     .await
@@ -849,9 +1257,29 @@ async fn connect(
                         address.ip()
                     )));
                 }
-                resolved
+                Ok(resolved)
             }
-        };
+        }
+    };
+    tokio::time::timeout(policy.connect_timeout, attempt)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Refusal::failed(
+                504,
+                format!("timed out resolving {host}:{port}"),
+            ))
+        })
+}
+
+/// Resolves the host (pinned addresses first) and connects to the first
+/// reachable address. Refuses names that resolve to any non-public address.
+async fn connect(
+    policy: &ProxyPolicy,
+    host: &HostName,
+    port: u16,
+) -> Result<(TcpStream, SocketAddr), Refusal> {
+    let attempt = async {
+        let addresses = resolve_validated_addresses(policy, host, port).await?;
         let mut last_error = None;
         for address in &addresses {
             match TcpStream::connect(address).await {

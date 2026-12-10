@@ -144,6 +144,26 @@ impl RegistryToken {
         Ok(value)
     }
 
+    /// An `Authorization: Bearer <token>` header value for host-mediated LLM
+    /// API requests, marked sensitive and backed by a zeroizing buffer.
+    pub(crate) fn bearer_header_value(&self) -> Result<reqwest::header::HeaderValue, String> {
+        let raw = self.secret.as_str();
+        let bare = raw
+            .strip_prefix("Bearer ")
+            .or_else(|| raw.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw);
+        let mut buf = Zeroizing::new(Vec::with_capacity(7 + bare.len()));
+        buf.extend_from_slice(b"Bearer ");
+        buf.extend_from_slice(bare.as_bytes());
+        let bytes = bytes::Bytes::from_owner(ZeroizingBytes(buf));
+        let mut value = reqwest::header::HeaderValue::from_maybe_shared(bytes)
+            .map_err(|_| "the API key is not a valid HTTP header value".to_string())?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     /// Replaces every occurrence of the token (raw, form-encoded, and
     /// RFC-3986 partially percent-encoded as `Url::parse` emits) in `text`
     /// with `<redacted>`.
@@ -850,6 +870,206 @@ fn parse_provider_response(line: &str) -> Result<ProviderResponse, String> {
         Some(_) => return Err("sent an unknown cache mode".into()),
     };
     Ok(ProviderResponse { token, reuse })
+}
+
+/// Environment variable consulted by [`SubagentCredentialSource::Env`] (spec §7.6, §17).
+pub const SUBAGENT_API_KEY_ENV: &str = "ROBIGUS_SUBAGENT_API_KEY";
+
+/// Host-only API key source for an opt-in LLM sub-agent endpoint (spec §7.6, §17; WP-3.6).
+///
+/// Just like [`CredentialSource`] for Cargo registries, API keys read from this
+/// source never enter the sandbox's environment, arguments, files, or prompt
+/// context: the host proxy attaches `Authorization: Bearer <key>` solely on
+/// validated upstream requests to the configured LLM endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SubagentCredentialSource {
+    /// No API key (for example a local gateway or unauthenticated endpoint).
+    #[default]
+    None,
+    /// Read the API key from [`SUBAGENT_API_KEY_ENV`] (`ROBIGUS_SUBAGENT_API_KEY`).
+    Env,
+    /// Run an absolute executable (without a shell, cleared environment; uses
+    /// `/usr/bin/bash` on Linux solely to close inherited file descriptors `> 2`
+    /// before `exec`, matching [`CredentialSource::Process`]) whose first
+    /// stdout line is the API key.
+    Process {
+        /// Absolute path of the helper executable.
+        program: PathBuf,
+        /// Arguments passed verbatim to `program`.
+        args: Vec<String>,
+    },
+    /// Read the first line of an absolute `0600` regular file owned by the
+    /// invoking user and not reached via symlinks.
+    File {
+        /// Absolute path of the key file.
+        path: PathBuf,
+    },
+}
+
+impl SubagentCredentialSource {
+    /// Short non-secret description for diagnostics.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::None => "no credential source".into(),
+            Self::Env => format!("environment variable {SUBAGENT_API_KEY_ENV}"),
+            Self::Process { program, .. } => format!("credential process {}", program.display()),
+            Self::File { path } => format!("token file {}", path.display()),
+        }
+    }
+
+    /// Validates configured paths (`Process` and `File` must be absolute).
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Process { program, .. } if !program.is_absolute() => Err(format!(
+                "credential process '{}' must be an absolute path",
+                program.display()
+            )),
+            Self::File { path } if !path.is_absolute() => Err(format!(
+                "token file '{}' must be an absolute path",
+                path.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Reads a sub-agent API key on a blocking thread after permanently disabling
+/// process core dumps (`PR_SET_DUMPABLE = 0`).
+pub(crate) async fn obtain_subagent_token(
+    source: &SubagentCredentialSource,
+) -> Result<Option<Arc<RegistryToken>>, String> {
+    if matches!(source, SubagentCredentialSource::None) {
+        return Ok(None);
+    }
+    let source = source.clone();
+    tokio::task::spawn_blocking(move || obtain_subagent_token_blocking(&source))
+        .await
+        .map_err(|err| format!("sub-agent credential task failed: {err}"))?
+        .map(Some)
+}
+
+fn obtain_subagent_token_blocking(
+    source: &SubagentCredentialSource,
+) -> Result<Arc<RegistryToken>, String> {
+    let err_with = |reason: String| format!("{}: {reason}", source.describe());
+    let guard = CoreDumpGuard::acquire().map_err(err_with)?;
+    let wrap = |raw: &str| {
+        RegistryToken::new(raw, guard.clone())
+            .map(Arc::new)
+            .map_err(err_with)
+    };
+    match source {
+        SubagentCredentialSource::None => Err("no sub-agent credential configured".into()),
+        SubagentCredentialSource::Env => {
+            let val = std::env::var_os(SUBAGENT_API_KEY_ENV)
+                .ok_or_else(|| err_with("the variable is not set".into()))?;
+            let val = Zeroizing::new(
+                val.into_string()
+                    .map_err(|_| err_with("the variable is not valid UTF-8".into()))?,
+            );
+            wrap(&val)
+        }
+        SubagentCredentialSource::File { path } => {
+            let contents = read_token_file(path).map_err(err_with)?;
+            wrap(&contents)
+        }
+        SubagentCredentialSource::Process { program, args } => {
+            let line = run_simple_token_process(program, args, Duration::from_secs(30))
+                .map_err(err_with)?;
+            wrap(&line)
+        }
+    }
+}
+
+fn run_simple_token_process(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<Zeroizing<String>, String> {
+    if !program.is_absolute() {
+        return Err("the program path must be absolute".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let meta = std::fs::metadata(program).map_err(|error| format!("cannot start: {error}"))?;
+        if !meta.is_file() {
+            return Err("cannot start: not a regular file".into());
+        }
+        rustix::fs::access(program, rustix::fs::Access::EXEC_OK)
+            .map_err(|error| format!("cannot start: {error}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut cmd = Command::new(FD_SANITIZER);
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            SANITIZE_PROVIDER_FDS,
+            "robigus-fd-sanitizer",
+        ])
+        .arg(program);
+        cmd.args(args);
+        cmd
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut command = {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    };
+    command
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start: {error}"))?;
+    let stdout = child.stdout.take().ok_or("no stdout pipe")?;
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Result<Zeroizing<String>, String>>();
+    let reader = std::thread::spawn(move || read_protocol_lines(stdout, &lines_tx));
+    let (first, got_eof) = match lines_rx.recv_timeout(timeout) {
+        Ok(res) => (res, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("timed out waiting for token output".into());
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            (Err("exited without producing a token".into()), true)
+        }
+    };
+    let status = match child.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => {
+            std::thread::sleep(Duration::from_millis(25));
+            match child.try_wait() {
+                Ok(Some(st)) => Some(st),
+                _ => {
+                    let _ = child.kill();
+                    child.wait().ok()
+                }
+            }
+        }
+    };
+    // Join the reader whenever either `lines_tx` already closed (EOF reached,
+    // so no grandchild holds stdout open) or a valid line was received.
+    if got_eof || first.is_ok() {
+        let _ = reader.join();
+    }
+    if let Some(st) = status
+        && !st.success()
+        && (first.is_err() || st.code().is_some())
+    {
+        return Err(format!("exited with {st}"));
+    }
+    first
 }
 
 /// Bounds untrusted text included in an error.

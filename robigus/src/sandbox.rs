@@ -298,6 +298,23 @@ pub trait Sandbox: Send + Sync {
             "this Sandbox implementation does not support run_observed".into(),
         ))
     }
+
+    /// Runs a sandboxed `llm-sub-agent` invocation with `ro_shim_dir` mounted
+    /// read-only at `/robigus-shim`, a scoped proxy endpoint (`subagent`), and
+    /// `tool_invocation` recorded as `"llm-sub-agent"` with `recorded_argv`
+    /// (spec §7.6, §11.2, §17; WP-3.6).
+    async fn run_subagent(
+        &self,
+        command: &CommandSpec,
+        ro_shim_dir: &Path,
+        recorded_argv: &[String],
+        subagent: &crate::analyzers::SubagentSpec,
+    ) -> Result<(ProcessOutput, i64), SandboxError> {
+        let _ = (command, ro_shim_dir, recorded_argv, subagent);
+        Err(SandboxError::InvalidCommand(
+            "this Sandbox implementation does not support run_subagent".into(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -1161,18 +1178,26 @@ impl Drop for ChildGuard {
     }
 }
 
+struct SubagentSupervision<'a> {
+    recorded_tool: &'a str,
+    recorded_argv: &'a [String],
+    llm_endpoint: std::sync::Arc<proxy::LlmProxyEndpoint>,
+}
+
 impl BwrapSandbox {
     async fn execute(
         &self,
         spec: &CommandSpec,
         obs: Option<ObservationMount<'_>>,
-    ) -> Result<ObservedProcessOutput, SandboxError> {
+        subagent: Option<SubagentSupervision<'_>>,
+    ) -> Result<(ObservedProcessOutput, i64), SandboxError> {
         let limits = self.cgroups.limits();
         run_supervised(
             SandboxMode::Bwrap,
             &self.cgroups,
             spec,
             obs,
+            subagent,
             "bwrap-status.jsonl",
             |cause, stderr_path| SandboxError::BwrapSetup { cause, stderr_path },
             |prepared| {
@@ -1262,7 +1287,7 @@ impl Sandbox for BwrapSandbox {
     }
 
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
-        Ok(self.execute(spec, None).await?.process)
+        Ok(self.execute(spec, None, None).await?.0.process)
     }
 
     async fn run_observed(
@@ -1270,7 +1295,28 @@ impl Sandbox for BwrapSandbox {
         spec: &CommandSpec,
         observation: ObservationMount<'_>,
     ) -> Result<ObservedProcessOutput, SandboxError> {
-        self.execute(spec, Some(observation)).await
+        Ok(self.execute(spec, Some(observation), None).await?.0)
+    }
+
+    async fn run_subagent(
+        &self,
+        spec: &CommandSpec,
+        ro_shim_dir: &Path,
+        recorded_argv: &[String],
+        subagent: &crate::analyzers::SubagentSpec,
+    ) -> Result<(ProcessOutput, i64), SandboxError> {
+        let tmp_out = tempfile::tempdir().map_err(SandboxError::Io)?;
+        let obs = ObservationMount {
+            ro_shim_dir,
+            output_dir: tmp_out.path(),
+        };
+        let sup = SubagentSupervision {
+            recorded_tool: "llm-sub-agent",
+            recorded_argv,
+            llm_endpoint: std::sync::Arc::new(subagent.to_proxy_endpoint()),
+        };
+        let (out, inv_id) = self.execute(spec, Some(obs), Some(sup)).await?;
+        Ok((out.process, inv_id))
     }
 }
 
@@ -1279,13 +1325,15 @@ impl native::NativeSandbox {
         &self,
         spec: &CommandSpec,
         obs: Option<ObservationMount<'_>>,
-    ) -> Result<ObservedProcessOutput, SandboxError> {
+        subagent: Option<SubagentSupervision<'_>>,
+    ) -> Result<(ObservedProcessOutput, i64), SandboxError> {
         let limits = self.cgroups.limits();
         run_supervised(
             SandboxMode::Native,
             &self.cgroups,
             spec,
             obs,
+            subagent,
             "native-status.jsonl",
             |cause, stderr_path| SandboxError::NativeSetup { cause, stderr_path },
             |prepared| {
@@ -1341,7 +1389,7 @@ impl Sandbox for native::NativeSandbox {
     }
 
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
-        Ok(self.execute(spec, None).await?.process)
+        Ok(self.execute(spec, None, None).await?.0.process)
     }
 
     async fn run_observed(
@@ -1349,7 +1397,28 @@ impl Sandbox for native::NativeSandbox {
         spec: &CommandSpec,
         observation: ObservationMount<'_>,
     ) -> Result<ObservedProcessOutput, SandboxError> {
-        self.execute(spec, Some(observation)).await
+        Ok(self.execute(spec, Some(observation), None).await?.0)
+    }
+
+    async fn run_subagent(
+        &self,
+        spec: &CommandSpec,
+        ro_shim_dir: &Path,
+        recorded_argv: &[String],
+        subagent: &crate::analyzers::SubagentSpec,
+    ) -> Result<(ProcessOutput, i64), SandboxError> {
+        let tmp_out = tempfile::tempdir().map_err(SandboxError::Io)?;
+        let obs = ObservationMount {
+            ro_shim_dir,
+            output_dir: tmp_out.path(),
+        };
+        let sup = SubagentSupervision {
+            recorded_tool: "llm-sub-agent",
+            recorded_argv,
+            llm_endpoint: std::sync::Arc::new(subagent.to_proxy_endpoint()),
+        };
+        let (out, inv_id) = self.execute(spec, Some(obs), Some(sup)).await?;
+        Ok((out.process, inv_id))
     }
 }
 
@@ -1383,15 +1452,17 @@ struct SpawnedSupervisor {
     _scratch_guard: Option<tempfile::TempDir>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_supervised<MakeErr, SpawnFn>(
     mode: SandboxMode,
     cgroups: &native::CgroupManager,
     spec: &CommandSpec,
     obs: Option<ObservationMount<'_>>,
+    subagent: Option<SubagentSupervision<'_>>,
     status_filename: &str,
     make_setup_err: MakeErr,
     spawn_fn: SpawnFn,
-) -> Result<ObservedProcessOutput, SandboxError>
+) -> Result<(ObservedProcessOutput, i64), SandboxError>
 where
     MakeErr: Fn(String, PathBuf) -> SandboxError,
     SpawnFn: FnOnce(PreparedExecution<'_>) -> Result<SpawnedSupervisor, SpawnFailure>,
@@ -1658,14 +1729,23 @@ where
     let relative_log = log_dir
         .strip_prefix(&workspace)
         .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
-    let mut argv = vec![spec.program.to_string_lossy().into_owned()];
-    argv.extend(spec.args.iter().cloned());
+    let (tool_name, argv) = match &subagent {
+        Some(sup) => (sup.recorded_tool.to_string(), sup.recorded_argv.to_vec()),
+        None => {
+            let mut v = vec![spec.program.to_string_lossy().into_owned()];
+            v.extend(spec.args.iter().cloned());
+            (spec.program.to_string_lossy().into_owned(), v)
+        }
+    };
+    let base_argv = argv.clone();
+    let llm_proxy_endpoint = subagent.map(|sup| sup.llm_endpoint);
+    let llm_for_digests = llm_proxy_endpoint.clone();
     let started_at = crate::clock::now_rfc3339().map_err(StoreError::from)?;
     let invocation_id = spec
         .store
         .begin_invocation(&ToolInvocation {
             package_id: spec.package_id.clone(),
-            tool: spec.program.to_string_lossy().into_owned(),
+            tool: tool_name,
             argv,
             env: env.clone(),
             tool_version: spec.tool_version.clone(),
@@ -1767,10 +1847,11 @@ where
                             return Err(make_setup_err(cause, stderr_path.clone()));
                         }
                     };
-                    proxy_task = Some(proxy::ProxyTask::spawn(
+                    proxy_task = Some(proxy::ProxyTask::spawn_with_llm(
                         listener,
                         policy.clone(),
                         log.clone(),
+                        llm_proxy_endpoint,
                     ));
                 }
                 let status = guard.child.wait().await.map_err(SandboxError::Io)?;
@@ -1838,6 +1919,18 @@ where
         Some(task) => task.await.unwrap_or_default(),
         None => Vec::new(),
     };
+    if let Some(ref llm_ep) = llm_for_digests
+        && let Some((prompt_sha, maybe_resp_sha)) = llm_ep.take_observed_digests()
+    {
+        let mut updated_argv = base_argv;
+        updated_argv.push(format!("--prompt-sha256={prompt_sha}"));
+        if let Some(resp_sha) = maybe_resp_sha {
+            updated_argv.push(format!("--response-sha256={resp_sha}"));
+        }
+        spec.store
+            .update_invocation_argv(invocation_id, &updated_argv)
+            .await?;
+    }
     let status_text = match &outcome {
         Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
         Ok(ProcessStatus::Signaled) => "signaled".into(),
@@ -1854,14 +1947,17 @@ where
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         )
         .await?;
-    Ok(ObservedProcessOutput {
-        process: ProcessOutput {
-            status: outcome?,
-            stdout_path,
-            stderr_path,
+    Ok((
+        ObservedProcessOutput {
+            process: ProcessOutput {
+                status: outcome?,
+                stdout_path,
+                stderr_path,
+            },
+            shim_log,
         },
-        shim_log,
-    })
+        invocation_id,
+    ))
 }
 
 #[cfg(test)]

@@ -153,6 +153,8 @@ struct DisplayEdge<'a> {
     predicate: &'a Predicate,
     confidence: Confidence,
     evidence: Vec<&'a Evidence>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    llm_only: bool,
 }
 
 #[derive(Serialize)]
@@ -170,6 +172,8 @@ struct WhyHop {
     kinds: BTreeSet<DependencyKind>,
     predicate: Predicate,
     qualified_predicate: Predicate,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    llm_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -360,6 +364,7 @@ fn render_with_config(
                 predicate: &edge.predicate,
                 confidence: edge.confidence,
                 evidence: evidence.into_iter().map(|(_, item)| item).collect(),
+                llm_only: edge.is_llm_only(),
             },
         ));
     }
@@ -445,9 +450,10 @@ fn render_text(view: &GraphView<'_>) -> String {
                 text
             }
         });
+        let llm_flag = if edge.llm_only { " [llm-only]" } else { "" };
         let _ = writeln!(
             output,
-            "  [{}] -> {} requirement={}:{:?} version={:?} kinds=[{}] predicate={} confidence={}",
+            "  [{}] -> {} requirement={}:{:?} version={:?} kinds=[{}] predicate={} confidence={}{llm_flag}",
             numbers[edge.from],
             destination,
             edge.requirement.kind.as_str(),
@@ -858,6 +864,7 @@ fn build_why_chain(
             kinds: edge.kinds.clone(),
             predicate: edge.predicate.clone(),
             qualified_predicate: qpred,
+            llm_only: edge.is_llm_only(),
         });
     }
 
@@ -1102,9 +1109,10 @@ fn render_why_text(view: &WhyView<'_>) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join(",");
+                let llm_flag = if hop.llm_only { " [llm-only]" } else { "" };
                 let _ = writeln!(
                     out,
-                    "    {} -> {dest} kinds=[{kinds}] predicate={}",
+                    "    {} -> {dest} kinds=[{kinds}] predicate={}{llm_flag}",
                     hop.from, hop.qualified_predicate
                 );
             }

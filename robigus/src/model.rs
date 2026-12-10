@@ -724,6 +724,8 @@ pub enum AnalyzerId {
     Go,
     /// Node.js packages (detected only in v1).
     Node,
+    /// Markerless or ecosystem-neutral root (for example documentation-assisted analysis).
+    Generic,
 }
 
 stored_names!(AnalyzerId {
@@ -732,6 +734,7 @@ stored_names!(AnalyzerId {
     Python => "python",
     Go => "go",
     Node => "node",
+    Generic => "generic",
 });
 
 impl AnalyzerId {
@@ -1182,6 +1185,21 @@ pub struct Edge {
     pub confidence: Confidence,
     /// Every record supporting the edge, merged without duplicates.
     pub evidence: Vec<Evidence>,
+}
+
+impl Edge {
+    /// True when this edge has at least one evidence item and every item comes
+    /// from [`EvidenceMethod::LlmSubAgent`] (spec §7.6).
+    ///
+    /// Edges relying solely on LLM-derived evidence are flagged in CLI and
+    /// integrity reports (`[llm-only]` / `llm_only`).
+    pub fn is_llm_only(&self) -> bool {
+        !self.evidence.is_empty()
+            && self
+                .evidence
+                .iter()
+                .all(|ev| ev.method == EvidenceMethod::LlmSubAgent)
+    }
 }
 
 /// The in-memory dependency graph (spec §5.4): a petgraph-backed graph for

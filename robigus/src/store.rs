@@ -288,6 +288,11 @@ pub struct IntegrityReport {
     pub cycles: Vec<Vec<PackageId>>,
     /// Informational: non-root packages with no incoming edge.
     pub orphans: Vec<PackageId>,
+    /// Informational: human-readable descriptions of persisted edges whose
+    /// sole evidence is [`crate::model::EvidenceMethod::LlmSubAgent`] (spec §7.6). Does not
+    /// fail [`IntegrityReport::is_ok`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_only_edges: Vec<String>,
 }
 
 impl IntegrityReport {
@@ -334,6 +339,7 @@ impl IntegrityReport {
 pub struct Store {
     conn: Arc<Mutex<rusqlite::Connection>>,
     observation_runs: Arc<std::sync::atomic::AtomicUsize>,
+    subagent_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The persisted columns describing a package's source (spec §11.2). The
@@ -658,6 +664,7 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             observation_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            subagent_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -671,6 +678,20 @@ impl Store {
         self.observation_runs
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 (cur < max_runs).then_some(cur + 1)
+            })
+            .is_ok()
+    }
+
+    /// Atomically claims one LLM sub-agent call slot if fewer than `max_calls`
+    /// slots have been claimed on this analysis store (WP-3.6).
+    // TODO(MSRV >= 1.99.1): replace `fetch_update` with `try_update` once the
+    // workspace MSRV moves to Rust 1.99.1 or later.
+    #[allow(deprecated)]
+    pub(crate) fn try_claim_subagent_call(&self, max_calls: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        self.subagent_calls
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < max_calls).then_some(cur + 1)
             })
             .is_ok()
     }
@@ -1183,6 +1204,29 @@ impl Store {
             if conn.execute(
                 "UPDATE tool_invocation SET exit_status = ?1, duration_ms = ?2 WHERE id = ?3",
                 params![status, duration, id],
+            )? == 0
+            {
+                return Err(StoreError::Corrupt(format!(
+                    "tool invocation {id} not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(join_error)?
+    }
+
+    /// Complete a previously recorded invocation and replace its recorded
+    /// `argv` (used by `llm-sub-agent` to attach scrubbed prompt/response
+    /// SHA-256 digests once the sandboxed run finishes).
+    pub async fn update_invocation_argv(&self, id: i64, argv: &[String]) -> Result<(), StoreError> {
+        let argv_json = serde_json::to_string(argv)?;
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = lock(&conn)?;
+            if conn.execute(
+                "UPDATE tool_invocation SET argv = ?1 WHERE id = ?2",
+                params![argv_json, id],
             )? == 0
             {
                 return Err(StoreError::Corrupt(format!(
@@ -2347,7 +2391,24 @@ fn run_checks(conn: &rusqlite::Connection) -> Result<IntegrityReport, StoreError
                 )
                 .unwrap_or_else(|_| "<unknown>".to_string());
             let requirement: String = row.get("requirement")?;
-            for record in evidence.unwrap_or_default() {
+            let req_kind_str: String = row.get("requirement_kind")?;
+            let evidence_vec = evidence.unwrap_or_default();
+            let is_llm_only = !evidence_vec.is_empty()
+                && evidence_vec
+                    .iter()
+                    .all(|ev| ev.method == crate::model::EvidenceMethod::LlmSubAgent);
+            if is_llm_only {
+                if req_kind_str == RequirementKind::Crate.as_str() {
+                    report.confidence_violations.push(format!(
+                        "edge from {from_name} requirement '{requirement}': llm_sub_agent cannot be sole evidence for crate"
+                    ));
+                } else {
+                    report.llm_only_edges.push(format!(
+                        "edge from {from_name} requirement '{req_kind_str}:{requirement}' relies solely on llm_sub_agent evidence"
+                    ));
+                }
+            }
+            for record in evidence_vec {
                 if record.violates_cap() {
                     report.confidence_violations.push(format!(
                         "edge from {from_name} requirement '{requirement}': {} confidence {} exceeds cap {}",

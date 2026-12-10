@@ -61,6 +61,7 @@ pub async fn run(
     let input = parse_source(&args.fetch, config)?;
     let configuration = config.analysis_configuration()?;
     let registries = config.registries_vec()?;
+    let subagent = config.subagent_spec()?;
     let network = if cli.offline {
         NetworkPolicy::Offline
     } else if config.network.allowlist.is_none()
@@ -95,6 +96,7 @@ pub async fn run(
         limits,
         fetch_options: config.fetch_options(),
         analyzer_limits,
+        subagent,
     };
 
     let report = analyze_with_report(input, options).await?;

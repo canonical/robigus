@@ -10,6 +10,7 @@
 pub mod cargo;
 pub mod cpp;
 pub mod observation;
+pub mod subagent;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -27,6 +28,15 @@ pub use observation::{
     BuildObservationReport, CROSS_CHECKED_OBSERVATION_CONFIDENCE, ObservedElf,
     ObservedPkgConfigCall, STANDALONE_OBSERVATION_CONFIDENCE, parse_elf_artifact,
     parse_pkg_config_invocation, soname_link_stem,
+};
+pub use subagent::{
+    AnchorConstruct, AnchorVerificationError, DEFAULT_DOC_SUBAGENT_CONFIDENCE,
+    DEFAULT_MAX_SUBAGENT_CALLS, DEFAULT_SUBAGENT_CONFIDENCE, DEFAULT_SUBAGENT_TIMEOUT,
+    MAX_ANCHOR_SPAN_LINES, MAX_CLAIM_IDENTIFIERS, MAX_DOC_SUBAGENT_CONFIDENCE, MAX_RESPONSE_CLAIMS,
+    MAX_SUBAGENT_CONFIDENCE, MAX_SUMMARY_CHARS, MIN_SUBAGENT_CONFIDENCE, MIN_VERBATIM_QUOTE_CHARS,
+    NoCodeReproductionError, SubagentClaim, SubagentEndpointPolicy, SubagentResponse, SubagentSpec,
+    assist_output, check_no_code_reproduction, fuzz_subagent_verifiers, parse_llm_response_payload,
+    scrub_prompt_text, verify_claim_anchor,
 };
 
 use crate::credentials::CredentialSource;

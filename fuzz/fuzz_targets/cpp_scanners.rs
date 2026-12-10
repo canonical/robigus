@@ -6,8 +6,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use robigus::analyzers::fuzz_cpp_parsers;
+use robigus::analyzers::{fuzz_cpp_parsers, fuzz_subagent_verifiers};
 
 fuzz_target!(|data: &[u8]| {
     fuzz_cpp_parsers(data);
+    fuzz_subagent_verifiers(data);
 });

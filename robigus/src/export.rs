@@ -162,11 +162,16 @@ pub fn dot(snapshot: &AnalysisSnapshot) -> Result<String, StoreError> {
             })?,
             None => graph.add_node(dot_label(&format!("unresolved requirement\n{requirement}"))),
         };
+        let llm_tag = if edge.is_llm_only() {
+            "\n[llm-only]"
+        } else {
+            ""
+        };
         graph.add_edge(
             from,
             to,
             dot_label(&format!(
-                "{requirement}\nkinds: {:?}\n{}\nconfidence: {}",
+                "{requirement}\nkinds: {:?}\n{}\nconfidence: {}{llm_tag}",
                 edge.kinds,
                 edge.predicate.canonical_text(),
                 edge.confidence

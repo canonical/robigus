@@ -67,7 +67,12 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 pub(crate) use policy::is_public;
 pub use policy::{Allowlist, DEFAULT_ALLOWLIST, HostName, ProxyPolicy};
-pub(crate) use server::{ProxyLog, check_listener, serve};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use server::serve;
+pub(crate) use server::{
+    LlmProxyEndpoint, ProxyLog, SubagentTokenCell, check_listener, serve_with_llm,
+};
 
 /// A running proxy for one execution. Dropping it aborts every connection;
 /// [`ProxyTask::finish`] lets connections in progress complete first.
@@ -78,16 +83,24 @@ pub(crate) struct ProxyTask {
 }
 
 impl ProxyTask {
-    /// Starts serving `listener` on the current runtime.
-    pub(crate) fn spawn(
+    /// Starts serving `listener` with an optional scoped [`LlmProxyEndpoint`]
+    /// for `llm-sub-agent` invocations (WP-3.6).
+    pub(crate) fn spawn_with_llm(
         listener: tokio::net::TcpListener,
         policy: std::sync::Arc<ProxyPolicy>,
         log: std::sync::Arc<ProxyLog>,
+        llm_endpoint: Option<std::sync::Arc<LlmProxyEndpoint>>,
     ) -> Self {
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         Self {
             shutdown: Some(shutdown),
-            handle: tokio::spawn(serve(listener, policy, log, receiver)),
+            handle: tokio::spawn(serve_with_llm(
+                listener,
+                policy,
+                log,
+                llm_endpoint,
+                receiver,
+            )),
         }
     }
 
