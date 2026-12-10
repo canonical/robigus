@@ -1028,6 +1028,9 @@ if (echo pwned > /robigus-shim/pkg-config) 2>/dev/null; then
   exit 99
 fi
 printf 'ROBIGUS_PC\037--libs\037forged_unnonced_mod\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\tcc\tFORGED-CC 0\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\trustc\tFORGED-RUSTC 0\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\tforged-tool\tFORGED 0\n' >&8 2>/dev/null || true
 printf '\377\000NOT_A_TAR_STREAM'
 ln -s /usr/bin/true /output/symlink_escape.so 2>/dev/null || true
 (sleep 10 &)
@@ -1062,6 +1065,24 @@ exit 0
         hostile_unresolved
             .iter()
             .any(|e| e.requirement.name == "legit_mod" && e.confidence.value() == 70)
+    );
+    // Toolchain records written by project code after the harness's build-start
+    // marker must never reach analysis metadata. `rustc` is a known tool the
+    // autotools arm never records, so only the marker check can reject it.
+    assert!(
+        !hostile_report
+            .analysis
+            .metadata
+            .toolchain
+            .get("rustc")
+            .is_some_and(|v| v.contains("FORGED")),
+        "post-build-start rustc record was trusted"
+    );
+    let hostile_toolchain = &hostile_report.analysis.metadata.toolchain;
+    assert!(
+        !hostile_toolchain.contains_key("forged-tool")
+            && hostile_toolchain.values().all(|v| !v.contains("FORGED")),
+        "forged ROBIGUS_TC records reached metadata: {hostile_toolchain:?}"
     );
 
     // 4. `max_observations = 0` skips observation cleanly with diagnostic, and

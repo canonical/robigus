@@ -20,9 +20,16 @@
 //!    a **read-only `nodev,nosuid` overlay** (enforced by `MS_RDONLY` and
 //!    Landlock), so untrusted build scripts cannot overwrite or replace the
 //!    shim.
-//! 3. Shim records are tagged with a per-invocation 128-bit random nonce and
-//!    written directly to a **write-only host kernel pipe (`fd 8`)** that cannot
-//!    be read, rewound, truncated, or unlinked from inside the sandbox.
+//! 3. Shim records are framed with a per-run 128-bit random nonce and written
+//!    directly to a **write-only host kernel pipe (`fd 8`)** that cannot be
+//!    read, rewound, truncated, or unlinked from inside the sandbox. The nonce
+//!    is **not** a secret from build code: the shim script that embeds it is
+//!    readable inside the sandbox and build processes inherit `fd 8`. That
+//!    grants nothing new, because build code can already run the shim with any
+//!    arguments, so observed `pkg-config` calls are treated as claims made by
+//!    the project itself. Toolchain versions (`ROBIGUS_TC`) are accepted only
+//!    from lines the harness writes before its `ROBIGUS_BUILD_START` marker, i.e. before
+//!    any project-controlled process exists, and only for known tool names.
 //! 4. After the build subshell exits, the harness sweeps `/proc/[0-9]*` with
 //!    `SIGKILL` to terminate any lingering background processes before copying
 //!    in-tree ELF outputs to `/output/.robigus-intree-elfs/`, and **all ELF
@@ -38,18 +45,22 @@
 //!    unless **both** the build exited `0` **and** an independent host-side
 //!    static method (`SourceScan`, `BuildScript`, `Manifest`, or `Lockfile`)
 //!    already declared a matching requirement on the same package, in which
-//!    case cross-validation elevates confidence to tier **L4 (`85`)**.
+//!    case cross-validation elevates confidence to tier **L4 (`85`)**. L4 means
+//!    the project's build behavior agrees with its own declarations; both come
+//!    from the same project, so it is not independent of a hostile project.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use goblin::elf::Elf;
 use goblin::elf::header::{ET_DYN, ET_EXEC};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::analyzers::cpp::is_valid_pkg_config_module;
@@ -106,7 +117,42 @@ const INVALID_ARG_PLACEHOLDER: &str = "__ROBIGUS_INVALID_ARG__";
 /// absent inside the sandbox runtime.
 const TOOL_MISSING_MARKER: &str = "robigus-observe-tool-missing:";
 
-static NONCE_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Line the harness writes to the shim pipe immediately before handing control
+/// to project-controlled build code. Only `ROBIGUS_TC` lines that precede the
+/// first marker are trusted; build code inherits `fd 8` and can write anything
+/// after it.
+const BUILD_START_MARKER: &str = "ROBIGUS_BUILD_START";
+
+/// Tool names the harness records with `ROBIGUS_TC`; other keys are dropped.
+const OBSERVED_TOOLCHAIN_KEYS: [&str; 7] = [
+    "cargo",
+    "cc",
+    "cmake",
+    "make",
+    "meson",
+    "pkg-config",
+    "rustc",
+];
+
+/// Linux `/dev/urandom` device number (`mem` major 1, minor 9). Checking it
+/// rejects look-alike nodes such as `/dev/zero` (1:5) in a broken chroot.
+const URANDOM_DEVICE: (u32, u32) = (1, 9);
+
+/// Maximum nonces derived from one fallback DRBG key ($2^{48}$); the key is
+/// never used past this bound and the counter cannot wrap.
+const MAX_DRBG_BLOCKS: u64 = 1_u64 << 48;
+
+/// Fallback DRBG key: 256 bits drawn from the OS CSPRNG, separately from any
+/// nonce, the first time OS entropy is available, and used only if every OS
+/// source later fails. Statics are never dropped, so the key is not zeroized
+/// and stays in process memory until exit.
+static DRBG_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+
+/// Per-process counter for nonces derived from [`DRBG_KEY`].
+static DRBG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A named entropy source used by [`fill_first_available`].
+type EntropySource<'a> = (&'a str, &'a dyn Fn(&mut [u8]) -> Result<(), String>);
 
 /// Fixed POSIX `/bin/sh` harness executed inside [`Sandbox::run_observed`].
 ///
@@ -125,6 +171,12 @@ shift 4
 
 ROBIGUS_HARNESS_PID="$$"
 export ROBIGUS_HARNESS_PID
+
+# Mark the point after which project-controlled code may write to fd 8; the
+# host trusts `ROBIGUS_TC` lines only before the first marker.
+build_start() {
+  printf '%s\n' ROBIGUS_BUILD_START >&8 2>/dev/null || true
+}
 
 # Keep the pre-build `/source` file list in shell memory (never in `/tmp`,
 # where untrusted build processes could edit it).
@@ -167,6 +219,7 @@ set +e
       [ -x /usr/bin/cmake ] || { echo "robigus-observe-tool-missing: /usr/bin/cmake is not installed" >&2; exit 126; }
       rec_ver cmake /usr/bin/cmake --version
       rec_cc_ver
+      build_start
       /usr/bin/cmake -S . -B /output/cmake-build -DCMAKE_BUILD_TYPE=Release &&
         /usr/bin/cmake --build /output/cmake-build --parallel 2
       ;;
@@ -174,12 +227,14 @@ set +e
       [ -x /usr/bin/meson ] || { echo "robigus-observe-tool-missing: /usr/bin/meson is not installed" >&2; exit 126; }
       rec_ver meson /usr/bin/meson --version
       rec_cc_ver
+      build_start
       /usr/bin/meson setup /output/meson-build . &&
         /usr/bin/meson compile -C /output/meson-build
       ;;
     autotools)
       rec_cc_ver
       rec_ver make /usr/bin/make --version
+      build_start
       if [ ! -f ./configure ]; then
         if [ -x /usr/bin/autoreconf ]; then
           /usr/bin/autoreconf -fi || exit $?
@@ -195,6 +250,7 @@ set +e
       [ -x /usr/bin/make ] || { echo "robigus-observe-tool-missing: /usr/bin/make is not installed" >&2; exit 126; }
       rec_ver make /usr/bin/make --version
       rec_cc_ver
+      build_start
       /usr/bin/make -j2
       ;;
     cargo)
@@ -212,6 +268,7 @@ set +e
             ;;
         esac
       done
+      build_start
       /usr/bin/cargo build "$@"
       ;;
     *)
@@ -307,7 +364,8 @@ pub struct BuildObservationReport {
     /// Tool versions (`cc`, `make`, `cmake`, `meson`, `pkg-config`, `cargo`,
     /// `rustc`) observed inside the sandbox.
     pub toolchain: BTreeMap<String, String>,
-    /// Authenticated `pkg-config` wrapper invocations read from the host pipe.
+    /// Nonce-framed `pkg-config` wrapper invocations read from the host pipe.
+    /// Build code can invoke the wrapper directly, so these are project claims.
     pub pkg_config_calls: Vec<ObservedPkgConfigCall>,
     /// Parsed `ET_EXEC` / `ET_DYN` ELF artifacts read from `/output` with
     /// `O_NOFOLLOW`.
@@ -862,7 +920,10 @@ async fn execute_sandboxed_observation(
         None => None,
     };
 
-    let nonce = generate_shim_nonce_hex();
+    let nonce = match generate_shim_nonce_hex() {
+        Ok(n) => n,
+        Err(reason) => return nonce_unavailable_outcome(mode_str, &reason),
+    };
     let (shim_dir, output_dir) = match prepare_host_observation_dirs(&nonce) {
         Ok(dirs) => dirs,
         Err(reason) => {
@@ -1085,20 +1146,166 @@ fn push_skipped_plan(
     output.plan.push(row);
 }
 
-fn generate_shim_nonce_hex() -> String {
-    let mut bytes = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut bytes).is_ok()
-    {
-        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+/// Generates a 128-bit (32-hex-char) shim nonce for one observation run.
+///
+/// Sources, in order:
+/// 1. **`getrandom(2)`**: the kernel CSPRNG via [`rustix::rand::getrandom`];
+///    needs no descriptor and no `/dev` mount.
+/// 2. **`/dev/urandom`**: opened `O_NOFOLLOW | O_CLOEXEC` and accepted only if
+///    `fstat` reports a character device numbered 1:9, so impostor nodes in a
+///    broken chroot (regular files, `/dev/zero`) are rejected.
+/// 3. **Fallback DRBG**: `SHA-256(key || domain || counter)` keyed by
+///    [`DRBG_KEY`]. The key is drawn from sources 1–2 on the first successful
+///    call, so this only helps if OS entropy worked earlier in the process.
+///
+/// Never uses clocks or PIDs. Returns `Err` naming every source's failure if no
+/// cryptographic source is available.
+fn generate_shim_nonce_hex() -> Result<String, String> {
+    let getrandom_source = |dest: &mut [u8]| fill_via_getrandom(dest);
+    let urandom_source =
+        |dest: &mut [u8]| fill_via_char_rng_device(Path::new("/dev/urandom"), URANDOM_DEVICE, dest);
+    let sources: [EntropySource<'_>; 2] = [
+        ("getrandom(2)", &getrandom_source),
+        ("/dev/urandom", &urandom_source),
+    ];
+    // The guarded value is a plain `Option<[u8; 32]>` that is never left
+    // half-written, so recovering from poisoning is sound.
+    let mut key = DRBG_KEY.lock().unwrap_or_else(PoisonError::into_inner);
+    generate_shim_nonce_with(&sources, &mut key, &DRBG_COUNTER)
+}
+
+fn generate_shim_nonce_with(
+    sources: &[EntropySource<'_>],
+    drbg_key: &mut Option<[u8; 32]>,
+    drbg_counter: &AtomicU64,
+) -> Result<String, String> {
+    let mut nonce = [0u8; 16];
+    match fill_first_available(sources, &mut nonce) {
+        Ok(()) => {
+            if drbg_key.is_none() {
+                // Draw the key separately so it never equals a published nonce.
+                let mut seed = [0u8; 32];
+                if fill_first_available(sources, &mut seed).is_ok() {
+                    *drbg_key = Some(seed);
+                }
+            }
+            Ok(encode_hex(&nonce))
+        }
+        Err(os_error) => {
+            let Some(key) = drbg_key.as_ref() else {
+                return Err(format!(
+                    "no cryptographic entropy source available ({os_error}); no fallback DRBG key was seeded"
+                ));
+            };
+            let counter = drbg_counter.fetch_add(1, Ordering::Relaxed);
+            if counter >= MAX_DRBG_BLOCKS {
+                return Err(format!(
+                    "no cryptographic entropy source available ({os_error}); fallback DRBG key exhausted"
+                ));
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(key);
+            hasher.update(b"robigus-shim-nonce-v1");
+            hasher.update(counter.to_le_bytes());
+            nonce.copy_from_slice(&hasher.finalize()[..16]);
+            Ok(encode_hex(&nonce))
+        }
     }
-    let seq = NONCE_FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{pid:08x}{seq:016x}{nanos:016x}")
+}
+
+/// Fills `dest` from the first source that succeeds. On total failure, the
+/// error lists every source with its reason, e.g.
+/// `getrandom(2): ...; /dev/urandom: ...`.
+fn fill_first_available(sources: &[EntropySource<'_>], dest: &mut [u8]) -> Result<(), String> {
+    let mut failures = Vec::with_capacity(sources.len());
+    for (name, fill) in sources {
+        match fill(dest) {
+            Ok(()) => return Ok(()),
+            Err(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    if failures.is_empty() {
+        return Err("no entropy sources configured".into());
+    }
+    Err(failures.join("; "))
+}
+
+#[cfg(target_os = "linux")]
+fn fill_via_getrandom(mut dest: &mut [u8]) -> Result<(), String> {
+    use rustix::rand::{GetRandomFlags, getrandom};
+    while !dest.is_empty() {
+        match getrandom(&mut *dest, GetRandomFlags::empty()) {
+            Ok(0) => return Err("getrandom(2) returned 0 bytes".into()),
+            Ok(n) => {
+                dest = &mut dest[n..];
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(format!("getrandom(2) failed: {err}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_via_getrandom(_dest: &mut [u8]) -> Result<(), String> {
+    Err("getrandom(2) requires Linux".into())
+}
+
+/// Reads `dest` from the character device at `path`, refusing anything that
+/// is not a character device numbered `expected` (`major`, `minor`).
+#[cfg(target_os = "linux")]
+fn fill_via_char_rng_device(
+    path: &Path,
+    expected: (u32, u32),
+    dest: &mut [u8],
+) -> Result<(), String> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, major, minor, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open failed: {e}"))?;
+    let stat = fstat(&fd).map_err(|e| format!("fstat failed: {e}"))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::CharacterDevice {
+        return Err("not a character device".into());
+    }
+    let actual = (major(stat.st_rdev), minor(stat.st_rdev));
+    if actual != expected {
+        return Err(format!(
+            "unexpected device {}:{} (expected {}:{})",
+            actual.0, actual.1, expected.0, expected.1
+        ));
+    }
+    std::fs::File::from(fd)
+        .read_exact(dest)
+        .map_err(|e| format!("read failed: {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_via_char_rng_device(
+    _path: &Path,
+    _expected: (u32, u32),
+    _dest: &mut [u8],
+) -> Result<(), String> {
+    Err("device number checks require Linux".into())
+}
+
+/// Skipped outcome for a run whose shim nonce could not be generated.
+fn nonce_unavailable_outcome(mode_str: &str, reason: &str) -> ObservationExecOutcome {
+    ObservationExecOutcome::Skipped(format!(
+        "{mode_str} build observation skipped (cannot generate shim nonce: {})",
+        bounded(reason)
+    ))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn prepare_host_observation_dirs(
@@ -1188,14 +1395,24 @@ pub(crate) fn parse_shim_pipe_records(
     let mut pkg_config_calls = Vec::new();
     let expected_prefix = format!("ROBIGUS_PC_{expected_nonce}");
     let text = String::from_utf8_lossy(shim_log);
+    // Lines before the first marker come only from the harness; everything
+    // after it may have been written by project build code holding `fd 8`.
+    let mut build_started = false;
 
     for line in text.lines() {
+        if line == BUILD_START_MARKER {
+            build_started = true;
+            continue;
+        }
         if let Some(tc_rest) = line.strip_prefix("ROBIGUS_TC\t") {
+            if build_started {
+                continue;
+            }
             if let Some((k, v)) = tc_rest.split_once('\t') {
                 let key = k.trim();
                 let val = bounded(v.trim());
-                if !key.is_empty() && !val.is_empty() {
-                    toolchain.insert(key.to_string(), val);
+                if OBSERVED_TOOLCHAIN_KEYS.contains(&key) && !val.is_empty() {
+                    toolchain.entry(key.to_string()).or_insert(val);
                 }
             }
             continue;
@@ -2101,13 +2318,14 @@ mod tests {
     }
 
     #[test]
-    fn shim_pipe_rejects_forged_nonces_and_preserves_invalid_arg_alignment() {
+    fn shim_pipe_ignores_unframed_records_and_preserves_invalid_arg_alignment() {
         let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let raw = format!(
-            "ROBIGUS_PC\x1f--libs\x1fforged_no_nonce\n\
-             ROBIGUS_PC_wrongnonce\x1f--libs\x1fforged_wrong_nonce\n\
-             ROBIGUS_PC_{nonce}\x1f--libs\x1fzlib\x1f>=\x1f{INVALID_ARG_PLACEHOLDER}\x1fopenssl\n\
-             ROBIGUS_TC\tcc\tgcc 15.0\n"
+            "ROBIGUS_TC\tcc\tgcc 15.0\n\
+             {BUILD_START_MARKER}\n\
+             ROBIGUS_PC\x1f--libs\x1fno_nonce\n\
+             ROBIGUS_PC_wrongnonce\x1f--libs\x1fwrong_nonce\n\
+             ROBIGUS_PC_{nonce}\x1f--libs\x1fzlib\x1f>=\x1f{INVALID_ARG_PLACEHOLDER}\x1fopenssl\n"
         );
         let (tc, calls) = parse_shim_pipe_records(raw.as_bytes(), nonce);
         assert_eq!(tc.get("cc").map(String::as_str), Some("gcc 15.0"));
@@ -2298,5 +2516,266 @@ mod tests {
         let collected = collect_elfs_nofollow(tmp.path()).unwrap();
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].path, PathBuf::from("target/debug/app"));
+    }
+
+    /// Regression: build code inherits `fd 8` and can read the nonce from the
+    /// shim script, so it must not be able to inject or overwrite toolchain
+    /// versions recorded in analysis metadata.
+    #[test]
+    fn shim_pipe_rejects_toolchain_records_written_after_build_start_or_with_unknown_tools() {
+        let nonce = "00112233445566778899aabbccddeeff";
+        let raw = format!(
+            "ROBIGUS_TC\tcc\tgcc 15.0\n\
+             ROBIGUS_TC\tevil-tool\tinjected 1.0\n\
+             ROBIGUS_TC\tcc\tsecond harness line loses\n\
+             {BUILD_START_MARKER}\n\
+             ROBIGUS_TC\tcc\tforged 99\n\
+             ROBIGUS_TC\trustc\tforged 99\n\
+             {BUILD_START_MARKER}\n\
+             ROBIGUS_TC\tmake\tforged 99\n\
+             ROBIGUS_PC_{nonce}\x1f--exists\x1fzlib\n"
+        );
+        let (tc, calls) = parse_shim_pipe_records(raw.as_bytes(), nonce);
+        assert_eq!(
+            tc,
+            BTreeMap::from([("cc".to_string(), "gcc 15.0".to_string())]),
+            "only pre-build harness records for known tools may be trusted"
+        );
+        // Framed pkg-config records after the marker are still collected.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].modules, vec![("zlib".into(), None)]);
+
+        // Without any marker (e.g. the harness exited early) nothing after
+        // the pre-build lines exists, so harness records are still accepted.
+        let (tc_no_marker, _) = parse_shim_pipe_records(b"ROBIGUS_TC\tmake\tGNU Make 4.4\n", nonce);
+        assert_eq!(
+            tc_no_marker.get("make").map(String::as_str),
+            Some("GNU Make 4.4")
+        );
+    }
+
+    /// Regression: every build mode in the harness must emit the build-start
+    /// marker after its last `rec_ver` and before running project code;
+    /// otherwise forged toolchain lines would be trusted.
+    #[test]
+    fn harness_emits_build_start_marker_before_every_build_command() {
+        assert!(OBSERVATION_HARNESS.contains(BUILD_START_MARKER));
+        // Top-level `case "$mode"` labels in harness order; each arm runs up
+        // to the next label. Labels are matched at their 4-space indent so
+        // `make)` does not match inside `cmake)`.
+        let arms = [
+            ("\n    cmake)", "/usr/bin/cmake -S"),
+            ("\n    meson)", "/usr/bin/meson setup"),
+            ("\n    autotools)", "/bin/sh ./configure"),
+            ("\n    make)", "/usr/bin/make -j2"),
+            ("\n    cargo)", "/usr/bin/cargo build"),
+            ("\n    *)", ""),
+        ];
+        let offsets: Vec<usize> = arms
+            .iter()
+            .map(|(label, _)| OBSERVATION_HARNESS.find(label).expect(label))
+            .collect();
+        assert!(offsets.is_sorted(), "arm labels out of harness order");
+        for (i, (mode, first_build_cmd)) in arms[..arms.len() - 1].iter().enumerate() {
+            let body = &OBSERVATION_HARNESS[offsets[i]..offsets[i + 1]];
+            let marker = body
+                .find("build_start")
+                .unwrap_or_else(|| panic!("{mode} arm lacks build_start"));
+            let cmd = body
+                .find(first_build_cmd)
+                .unwrap_or_else(|| panic!("{mode} arm lacks {first_build_cmd}"));
+            assert!(marker < cmd, "{mode}: build_start must precede build");
+            if let Some(last_rec) = body.rfind("rec_") {
+                assert!(last_rec < marker, "{mode}: rec_ver after build_start");
+            }
+        }
+    }
+
+    fn ok_source(byte: u8) -> impl Fn(&mut [u8]) -> Result<(), String> {
+        move |dest: &mut [u8]| {
+            dest.fill(byte);
+            Ok(())
+        }
+    }
+
+    fn failing_source(reason: &'static str) -> impl Fn(&mut [u8]) -> Result<(), String> {
+        move |_: &mut [u8]| Err(reason.to_string())
+    }
+
+    /// Regression: the fallback order must try each source in turn and the
+    /// error must name every failed source with its reason (not a fixed
+    /// string that hides the errno).
+    #[test]
+    fn entropy_sources_are_tried_in_order_and_failures_keep_every_reason() {
+        let fail_a = failing_source("EPERM");
+        let fail_b = failing_source("not a character device");
+        let ok_c = ok_source(0xc3);
+        let tried = std::cell::RefCell::new(Vec::new());
+        let spy_ok = |dest: &mut [u8]| {
+            tried.borrow_mut().push("spy");
+            dest.fill(0xee);
+            Ok(())
+        };
+
+        let mut buf = [0u8; 4];
+        fill_first_available(&[("a", &fail_a), ("c", &ok_c), ("spy", &spy_ok)], &mut buf).unwrap();
+        assert_eq!(buf, [0xc3; 4]);
+        assert!(tried.borrow().is_empty(), "later sources must not run");
+
+        let err = fill_first_available(
+            &[("getrandom(2)", &fail_a), ("/dev/urandom", &fail_b)],
+            &mut buf,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "getrandom(2): EPERM; /dev/urandom: not a character device"
+        );
+        assert!(fill_first_available(&[], &mut buf).is_err());
+    }
+
+    /// Regression: the DRBG key is seeded from a separate draw, the fallback
+    /// is used only after OS sources fail, its exhaustion is reported
+    /// accurately, and without a key generation fails closed.
+    #[test]
+    fn nonce_fallback_drbg_is_seeded_separately_and_fails_closed() {
+        let draws = std::cell::Cell::new(0u8);
+        let counting_ok = |dest: &mut [u8]| {
+            draws.set(draws.get() + 1);
+            dest.fill(draws.get());
+            Ok(())
+        };
+        let fail = failing_source("EPERM");
+        let counter = AtomicU64::new(0);
+        let mut key = None;
+
+        // 1. OS entropy works: nonce comes from the first draw, key from a second.
+        let n0 = generate_shim_nonce_with(&[("os", &counting_ok)], &mut key, &counter).unwrap();
+        assert_eq!(n0, "01".repeat(16));
+        assert_eq!(key, Some([0x02; 32]));
+        assert_eq!(draws.get(), 2);
+        // An existing key is not redrawn.
+        generate_shim_nonce_with(&[("os", &counting_ok)], &mut key, &counter).unwrap();
+        assert_eq!(draws.get(), 3);
+        assert_eq!(key, Some([0x02; 32]));
+
+        // 2. OS entropy fails later: distinct DRBG nonces, never the key bytes.
+        let d1 = generate_shim_nonce_with(&[("os", &fail)], &mut key, &counter).unwrap();
+        let d2 = generate_shim_nonce_with(&[("os", &fail)], &mut key, &counter).unwrap();
+        assert_eq!(d1.len(), 32);
+        assert!(d1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(d1, d2);
+        assert_ne!(d1, "02".repeat(16));
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+
+        // 3. Exhausted counter: reported as such, with the OS reasons.
+        let spent = AtomicU64::new(MAX_DRBG_BLOCKS);
+        let err = generate_shim_nonce_with(&[("os", &fail)], &mut key, &spent).unwrap_err();
+        assert!(err.contains("fallback DRBG key exhausted"), "{err}");
+        assert!(err.contains("os: EPERM"), "{err}");
+
+        // 4. No key ever seeded: fail closed, never a clock/PID fallback.
+        let mut no_key = None;
+        let err = generate_shim_nonce_with(&[("os", &fail)], &mut no_key, &counter).unwrap_err();
+        assert!(err.contains("no fallback DRBG key was seeded"), "{err}");
+        assert!(err.contains("os: EPERM"), "{err}");
+        assert!(no_key.is_none());
+    }
+
+    /// Regression: impostor RNG nodes in a broken chroot must be rejected,
+    /// including a real character device with the wrong number (`/dev/zero`,
+    /// which would yield an all-zero nonce).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn char_rng_device_requires_exact_device_number_and_rejects_impostors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut buf = [0u8; 16];
+
+        let regular = tmp.path().join("urandom");
+        std::fs::write(&regular, [0x42_u8; 64]).unwrap();
+        let err = fill_via_char_rng_device(&regular, URANDOM_DEVICE, &mut buf).unwrap_err();
+        assert!(err.contains("not a character device"), "{err}");
+
+        let link = tmp.path().join("urandom-link");
+        std::os::unix::fs::symlink("/dev/urandom", &link).unwrap();
+        let err = fill_via_char_rng_device(&link, URANDOM_DEVICE, &mut buf).unwrap_err();
+        assert!(err.contains("open failed"), "{err}");
+
+        let missing = tmp.path().join("absent");
+        assert!(fill_via_char_rng_device(&missing, URANDOM_DEVICE, &mut buf).is_err());
+
+        if Path::new("/dev/zero").exists() {
+            let err = fill_via_char_rng_device(Path::new("/dev/zero"), URANDOM_DEVICE, &mut buf)
+                .unwrap_err();
+            assert!(err.contains("unexpected device 1:5"), "{err}");
+            assert_eq!(buf, [0u8; 16], "impostor device must not fill the buffer");
+        }
+        if Path::new("/dev/urandom").exists() {
+            fill_via_char_rng_device(Path::new("/dev/urandom"), URANDOM_DEVICE, &mut buf)
+                .expect("/dev/urandom is 1:9");
+            assert_ne!(buf, [0u8; 16]);
+        }
+    }
+
+    /// Regression: a nonce failure must surface as a `Skipped` plan row and a
+    /// diagnostic carrying the underlying reasons, without failing the node.
+    #[test]
+    fn nonce_failure_records_skipped_plan_row_with_reason() {
+        let pkg = demo_pkg_id();
+        let mut output = AnalyzerOutput::default();
+        let reason = "no cryptographic entropy source available (getrandom(2): EPERM; /dev/urandom: open failed: ENOENT); no fallback DRBG key was seeded";
+        finalize_single_pkg_observation(
+            &pkg,
+            AnalyzerId::Cpp,
+            Some(BuildSystem::Make),
+            Path::new("sub"),
+            "make",
+            nonce_unavailable_outcome("make", reason),
+            &mut output,
+        );
+        assert_eq!(output.plan.len(), 1);
+        let row = &output.plan[0];
+        assert_eq!(row.status, PlanStatus::Skipped);
+        assert_eq!(row.strategy, AnalysisStrategy::BuildObservation);
+        let detail = row.detail.as_deref().unwrap();
+        assert!(detail.starts_with("make build observation skipped (cannot generate shim nonce:"));
+        assert!(detail.contains("getrandom(2): EPERM"), "{detail}");
+        assert!(
+            detail.contains("/dev/urandom: open failed: ENOENT"),
+            "{detail}"
+        );
+        assert_eq!(output.diagnostics.len(), 1);
+        assert_eq!(output.diagnostics[0].message, *detail);
+        assert!(output.edges.is_empty());
+    }
+
+    #[test]
+    fn shim_nonce_uses_getrandom_and_produces_distinct_hex_nonces() {
+        // 1. Primary Linux `getrandom(2)` syscall fills distinct 128-bit buffers
+        //    directly without opening `/dev` descriptors.
+        #[cfg(target_os = "linux")]
+        {
+            let mut b1 = [0u8; 16];
+            let mut b2 = [0u8; 16];
+            fill_via_getrandom(&mut b1).expect("getrandom(2) must succeed on Linux");
+            fill_via_getrandom(&mut b2).expect("getrandom(2) must succeed on Linux");
+            assert_ne!(b1, [0u8; 16]);
+            assert_ne!(b1, b2);
+        }
+
+        // 2. End-to-end generation yields distinct 128-bit (32-hex-char) nonces
+        //    and seeds the fallback DRBG key as a side effect.
+        let n1 = generate_shim_nonce_hex().expect("OS CSPRNG nonce");
+        let n2 = generate_shim_nonce_hex().expect("OS CSPRNG nonce");
+        assert_eq!(n1.len(), 32);
+        assert_eq!(n2.len(), 32);
+        assert!(n1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(n1, n2);
+        assert!(
+            DRBG_KEY
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
     }
 }
