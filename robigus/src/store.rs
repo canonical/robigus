@@ -293,6 +293,11 @@ pub struct IntegrityReport {
     /// fail [`IntegrityReport::is_ok`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub llm_only_edges: Vec<String>,
+    /// Informational: persisted [`crate::AnalysisStrategy::Validation`] plan
+    /// rows reporting cross-method disagreements (WP-3.7). Does not fail
+    /// [`IntegrityReport::is_ok`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_disagreements: Vec<String>,
 }
 
 impl IntegrityReport {
@@ -2487,6 +2492,28 @@ fn run_checks(conn: &rusqlite::Connection) -> Result<IntegrityReport, StoreError
             if let Some(kind) = RequirementKind::parse(&kind_text) {
                 report.unresolved_requirements.insert(kind, count as usize);
             }
+        }
+    }
+
+    // Informational: persisted `Validation` strategy rows recording disagreements.
+    {
+        let mut statement = conn.prepare(
+            "SELECT COALESCE(p.name, ap.root_path, '<root>'), ap.analyzer, ap.detail
+             FROM analysis_plan ap
+             LEFT JOIN package p ON p.id = ap.package_id
+             WHERE ap.strategy = 'validation'
+               AND ap.detail IS NOT NULL
+               AND ap.detail LIKE 'validation found %'
+             ORDER BY ap.id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let subject_name: String = row.get(0)?;
+            let analyzer: String = row.get(1)?;
+            let detail: String = row.get(2)?;
+            report
+                .validation_disagreements
+                .push(format!("{subject_name} ({analyzer}): {detail}"));
         }
     }
 

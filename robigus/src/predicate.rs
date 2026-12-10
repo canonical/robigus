@@ -1116,7 +1116,7 @@ fn rust_target_arch(arch: Architecture) -> &'static str {
 }
 
 /// The Rust target triple Ubuntu builds each architecture for.
-fn rust_target_triple(arch: Architecture) -> &'static str {
+pub(crate) fn rust_target_triple(arch: Architecture) -> &'static str {
     match arch {
         Architecture::Amd64 | Architecture::Amd64v3 => "x86_64-unknown-linux-gnu",
         Architecture::Arm64 => "aarch64-unknown-linux-gnu",

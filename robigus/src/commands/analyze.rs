@@ -10,7 +10,8 @@ use crate::cli::{Cli, CliError, Config};
 use crate::commands::fetch::{FetchArgs, parse_source};
 use robigus::fetch::Cache;
 use robigus::{
-    AnalysisOptions, ExpansionReport, IncompleteError, NetworkPolicy, analyze_with_report,
+    AnalysisOptions, ExpansionReport, IncompleteError, NetworkPolicy, ValidationFinding,
+    analyze_with_report,
 };
 
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -32,6 +33,12 @@ pub struct AnalyzeArgs {
     /// sandbox to observe `pkg-config` calls and ELF `NEEDED` entries (WP-3.4).
     #[arg(long)]
     pub observe_build: bool,
+
+    /// Cross-validate discovered edge sets with secondary methods (`cargo metadata`
+    /// vs. `toml_edit`, `cargo metadata --filter-platform <triple>` vs.
+    /// unfiltered predicate evaluation, and C/C++ manifest vs. observed; WP-3.7).
+    #[arg(long)]
+    pub validate: bool,
 }
 
 #[derive(Serialize)]
@@ -49,6 +56,8 @@ struct AnalyzeJsonSummary<'a> {
     edge_count: usize,
     unresolved_count: usize,
     cycle_count: usize,
+    #[serde(skip_serializing_if = "<[ValidationFinding]>::is_empty")]
+    validation_findings: &'a [ValidationFinding],
 }
 
 pub async fn run(
@@ -78,6 +87,9 @@ pub async fn run(
     let mut analyzer_limits = config.analyzer_limits();
     if args.observe_build {
         analyzer_limits.observe_build = true;
+    }
+    if args.validate {
+        analyzer_limits.validate = true;
     }
     if analyzer_limits.observe_build && !cli.offline {
         eprintln!(
@@ -136,6 +148,7 @@ fn render_summary(report: &ExpansionReport, json: bool) -> Result<String, CliErr
             edge_count,
             unresolved_count,
             cycle_count,
+            validation_findings: &report.validation_findings,
         };
         let encoded = serde_json::to_string_pretty(&doc)
             .map_err(|error| CliError::Analysis(format!("cannot serialize output: {error}")))?;
@@ -156,5 +169,15 @@ fn render_summary(report: &ExpansionReport, json: bool) -> Result<String, CliErr
         out,
         "graph: {node_count} nodes, {edge_count} resolved edges, {unresolved_count} unresolved requirements, {cycle_count} cycles"
     );
+    if !report.validation_findings.is_empty() {
+        let _ = writeln!(
+            out,
+            "validation_disagreements: {}",
+            report.validation_findings.len()
+        );
+        for finding in &report.validation_findings {
+            let _ = writeln!(out, "  - {finding}");
+        }
+    }
     Ok(out)
 }

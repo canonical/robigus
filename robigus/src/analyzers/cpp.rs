@@ -370,6 +370,7 @@ async fn analyze_impl(
         &mut output,
     )
     .await;
+    crate::analyzers::validation::validate_cpp_packages(&pkg_dirs_and_systems, ctx, &mut output);
     output.normalize();
     Ok(output)
 }

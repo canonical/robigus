@@ -551,7 +551,7 @@ pub(super) enum CargoCredProviderStyle {
 /// All in-tree manifests loaded for one Cargo analysis root, plus `.cargo`
 /// registry mappings found in the tree.
 #[derive(Debug, Clone)]
-pub(super) struct WorkspaceManifests {
+pub(crate) struct WorkspaceManifests {
     /// Canonical host path of `ctx.source.tree`.
     pub(super) canonical_tree_root: PathBuf,
     /// Tree-relative Cargo root directory (`ctx.root` normalized).
@@ -819,6 +819,27 @@ impl WorkspaceManifests {
         })
     }
 
+    /// Expected `(from_pkg_id, crate_name) -> target_pkg_id` map for in-tree
+    /// `path = "…"` declarations parsed directly from `Cargo.toml` via
+    /// `toml_edit` (used by WP-3.7 cross-validation to detect `.cargo/config.toml`
+    /// `paths` or `[patch]` overrides).
+    pub(crate) fn expected_in_tree_path_targets(&self) -> BTreeMap<(PackageId, String), PackageId> {
+        let mut out = BTreeMap::new();
+        for pkg in self.packages.values() {
+            for decl in &pkg.declarations {
+                if let Some(ref target_dir) = decl.in_tree_path
+                    && let Some(target_pkg) = self.packages.get(target_dir)
+                {
+                    out.insert(
+                        (pkg.id.clone(), decl.crate_name.clone()),
+                        target_pkg.id.clone(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
     /// Names of registries referenced by any in-tree declaration — through
     /// `registry = "name"` or an inline `registry-index = "url"` — that are
     /// configured with credentials in `registries` (or mapped to an
@@ -895,7 +916,7 @@ impl WorkspaceManifests {
 /// `--offline` and when `cargo metadata` cannot run). Blocking: reads and scans
 /// `build.rs` files on disk, so callers in async contexts should invoke it
 /// inside `tokio::task::spawn_blocking`.
-pub(super) fn build_offline_output(
+pub(crate) fn build_offline_output(
     registries: &[RegistrySpec],
     limits: &AnalyzerLimits,
     manifests: &WorkspaceManifests,

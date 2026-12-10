@@ -11,6 +11,7 @@ pub mod cargo;
 pub mod cpp;
 pub mod observation;
 pub mod subagent;
+pub mod validation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -37,6 +38,10 @@ pub use subagent::{
     NoCodeReproductionError, SubagentClaim, SubagentEndpointPolicy, SubagentResponse, SubagentSpec,
     assist_output, check_no_code_reproduction, fuzz_subagent_verifiers, parse_llm_response_payload,
     scrub_prompt_text, verify_claim_anchor,
+};
+pub use validation::{
+    DEFAULT_MAX_VALIDATION_PLATFORMS, ValidationCheckKind, ValidationDisagreementKind,
+    ValidationFinding, ValidationReport, diff_node_edge_sets,
 };
 
 use crate::credentials::CredentialSource;
@@ -80,6 +85,15 @@ pub struct AnalyzerLimits {
     /// Maximum number of sandboxed build-observation executions across one
     /// analysis (default: 16).
     pub max_observations: usize,
+    /// When `true`, runs cross-method validation (`cargo metadata` vs.
+    /// `toml_edit`, `cargo metadata --filter-platform <triple>` vs. unfiltered
+    /// [`crate::Evaluator`], and C/C++ static vs. observed/tool checks),
+    /// recording disagreements in `analysis_plan` and reports (spec §7.6, §8.1;
+    /// WP-3.7; default: `false`).
+    pub validate: bool,
+    /// Maximum number of `--filter-platform <triple>` `cargo metadata` runs per
+    /// Cargo root when `validate` is enabled (default: 2).
+    pub max_validation_platforms: usize,
 }
 
 impl Default for AnalyzerLimits {
@@ -93,6 +107,8 @@ impl Default for AnalyzerLimits {
             observe_build: false,
             observation_timeout: Duration::from_secs(120),
             max_observations: 16,
+            validate: false,
+            max_validation_platforms: DEFAULT_MAX_VALIDATION_PLATFORMS,
         }
     }
 }
@@ -260,6 +276,10 @@ pub struct AnalyzerOutput {
     pub network_mode: NetworkMode,
     /// Problems that did not stop the analysis.
     pub diagnostics: Vec<AnalyzerDiagnostic>,
+    /// Cross-method validation disagreements discovered when
+    /// [`AnalyzerLimits::validate`] is enabled (WP-3.7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_findings: Vec<ValidationFinding>,
 }
 
 impl AnalyzerOutput {
@@ -300,6 +320,8 @@ impl AnalyzerOutput {
         self.expansions.dedup();
         self.diagnostics.sort();
         self.diagnostics.dedup();
+        self.validation_findings.sort();
+        self.validation_findings.dedup();
     }
 
     /// The output as an in-memory graph.

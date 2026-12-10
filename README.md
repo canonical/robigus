@@ -9,7 +9,7 @@ This repository is a Cargo workspace with two crates:
 
 | Crate | What it is | Status |
 |---|---|---|
-| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestones M1 and M2 are implemented, along with M3's C/C++ static + `pkg-config` analyzer, native (`Landlock` + `seccomp` + namespaces) sandbox, and sandboxed build observation (`--observe-build`); LLM sub-agents and cross-validation remain in M3. |
+| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 implemented across Milestones M1, M2, and M3: acquisition, SQLite graph store, `bubblewrap` and native (`Landlock` + `seccomp` + namespaces) sandboxes, allowlist proxy, Rust/Cargo and C/C++ analysis, sandboxed build observation (`--observe-build`), opt-in anchor-verified LLM sub-agents (`[subagent]`), and cross-method validation (`--validate`). |
 | [`rapt`](rapt/) | Library and `rapt` CLI for querying the Ubuntu archive: package and source records, dependencies, reverse dependencies, `madison`-style version tables. | Usable; robigus will use it for Ubuntu archive mapping in Phase 2. |
 
 The two crates are independent today. robigus answers *"what does this project depend on?"*; rapt answers *"what does Ubuntu already provide?"*. Phase 2 joins them to decide which dependencies the archive satisfies and which must be packaged.
@@ -28,7 +28,7 @@ flowchart TD
 
 robigus analyzes a target software project, discovers and expands its full transitive dependency graph, and persists that graph so it can later be mapped onto the Ubuntu archive. The normative specification is [`robigus/AGENTS.md`](robigus/AGENTS.md); progress is tracked in [`robigus/plans/phase_1_plan.md`](robigus/plans/phase_1_plan.md).
 
-### What is implemented (Milestones M1, M2, and M3 in progress)
+### What is implemented (Phase 1 — Milestones M1, M2, and M3)
 
 - **Acquisition** (`fetch`): git repositories (pinned commits, recursive submodules), source tarballs (gzip, xz, zstd), local paths, and published crates from crates.io or any compatible sparse registry, stored in a content-addressed cache. Crates are verified against the registry index checksum. Extraction is hardened against path traversal, escaping links, device nodes, setuid entries, and decompression bombs. Downloads follow at most 5 redirects and never downgrade from HTTPS to HTTP.
 - **Registry authentication** (`credentials`): private registries that require a token are supported through an environment variable, a Cargo-protocol credential process, or a `0600` token file. robigus never stores tokens or reads Cargo's credentials; tokens go only to their registry's hosts over HTTPS and never appear in logs, errors or records (see `robigus/SECURITY.md`).
@@ -42,8 +42,8 @@ robigus analyzes a target software project, discovers and expands its full trans
 - **Allowlist proxy** (`sandbox::proxy`): sandboxed commands that need the network reach it only through an allowlisting forward proxy. It enforces the host allowlist, `Host`/`CONNECT`/TLS SNI agreement and public-only upstream addresses, relays TLS without interception, and logs every request.
 - **Rust/Cargo analysis & expansion** (`analyzers::cargo`, `expand`, `analyze`): sandboxed `cargo metadata` behind the allowlist proxy (with offline `toml_edit` fallback), `Cargo.lock` v1–v4 checksum/commit verification, static `build.rs` scanning, concurrent `BTreeSet` expansion (`--jobs`), Tarjan SCC cycle completion, depth/node/time limits, resumable runs, and `print --why` feature provenance.
 - **C/C++ analysis & build observation** (`analyzers::cpp`, `analyzers::observation`): static CMake, Meson, Autotools, and Make dependency extraction, `#include <...>` header scanning, sandboxed `pkg-config` version verification, and opt-in sandboxed build observation (`--observe-build` / `[observation] enabled = true`) that executes `configure`/`cmake`/`meson setup`/`make`/`cargo build`, captures `pkg-config` calls via a `PATH`-shimmed wrapper, parses ELF `DT_NEEDED` entries with `goblin`, and elevates static-corroborated findings to L4 confidence.
-
-Not yet implemented: LLM-assisted analysis (`WP-3.6`) and cross-method validation (`WP-3.7`).
+- **LLM-assisted documentation analysis** (`analyzers::subagent`): opt-in (`[subagent] enabled = true`, explicit `[network]` allowlist), sandboxed Python `-I` sub-agent with host-only API key injection, construct/AST and exact word-boundary anchor verification, no-code-reproduction enforcement, L1/L3 confidence caps, non-sole-evidence enforcement for Cargo crates, and `[llm-only]` report flagging.
+- **Cross-method validation** (`analyzers::validation`): opt-in (`--validate` / `[validation] enabled = true`) secondary re-analysis diffing `cargo metadata` against `toml_edit`, `cargo metadata --filter-platform <triple>` against unfiltered `Evaluator` predicate evaluation, and static C/C++ manifests against observed/tool outputs, persisting disagreements in `analysis_plan` and surfacing them in `analyze` and `check` reports.
 
 ### `tsp-analyzer` quickstart
 
@@ -62,6 +62,7 @@ tsp-analyzer --offline fetch crate:serde@1.0.219 --sha256 <CHECKSUM>  # cached, 
 
 # Analyze a project (persisting/resuming into a one-analysis-per-DB SQLite file).
 tsp-analyzer --db analysis.db analyze ./path/to/project
+tsp-analyzer --db analysis.db analyze --observe-build --validate ./path/to/project
 tsp-analyzer --db analysis.db --offline analyze ./path/to/project
 
 # Inspect, validate, query provenance, and export an analysis database.

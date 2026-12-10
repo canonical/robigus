@@ -691,10 +691,12 @@ Acceptance: every §7.6 rule has a passing test.
 
 Tasks:
 
-- [ ] Re-analyze a node with a second method; diff the edge sets; record disagreements as findings (plan `detail` + report).
-- [ ] Cross-checks: `cargo metadata` vs `toml_edit`; `cargo metadata --filter-platform <triple>` vs unfiltered evaluation for target-specific deps.
+- [x] Re-analyze a node with a second method; diff the edge sets; record disagreements as findings (plan `detail` + report).
+- [x] Cross-checks: `cargo metadata` vs `toml_edit`; `cargo metadata --filter-platform <triple>` vs unfiltered evaluation for target-specific deps.
 
 Tests: fixture with a known divergence between methods.
+
+**Status: met locally.** Implemented in `robigus/src/analyzers/validation.rs` and wired into `CargoAnalyzer`, `CppAnalyzer`, `AnalyzerLimits::{validate, max_validation_platforms}`, `AnalyzerOutput::validation_findings`, `ExpansionReport::validation_findings`, `Store::check` (`IntegrityReport::validation_disagreements`), `tsp-analyzer analyze --validate`, `[validation]` in `config.toml`, and `tsp-analyzer check`. Provides general two-method edge-set diffing (`diff_node_edge_sets`), cross-checks unfiltered `cargo metadata` against `toml_edit` (catching `.cargo/config.toml` `paths` / `[patch]` target overrides and declaration mismatches), runs sandboxed `cargo metadata --filter-platform=<triple>` for representative Ubuntu target triples against unfiltered `Evaluator` evaluation (catching `rustc`-intrinsic `cfg(...)` atoms such as `target_has_atomic`), and cross-checks static C/C++ `PkgConfig` declarations against sandbox `pkg-config` / build-observation outputs. Verified against `tests/fixtures/validation_divergence` and consistent workspaces in `tests/validation.rs` (including live unprivileged `ROB_REQUIRE_NATIVE=1` CLI execution; `ROB_REQUIRE_BWRAP=1` runs on the `ubuntu-26.04` CI runner). Not yet run in remote CI.
 
 ---
 
