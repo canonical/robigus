@@ -1184,6 +1184,21 @@ pub struct Edge {
     pub evidence: Vec<Evidence>,
 }
 
+impl Edge {
+    /// True when this edge has at least one evidence item and every item comes
+    /// from [`EvidenceMethod::LlmSubAgent`] (spec §7.6).
+    ///
+    /// Edges relying solely on LLM-derived evidence are flagged in CLI and
+    /// integrity reports (`[llm-only]` / `llm_only`).
+    pub fn is_llm_only(&self) -> bool {
+        !self.evidence.is_empty()
+            && self
+                .evidence
+                .iter()
+                .all(|ev| ev.method == EvidenceMethod::LlmSubAgent)
+    }
+}
+
 /// The in-memory dependency graph (spec §5.4): a petgraph-backed graph for
 /// resolved edges plus a side list for unresolved requirements, which have no
 /// target node to attach to. Unresolved requirements map to

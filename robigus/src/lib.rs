@@ -34,13 +34,16 @@ pub mod solver;
 pub mod store;
 
 pub use analyzers::{
-    AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, BuildObservationReport,
-    BuildScriptFinding, CppFinding, DependencyFetchPolicy, ExpansionTask, NetworkMode, ObservedElf,
-    ObservedPkgConfigCall, ResolvedDependencySource, acquire_dependency,
-    acquire_dependency_with_policy, parse_elf_artifact, parse_pkg_config_invocation,
-    scan_build_script, scan_headers, soname_link_stem,
+    AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, AnchorConstruct,
+    AnchorVerificationError, BuildObservationReport, BuildScriptFinding, CppFinding,
+    DependencyFetchPolicy, ExpansionTask, MAX_SUBAGENT_CONFIDENCE, NetworkMode,
+    NoCodeReproductionError, ObservedElf, ObservedPkgConfigCall, ResolvedDependencySource,
+    SubagentClaim, SubagentEndpointPolicy, SubagentResponse, SubagentSpec, acquire_dependency,
+    acquire_dependency_with_policy, check_no_code_reproduction, parse_elf_artifact,
+    parse_llm_response_payload, parse_pkg_config_invocation, scan_build_script, scan_headers,
+    scrub_prompt_text, soname_link_stem, verify_claim_anchor,
 };
-pub use credentials::CredentialSource;
+pub use credentials::{CredentialSource, SUBAGENT_API_KEY_ENV, SubagentCredentialSource};
 pub use detect::{
     CargoAnalyzer, Confidence, CppAnalyzer, DetectionDiagnostic, DetectionLimits, DetectionReport,
     DetectionSignal, Language, ProjectAnalyzer, ProjectCharacteristics, ProjectRoot, ProjectTree,

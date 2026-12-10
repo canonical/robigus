@@ -31,6 +31,7 @@ pub fn render(report: &IntegrityReport, json: bool) -> Result<String, serde_json
     report.status_violations.sort();
     report.confidence_violations.sort();
     report.orphans.sort();
+    report.llm_only_edges.sort();
     for cycle in &mut report.cycles {
         cycle.sort();
     }
@@ -110,6 +111,16 @@ pub fn render(report: &IntegrityReport, json: bool) -> Result<String, serde_json
     let _ = writeln!(output, "Orphans (informational; {}):", report.orphans.len());
     for id in &report.orphans {
         let _ = writeln!(output, "  - {}", package_label(id));
+    }
+    if !report.llm_only_edges.is_empty() {
+        let _ = writeln!(
+            output,
+            "LLM-only edges (informational; {}):",
+            report.llm_only_edges.len()
+        );
+        for item in &report.llm_only_edges {
+            let _ = writeln!(output, "  - {item}");
+        }
     }
     Ok(output)
 }

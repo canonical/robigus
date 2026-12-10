@@ -55,7 +55,12 @@ enabled = false # run configure/cmake/meson/make/cargo build in the sandbox (WP-
 timeout = 120 # seconds, positive integer per observation build
 max_runs = 16 # max sandboxed build-observation runs per analysis (0 disables)
 [subagent]
-enabled = false # future opt-in placeholder; no sub-agent is invoked
+enabled = false # opt-in sandboxed LLM sub-agent (WP-3.6; endpoint host must be in [network])
+# endpoint = \"https://llm.example.com/v1/chat/completions\" # required when enabled = true
+# model = \"gpt-5-mini\" # required when enabled = true
+# timeout = 60 # seconds, positive integer per sub-agent call
+# max_calls = 16 # max sub-agent invocations per analysis (0 disables)
+# credential-provider = { env = true } # reads ROBIGUS_SUBAGENT_API_KEY on host only
 [registries.internal] # Cargo registry for `fetch crate:<name>@<version> --registry internal`
 index = \"sparse+https://registry.example.com/index/\" # required; sparse+https only
 credential-provider = { env = true } # default: ROBIGUS_REGISTRY_INTERNAL_TOKEN
@@ -416,6 +421,13 @@ pub struct ObservationConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct SubagentConfig {
     pub enabled: bool,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub timeout: Option<NonZeroU64>,
+    #[serde(alias = "max-calls")]
+    pub max_calls: Option<usize>,
+    #[serde(alias = "credential-provider")]
+    pub credential_provider: Option<CredentialProviderConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -505,7 +517,85 @@ impl Config {
             .resource_limits
             .validate()
             .map_err(CliError::Usage)?;
+        if let Some(sub) = self.subagent_spec()? {
+            let policy = self.network.proxy_policy()?;
+            let explicit_hosts: Vec<robigus::HostName> = self
+                .network
+                .allowlist
+                .iter()
+                .flatten()
+                .chain(self.network.allow.iter())
+                .map(|raw| {
+                    raw.parse::<robigus::HostName>().map_err(|err| {
+                        CliError::Usage(format!("network allow entry '{raw}': {err}"))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let explicitly_listed = explicit_hosts
+                .iter()
+                .any(|allowed| sub.host().is_within(allowed));
+            if !explicitly_listed || !policy.allowlist.permits(sub.host()) {
+                return Err(CliError::Usage(format!(
+                    "subagent.endpoint host '{}' must be added explicitly to [network] allow or allowlist (and not denied)",
+                    sub.host()
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Validated [`robigus::SubagentSpec`] when `[subagent] enabled = true`.
+    pub fn subagent_spec(&self) -> Result<Option<robigus::SubagentSpec>, CliError> {
+        if !self.subagent.enabled {
+            return Ok(None);
+        }
+        let endpoint = self
+            .subagent
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Usage("subagent.endpoint is required when subagent.enabled = true".into())
+            })?;
+        let model = self
+            .subagent
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CliError::Usage("subagent.model is required when subagent.enabled = true".into())
+            })?;
+        let credentials = match &self.subagent.credential_provider {
+            None | Some(CredentialProviderConfig::Env(false)) => {
+                robigus::SubagentCredentialSource::None
+            }
+            Some(CredentialProviderConfig::Env(true)) => robigus::SubagentCredentialSource::Env,
+            Some(CredentialProviderConfig::Process(command)) => {
+                let (program, args) = command.split_first().ok_or_else(|| {
+                    CliError::Usage("subagent.credential-provider.process needs a program".into())
+                })?;
+                robigus::SubagentCredentialSource::Process {
+                    program: program.into(),
+                    args: args.to_vec(),
+                }
+            }
+            Some(CredentialProviderConfig::File(path)) => {
+                robigus::SubagentCredentialSource::File { path: path.clone() }
+            }
+        };
+        let mut spec = robigus::SubagentSpec::new(endpoint, model, credentials)
+            .map_err(|reason| CliError::Usage(format!("subagent: {reason}")))?;
+        if let Some(secs) = self.subagent.timeout {
+            spec = spec
+                .with_timeout(Duration::from_secs(secs.get()))
+                .map_err(|reason| CliError::Usage(format!("subagent: {reason}")))?;
+        }
+        if let Some(max_calls) = self.subagent.max_calls {
+            spec = spec.with_max_calls(max_calls);
+        }
+        Ok(Some(spec))
     }
 
     pub fn fetch_options(&self) -> FetchOptions {
@@ -672,9 +762,9 @@ impl Config {
                 "notice: [network] settings apply to analyze; fetch runs on the host and does NOT enforce them"
             );
         }
-        if self.subagent.enabled {
+        if self.subagent.enabled && matches!(command, Command::Analyze(_)) {
             eprintln!(
-                "notice: subagent.enabled is a future opt-in placeholder; no sub-agent is implemented or invoked"
+                "notice: [subagent] is enabled; project documentation and build files will be sent through the allowlisted proxy to the configured LLM endpoint"
             );
         }
     }
@@ -960,5 +1050,57 @@ submodule_schemes = ['https', 'http']",
         );
         assert_eq!(actual.git.max_submodules, defaults.git.max_submodules);
         assert_eq!(actual.git.submodule_schemes, defaults.git.submodule_schemes);
+    }
+
+    #[test]
+    fn subagent_config_validates_https_fields_and_explicit_allowlist() {
+        assert!(Config::default().subagent_spec().unwrap().is_none());
+
+        for invalid in [
+            // Missing endpoint or model when enabled
+            "[subagent]\nenabled = true\nmodel = 'gpt-5-mini'",
+            "[subagent]\nenabled = true\nendpoint = 'https://llm.example.com/v1/chat'",
+            // Plain HTTP rejected in CLI config
+            "[network]\nallow = ['llm.example.com']\n[subagent]\nenabled = true\nendpoint = 'http://llm.example.com/v1/chat'\nmodel = 'gpt-5-mini'",
+            // Userinfo in endpoint URL rejected
+            "[network]\nallow = ['llm.example.com']\n[subagent]\nenabled = true\nendpoint = 'https://u:p@llm.example.com/v1/chat'\nmodel = 'gpt-5-mini'",
+            // Endpoint host NOT added to [network]
+            "[subagent]\nenabled = true\nendpoint = 'https://llm.example.com/v1/chat'\nmodel = 'gpt-5-mini'",
+            // Endpoint host in DEFAULT_ALLOWLIST (`github.com`) but NOT explicitly added to [network]
+            "[subagent]\nenabled = true\nendpoint = 'https://github.com/models/chat'\nmodel = 'gpt-5-mini'",
+            // Endpoint host explicitly allowed AND also denied -> denial wins -> rejected
+            "[network]\nallow = ['llm.example.com']\ndeny = ['llm.example.com']\n[subagent]\nenabled = true\nendpoint = 'https://llm.example.com/v1/chat'\nmodel = 'gpt-5-mini'",
+            // Relative token file path rejected
+            "[network]\nallow = ['llm.example.com']\n[subagent]\nenabled = true\nendpoint = 'https://llm.example.com/v1/chat'\nmodel = 'gpt-5-mini'\ncredential-provider = { file = 'rel.key' }",
+        ] {
+            let parsed: Config = toml::from_str(invalid).expect(invalid);
+            assert!(
+                parsed.validate().is_err(),
+                "unexpectedly accepted:\n{invalid}"
+            );
+        }
+
+        let valid: Config = toml::from_str(
+            "\
+[network]
+allow = ['example.com']
+[subagent]
+enabled = true
+endpoint = 'https://llm.example.com:8443/v1/chat/completions'
+model = 'gpt-5-mini'
+timeout = 45
+max-calls = 4
+credential-provider = { env = true }
+",
+        )
+        .unwrap();
+        valid.validate().unwrap();
+        let spec = valid.subagent_spec().unwrap().expect("enabled spec");
+        assert_eq!(spec.host().as_str(), "llm.example.com");
+        assert_eq!(spec.port(), 8443);
+        assert_eq!(spec.model(), "gpt-5-mini");
+        assert_eq!(spec.timeout(), Duration::from_secs(45));
+        assert_eq!(spec.max_calls(), 4);
+        assert_eq!(spec.credentials(), &robigus::SubagentCredentialSource::Env);
     }
 }

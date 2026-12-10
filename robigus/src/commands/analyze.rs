@@ -61,15 +61,21 @@ pub async fn run(
     let input = parse_source(&args.fetch, config)?;
     let configuration = config.analysis_configuration()?;
     let registries = config.registries_vec()?;
+    let subagent = config.subagent_spec()?;
     let network = if cli.offline {
         NetworkPolicy::Offline
     } else if config.network.allowlist.is_none()
         && config.network.allow.is_empty()
         && config.network.deny.is_empty()
+        && subagent.is_none()
     {
         NetworkPolicy::Allowlist
     } else {
-        NetworkPolicy::Custom(config.network.proxy_policy()?)
+        let mut policy = config.network.proxy_policy()?;
+        if let Some(ref sub) = subagent {
+            policy.ports.insert(sub.port());
+        }
+        NetworkPolicy::Custom(policy)
     };
     let limits = config.expansion_limits(cli.jobs, args.max_depth, args.max_nodes);
     let cache = Cache::new(cli.cache.clone().unwrap_or_else(Cache::default_dir));
@@ -95,6 +101,7 @@ pub async fn run(
         limits,
         fetch_options: config.fetch_options(),
         analyzer_limits,
+        subagent,
     };
 
     let report = analyze_with_report(input, options).await?;

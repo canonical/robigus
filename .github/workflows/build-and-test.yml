@@ -237,7 +237,7 @@ jobs:
         env:
           ROB_REQUIRE_BWRAP: "1"
           ROB_REQUIRE_NATIVE: "1"
-        run: cargo test --locked -p robigus --test sandbox --test cargo_analyzer --test cpp_analyzer --test integration
+        run: cargo test --locked -p robigus --test sandbox --test cargo_analyzer --test cpp_analyzer --test subagent --test integration
 
       - name: Run Cargo analyzer under native sandbox
         env:
