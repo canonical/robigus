@@ -50,10 +50,11 @@ tar = "0.4"
 zstd = "0.14"
 walkdir = "2"
 ignore = "0.4"
-# Git access and manifest/config parsing
+# Git access and manifest/config/ELF parsing
 gix = "0.91"
 cargo_metadata = "0.23"
 glob = "0.3"
+goblin = { version = "0.10", default-features = false, features = ["std", "elf32", "elf64", "endian_fd"] }
 toml_edit = "0.25"
 toml = "1"
 

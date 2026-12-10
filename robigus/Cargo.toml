@@ -22,6 +22,8 @@ cargo_metadata = { workspace = true }
 flate2 = { workspace = true }
 gix = { workspace = true, features = ["blocking-http-transport-reqwest"] }
 glob = { workspace = true }
+# Pure-Rust ELF `DT_NEEDED` / `DT_SONAME` parser for build observation (WP-3.4).
+goblin = { workspace = true }
 # HTTP/1.x request-head parsing for the sandbox proxy (already locked via hyper).
 httparse = "1.10"
 ignore = { workspace = true }

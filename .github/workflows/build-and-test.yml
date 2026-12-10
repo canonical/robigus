@@ -129,10 +129,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bubblewrap apparmor libcap2-bin python3 cargo rustc pkg-config
+            bubblewrap apparmor libcap2-bin python3 cargo rustc pkg-config gcc libc6-dev make
           /usr/bin/cargo --version
           /usr/bin/rustc --version
           /usr/bin/pkg-config --version
+          /usr/bin/cc --version | head -n 1
+          /usr/bin/make --version | head -n 1
 
       - name: Check unprivileged bubblewrap and native namespaces
         run: |

@@ -426,7 +426,7 @@ fn version_satisfies(actual: &str, req: &VersionConstraint) -> bool {
     }
 }
 
-fn build_pkg_config_env(
+pub(crate) fn build_pkg_config_env(
     sandbox: &dyn Sandbox,
     canonical_tree_root: &Path,
     raw_source_tree: &Path,

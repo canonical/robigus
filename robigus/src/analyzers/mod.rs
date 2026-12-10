@@ -9,6 +9,7 @@
 
 pub mod cargo;
 pub mod cpp;
+pub mod observation;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,6 +23,11 @@ pub use cargo::{
     acquire_dependency_with_policy, scan_build_script,
 };
 pub use cpp::{CppFinding, fuzz_cpp_parsers, scan_headers};
+pub use observation::{
+    BuildObservationReport, CROSS_CHECKED_OBSERVATION_CONFIDENCE, ObservedElf,
+    ObservedPkgConfigCall, STANDALONE_OBSERVATION_CONFIDENCE, parse_elf_artifact,
+    parse_pkg_config_invocation, soname_link_stem,
+};
 
 use crate::credentials::CredentialSource;
 use crate::error::StoreError;
@@ -53,6 +59,11 @@ pub struct AnalyzerLimits {
     /// Per-invocation sandbox memory, PID, CPU, and file-descriptor bounds
     /// (spec §10.2; WP-3.5).
     pub resource_limits: ResourceLimits,
+    /// When `true`, executes build/configure steps (`configure`, `cmake`,
+    /// `meson setup`, `make`, `cargo build`) inside the sandbox to capture
+    /// `pkg-config` wrapper invocations and ELF `DT_NEEDED` entries
+    /// (spec §7.6; WP-3.4; default: `false`).
+    pub observe_build: bool,
 }
 
 impl Default for AnalyzerLimits {
@@ -63,6 +74,7 @@ impl Default for AnalyzerLimits {
             max_file_bytes: 1024 * 1024,
             max_manifests: 10_000,
             resource_limits: ResourceLimits::default(),
+            observe_build: false,
         }
     }
 }

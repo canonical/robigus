@@ -1972,3 +1972,123 @@ async fn e2e_max_depth_zero_in_tree_path_dep_and_root_gitmodules_policy() {
     assert!(msg.contains("refused by the network policy"), "{msg}");
     assert!(!msg.contains(canary_pw), "credential leaked: {msg}");
 }
+
+async fn check_e2e_sandboxed_observe_build_cargo_and_config(
+    pref: SandboxPreference,
+    mode_flag: &str,
+    test_name: &str,
+) {
+    if !sandbox_ready(pref, test_name).await {
+        return;
+    }
+    if !Path::new("/usr/bin/cc").is_file() {
+        skip_sandbox_for(pref, test_name, "/usr/bin/cc is required");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("obs_cargo_app");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"obs-cargo-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("build.rs"),
+        r#"fn main() {
+    let mod_name = format!("{}_{}", "dyn", "cargo_pc");
+    let _ = std::process::Command::new("pkg-config")
+        .args(["--exists", &mod_name])
+        .status();
+    println!("cargo:rustc-link-lib=m");
+}
+"#,
+    )
+    .unwrap();
+    // Call `cos(std::hint::black_box(0.0))` so `-Wl,--as-needed` retains `libm.so.6`.
+    std::fs::write(
+        proj.join("src/main.rs"),
+        r#"unsafe extern "C" {
+    fn cos(x: f64) -> f64;
+}
+
+fn main() {
+    let x = std::hint::black_box(0.0_f64);
+    let y = unsafe { cos(x) };
+    std::process::exit(if y > 0.5 { 0 } else { 1 });
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg_file = tmp.path().join("observe.toml");
+    std::fs::write(&cfg_file, "[observation]\nenabled = true\n").unwrap();
+
+    let db = tmp.path().join("obs_cargo.db");
+    cli_with_db(tmp.path(), &db)
+        .args(["--offline", "--sandbox", mode_flag, "--config"])
+        .arg(&cfg_file)
+        .args(["--format", "json", "analyze", "--observe-build"])
+        .arg(&proj)
+        .assert()
+        .success();
+
+    cli_with_db(tmp.path(), &db).arg("check").assert().success();
+
+    let export_bytes = cli_with_db(tmp.path(), &db)
+        .args(["--format", "json", "export"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let snap: Value = serde_json::from_slice(&export_bytes).unwrap();
+    assert_eq!(snap["metadata"]["sandbox_mode"], mode_flag);
+    assert_eq!(snap["metadata"]["options"]["observe_build"], true);
+
+    let edges = snap["edges"].as_array().unwrap();
+    let find_edge = |kind: &str, name: &str| -> Option<&Value> {
+        edges.iter().find(|e| {
+            e["edge"]["requirement"]["kind"] == kind && e["edge"]["requirement"]["name"] == name
+        })
+    };
+
+    // `libm.so.6` cross-checked against static `cargo:rustc-link-lib=m` -> L4 (`85`).
+    let libm = find_edge("soname", "libm.so.6").expect("expected ELF NEEDED libm.so.6");
+    assert_eq!(libm["edge"]["confidence"], 85);
+
+    // `libc.so.6` observed only at build time -> L3 (`70`).
+    let libc_edge = find_edge("soname", "libc.so.6").expect("expected ELF NEEDED libc.so.6");
+    assert_eq!(libc_edge["edge"]["confidence"], 70);
+
+    // Dynamic `dyn_cargo_pc` captured by shimmed `pkg-config` -> L3 (`70`).
+    let dyn_pc =
+        find_edge("pkg_config", "dyn_cargo_pc").expect("expected shimmed dyn_cargo_pc edge");
+    assert_eq!(dyn_pc["edge"]["confidence"], 70);
+
+    let plans = snap["plans"].as_array().unwrap();
+    assert!(plans.iter().any(|p| {
+        p["row"]["strategy"] == "build_observation" && p["row"]["status"] == "Complete"
+    }));
+}
+
+#[tokio::test]
+async fn e2e_sandboxed_bwrap_observe_build_cargo_and_config() {
+    check_e2e_sandboxed_observe_build_cargo_and_config(
+        SandboxPreference::Bwrap,
+        "bwrap",
+        "e2e_sandboxed_bwrap_observe_build_cargo_and_config",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn e2e_sandboxed_native_observe_build_cargo_and_config() {
+    check_e2e_sandboxed_observe_build_cargo_and_config(
+        SandboxPreference::Native,
+        "native",
+        "e2e_sandboxed_native_observe_build_cargo_and_config",
+    )
+    .await;
+}

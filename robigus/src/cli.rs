@@ -49,6 +49,8 @@ max_open_files = 1024 # positive integer (RLIMIT_NOFILE)
 # arches = [\"amd64\", \"arm64\"], platform = \"linux\", series = \"noble\",
 # build-profiles = [\"nocheck\"], env = { CC = \"clang\" },
 # features = { mypkg = [\"serde\"] }
+[observation]
+enabled = false # run configure/cmake/meson/make/cargo build in the sandbox (WP-3.4)
 [subagent]
 enabled = false # future opt-in placeholder; no sub-agent is invoked
 [registries.internal] # Cargo registry for `fetch crate:<name>@<version> --registry internal`
@@ -198,6 +200,7 @@ pub struct Config {
     pub configuration: ConfigurationConfig,
     pub network: NetworkConfig,
     pub limits: LimitsConfig,
+    pub observation: ObservationConfig,
     pub subagent: SubagentConfig,
     /// Named Cargo registries (spec §14), Cargo's `[registries]` syntax.
     pub registries: BTreeMap<String, RegistryConfig>,
@@ -396,6 +399,12 @@ impl NetworkConfig {
             ..robigus::ProxyPolicy::default()
         })
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObservationConfig {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -625,6 +634,7 @@ impl Config {
                     Duration::from_secs(secs.get())
                 }),
             resource_limits,
+            observe_build: self.observation.enabled,
             ..defaults
         }
     }

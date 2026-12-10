@@ -34,9 +34,11 @@ pub mod solver;
 pub mod store;
 
 pub use analyzers::{
-    AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, BuildScriptFinding,
-    CppFinding, DependencyFetchPolicy, ExpansionTask, NetworkMode, ResolvedDependencySource,
-    acquire_dependency, acquire_dependency_with_policy, scan_build_script, scan_headers,
+    AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, BuildObservationReport,
+    BuildScriptFinding, CppFinding, DependencyFetchPolicy, ExpansionTask, NetworkMode, ObservedElf,
+    ObservedPkgConfigCall, ResolvedDependencySource, acquire_dependency,
+    acquire_dependency_with_policy, parse_elf_artifact, parse_pkg_config_invocation,
+    scan_build_script, scan_headers, soname_link_stem,
 };
 pub use credentials::CredentialSource;
 pub use detect::{

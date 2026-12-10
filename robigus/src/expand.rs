@@ -313,9 +313,11 @@ pub async fn analyze_with_report(
 ) -> Result<ExpansionReport, RobigusError> {
     let offline = matches!(options.network, NetworkPolicy::Offline);
     // Fail closed before touching the filesystem/database whenever tool
-    // introspection may execute (`!offline`) or the caller explicitly requested
-    // a specific sandbox backend (`Bwrap` / `Native`).
+    // introspection or build observation may execute (`!offline` or
+    // `observe_build`) or the caller explicitly requested a specific sandbox
+    // backend (`Bwrap` / `Native`).
     let sandbox: Option<Arc<dyn Sandbox>> = if !offline
+        || options.analyzer_limits.observe_build
         || !matches!(options.sandbox, SandboxPreference::Auto)
     {
         Some(Arc::from(
@@ -885,6 +887,9 @@ pub async fn expand(
         None => "offline".to_string(),
     };
     let mut extra_options = config.extra_metadata_options.clone();
+    if config.analyzer_limits.observe_build {
+        extra_options.insert("observe_build".to_string(), serde_json::Value::Bool(true));
+    }
     if let Some(ref sb) = config.sandbox
         && let Some(rl_status) = sb.resource_limits_status()
         && let Ok(val) = serde_json::to_value(&rl_status)

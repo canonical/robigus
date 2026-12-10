@@ -46,8 +46,8 @@ use crate::fetch::{
     fetch_offline, fetch_path,
 };
 use crate::model::{
-    AnalysisStrategy, AnalyzerId, Ecosystem, GitReference, PackageId, PackageVersion, PlanStatus,
-    PlanSubject, SourceKind,
+    AnalysisStrategy, AnalyzerId, BuildSystem, Ecosystem, GitReference, PackageId, PackageVersion,
+    PlanRow, PlanStatus, PlanSubject, SourceKind,
 };
 use crate::registry::{CRATES_IO_INDEX, RegistrySpec};
 use crate::sandbox::proxy::{Allowlist, HostName, is_public};
@@ -766,13 +766,42 @@ pub(crate) async fn analyze_package(
 ) -> Result<AnalyzerOutput, AnalyzerError> {
     let source_tree = ctx.source.tree.clone();
     let root_rel = ctx.root.to_path_buf();
-    let package = package.clone();
+    let pkg_clone = package.clone();
     let limits = ctx.limits;
-    tokio::task::spawn_blocking(move || {
-        inspect_single_package(&source_tree, &root_rel, &package, &limits)
+    let mut output = tokio::task::spawn_blocking(move || {
+        inspect_single_package(&source_tree, &root_rel, &pkg_clone, &limits)
     })
     .await
-    .map_err(|error| AnalyzerError::Task(error.to_string()))?
+    .map_err(|error| AnalyzerError::Task(error.to_string()))??;
+
+    if ctx.limits.observe_build
+        && output
+            .plan
+            .iter()
+            .any(|r| r.build_system == Some(BuildSystem::BuildScript))
+        && let Ok(canonical_root) = std::fs::canonicalize(&ctx.source.tree)
+    {
+        let mut build_args: Vec<String> = CARGO_CONFIG_NEUTRALIZATION
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if matches!(ctx.network, NetworkAccess::Offline) {
+            build_args.push("--offline".to_string());
+        }
+        crate::analyzers::observation::observe_cargo_build(
+            package,
+            ctx.root,
+            &canonical_root,
+            &build_args,
+            &[],
+            ctx,
+            &mut output,
+        )
+        .await?;
+        output.normalize();
+    }
+
+    Ok(output)
 }
 
 /// Runs the Rust/Cargo analyzer on `ctx` (spec §8.1).
@@ -814,17 +843,21 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
     if matches!(ctx.network, NetworkAccess::Offline) {
         let registries_for_offline: Vec<RegistrySpec> = ctx.registries.to_vec();
         let limits_for_offline = ctx.limits;
-        return tokio::task::spawn_blocking(move || {
-            build_offline_output(
+        let (manifests, mut output) = tokio::task::spawn_blocking(move || {
+            let out = build_offline_output(
                 &registries_for_offline,
                 &limits_for_offline,
                 &manifests,
                 "offline mode (--offline): cargo metadata skipped",
                 NetworkMode::Offline,
-            )
+            );
+            (manifests, out)
         })
         .await
-        .map_err(|error| AnalyzerError::Task(error.to_string()));
+        .map_err(|error| AnalyzerError::Task(error.to_string()))?;
+        maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await?;
+        output.normalize();
+        return Ok(output);
     }
 
     let Some(sandbox) = ctx.sandbox else {
@@ -875,7 +908,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                 .unwrap_or(&ctx.source.tree)
                 .to_path_buf();
             let limits = ctx.limits;
-            let mut output = tokio::task::spawn_blocking(move || {
+            let (manifests, mut output) = tokio::task::spawn_blocking(move || {
                 let parsed: cargo_metadata::Metadata = {
                     let stdout_str = String::from_utf8(stdout_bytes).map_err(|error| {
                         AnalyzerError::ToolOutput(format!(
@@ -886,7 +919,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                         AnalyzerError::ToolOutput(format!("invalid cargo metadata JSON: {error}"))
                     })?
                 };
-                map_cargo_metadata(
+                let out = map_cargo_metadata(
                     &parsed,
                     &sandbox_root,
                     &in_tree_sid,
@@ -894,11 +927,14 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                     lockfile.as_ref(),
                     &registries_for_map,
                     &limits,
-                )
+                )?;
+                Ok::<_, AnalyzerError>((manifests, out))
             })
             .await
             .map_err(|error| AnalyzerError::Task(error.to_string()))??;
             output.toolchain = toolchain;
+            maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await?;
+            output.normalize();
             Ok(output)
         }
         other_status => {
@@ -1169,10 +1205,7 @@ async fn single_stored_root(
     }
 }
 
-fn build_cargo_metadata_args(
-    manifests: &WorkspaceManifests,
-    feature_args: &[String],
-) -> Vec<String> {
+fn build_cargo_neutralization_prefix(manifests: &WorkspaceManifests) -> Vec<String> {
     let mut args = CARGO_CONFIG_NEUTRALIZATION
         .iter()
         .map(|arg| (*arg).to_string())
@@ -1208,6 +1241,14 @@ fn build_cargo_metadata_args(
             CargoCredProviderStyle::Array => {}
         }
     }
+    args
+}
+
+fn build_cargo_metadata_args(
+    manifests: &WorkspaceManifests,
+    feature_args: &[String],
+) -> Vec<String> {
+    let mut args = build_cargo_neutralization_prefix(manifests);
     args.extend([
         "metadata".to_string(),
         "--format-version".to_string(),
@@ -1219,6 +1260,79 @@ fn build_cargo_metadata_args(
         args.push(format!("--features={}", feature_args.join(",")));
     }
     args
+}
+
+async fn maybe_observe_cargo_workspace(
+    manifests: &WorkspaceManifests,
+    ctx: &AnalysisContext<'_>,
+    output: &mut AnalyzerOutput,
+) -> Result<(), AnalyzerError> {
+    if !ctx.limits.observe_build {
+        return Ok(());
+    }
+
+    if let Some((_, ref cfg_reason)) = manifests.cargo_config_error {
+        let msg = format!("refusing to run cargo build observation: {cfg_reason}");
+        output.diagnostics.push(AnalyzerDiagnostic {
+            path: manifests.cargo_root_rel.clone(),
+            message: msg.clone(),
+        });
+        for pkg in manifests
+            .packages
+            .values()
+            .filter(|p| p.is_workspace_member)
+        {
+            let mut row = PlanRow::new(
+                PlanSubject::Package(pkg.id.clone()),
+                AnalyzerId::Cargo,
+                AnalysisStrategy::BuildObservation,
+                Some(BuildSystem::BuildScript),
+                PlanStatus::Skipped,
+            );
+            row.detail = Some(msg.clone());
+            output.plan.push(row);
+        }
+        return Ok(());
+    }
+
+    let prefix_args = build_cargo_neutralization_prefix(manifests);
+    let env_map = build_cargo_metadata_env(manifests);
+    let cred_vars: Vec<String> = env_map
+        .keys()
+        .filter(|k| k.as_str() != "CARGO_REGISTRY_CREDENTIAL_PROVIDER")
+        .cloned()
+        .collect();
+
+    for pkg in manifests
+        .packages
+        .values()
+        .filter(|p| p.is_workspace_member)
+    {
+        let mut args = prefix_args.clone();
+        if matches!(ctx.network, NetworkAccess::Offline) {
+            args.push("--offline".to_string());
+        }
+        args.push(format!("--package={}", pkg.id.name));
+        if let Some(pkg_feats) = ctx.configuration.features.get(&pkg.id.name)
+            && !pkg_feats.is_empty()
+        {
+            let joined = pkg_feats.iter().cloned().collect::<Vec<_>>().join(",");
+            args.push(format!("--features={joined}"));
+        }
+
+        crate::analyzers::observation::observe_cargo_build(
+            &pkg.id,
+            &manifests.cargo_root_rel,
+            &manifests.canonical_tree_root,
+            &args,
+            &cred_vars,
+            ctx,
+            output,
+        )
+        .await?;
+    }
+
+    Ok(())
 }
 
 fn build_cargo_metadata_env(manifests: &WorkspaceManifests) -> BTreeMap<String, String> {
