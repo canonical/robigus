@@ -1104,52 +1104,134 @@ async fn expand_with_workspace(
             if config.limits.max_nodes.is_some_and(|cap| {
                 !started_budget_set.contains(&ambiguous_id) && started_budget_set.len() >= cap
             }) {
+                let mut unstarted = Node::new(ambiguous_id.clone());
+                unstarted.status = AnalysisStatus::NotStarted;
+                upsert_node_merged(&config.store, &unstarted, &mut known_nodes).await?;
+                config.store.set_root(&ambiguous_id, true).await?;
                 node_limit_hit = true;
             } else {
-                let mut root_node = Node::new(ambiguous_id.clone());
-                root_node.status = AnalysisStatus::Started;
-                root_node.path = None;
-                upsert_node_merged(&config.store, &root_node, &mut known_nodes).await?;
-                config.store.set_root(&ambiguous_id, true).await?;
-                config
-                    .store
-                    .update_status(&ambiguous_id, AnalysisStatus::Started)
-                    .await?;
-                started_budget_set.insert(ambiguous_id.clone());
+                match remaining_budget(started_instant, config.limits.wall_clock) {
+                    Some(None) => {
+                        let mut unstarted = Node::new(ambiguous_id.clone());
+                        unstarted.status = AnalysisStatus::NotStarted;
+                        upsert_node_merged(&config.store, &unstarted, &mut known_nodes).await?;
+                        config.store.set_root(&ambiguous_id, true).await?;
+                        timeout_hit = true;
+                    }
+                    rem_opt => {
+                        let mut root_node = Node::new(ambiguous_id.clone());
+                        root_node.status = AnalysisStatus::Started;
+                        root_node.path = None;
+                        upsert_node_merged(&config.store, &root_node, &mut known_nodes).await?;
+                        config.store.set_root(&ambiguous_id, true).await?;
+                        let mut running_doc = PlanRow::new(
+                            PlanSubject::Package(ambiguous_id.clone()),
+                            AnalyzerId::Generic,
+                            AnalysisStrategy::Documentation,
+                            None,
+                            PlanStatus::Running,
+                        );
+                        running_doc.attempts = 1;
+                        config.store.upsert_plan_rows(&[running_doc]).await?;
+                        config
+                            .store
+                            .update_status(&ambiguous_id, AnalysisStatus::Started)
+                            .await?;
+                        started_budget_set.insert(ambiguous_id.clone());
 
-                if config.sandbox.is_some() {
-                    ensure_secure_workspace_dir(workspace_root).await?;
+                        if config.sandbox.is_some() {
+                            ensure_secure_workspace_dir(workspace_root).await?;
+                        }
+                        let mut sub_limits = config.analyzer_limits;
+                        if let Some(Some(rem)) = rem_opt {
+                            sub_limits.tool_timeout = sub_limits.tool_timeout.min(rem);
+                        }
+                        let sub_ctx = AnalysisContext {
+                            source: fetched,
+                            root: Path::new(""),
+                            configuration: &config.configuration,
+                            registries: &config.registries,
+                            network: &config.network,
+                            sandbox: config.sandbox.as_deref(),
+                            store: &config.store,
+                            workspace: workspace_root,
+                            limits: sub_limits,
+                        };
+                        let mut sub_out = AnalyzerOutput::default();
+                        let timed_out = match rem_opt {
+                            Some(Some(rem)) => tokio::time::timeout(
+                                rem,
+                                crate::analyzers::subagent::assist_output(
+                                    subagent_spec,
+                                    &sub_ctx,
+                                    AnalyzerId::Generic,
+                                    std::slice::from_ref(&ambiguous_id),
+                                    &mut sub_out,
+                                ),
+                            )
+                            .await
+                            .is_err(),
+                            Some(None) => true,
+                            None => {
+                                crate::analyzers::subagent::assist_output(
+                                    subagent_spec,
+                                    &sub_ctx,
+                                    AnalyzerId::Generic,
+                                    std::slice::from_ref(&ambiguous_id),
+                                    &mut sub_out,
+                                )
+                                .await;
+                                false
+                            }
+                        };
+                        if timed_out {
+                            timeout_hit = true;
+                            let mut pending_doc = PlanRow::new(
+                                PlanSubject::Package(ambiguous_id.clone()),
+                                AnalyzerId::Generic,
+                                AnalysisStrategy::Documentation,
+                                None,
+                                PlanStatus::Pending,
+                            );
+                            pending_doc.attempts = 1;
+                            config.store.upsert_plan_rows(&[pending_doc]).await?;
+                        } else {
+                            let doc_completed = sub_out.plan.iter().any(|r| {
+                                r.strategy == AnalysisStrategy::Documentation
+                                    && r.status == PlanStatus::Complete
+                            });
+                            if !doc_completed {
+                                for row in &mut sub_out.plan {
+                                    if row.strategy == AnalysisStrategy::Documentation {
+                                        row.status = PlanStatus::Failed;
+                                        row.attempts = row.attempts.max(1);
+                                        row.error = Some(row.detail.take().unwrap_or_else(|| {
+                                            "documentation sub-agent did not complete on markerless project".into()
+                                        }));
+                                    }
+                                }
+                            }
+                            sub_out.normalize();
+                            diagnostics.extend(sub_out.diagnostics.clone());
+                            persist_merged_output(
+                                &config.store,
+                                &sub_out,
+                                &mut known_nodes,
+                                &mut plan_attempts,
+                            )
+                            .await?;
+                            if doc_completed {
+                                locally_analyzed_ok.insert(ambiguous_id);
+                            } else {
+                                config
+                                    .store
+                                    .update_status(&ambiguous_id, AnalysisStatus::Error)
+                                    .await?;
+                                error_nodes.insert(ambiguous_id);
+                            }
+                        }
+                    }
                 }
-                let sub_ctx = AnalysisContext {
-                    source: fetched,
-                    root: Path::new(""),
-                    configuration: &config.configuration,
-                    registries: &config.registries,
-                    network: &config.network,
-                    sandbox: config.sandbox.as_deref(),
-                    store: &config.store,
-                    workspace: workspace_root,
-                    limits: config.analyzer_limits,
-                };
-                let mut sub_out = AnalyzerOutput::default();
-                crate::analyzers::subagent::assist_output(
-                    subagent_spec,
-                    &sub_ctx,
-                    AnalyzerId::Cpp,
-                    std::slice::from_ref(&ambiguous_id),
-                    &mut sub_out,
-                )
-                .await;
-                sub_out.normalize();
-                diagnostics.extend(sub_out.diagnostics.clone());
-                persist_merged_output(
-                    &config.store,
-                    &sub_out,
-                    &mut known_nodes,
-                    &mut plan_attempts,
-                )
-                .await?;
-                locally_analyzed_ok.insert(ambiguous_id);
             }
         }
 
@@ -1454,52 +1536,86 @@ async fn expand_with_workspace(
                 && let (Some(subagent_spec), Some(aid)) = (&config.subagent, last_ran_analyzer)
                 && !root_analyzed_pkgs.is_empty()
             {
-                if config.sandbox.is_some() {
-                    ensure_secure_workspace_dir(workspace_root).await?;
+                match remaining_budget(started_instant, config.limits.wall_clock) {
+                    Some(None) => {
+                        timeout_hit = true;
+                        break;
+                    }
+                    rem_opt => {
+                        if config.sandbox.is_some() {
+                            ensure_secure_workspace_dir(workspace_root).await?;
+                        }
+                        let current_snap = config.store.load().await?;
+                        let targets: Vec<PackageId> = root_analyzed_pkgs.into_iter().collect();
+                        let target_set: BTreeSet<&PackageId> = targets.iter().collect();
+                        let existing_edges = current_snap
+                            .graph
+                            .raw_graph()
+                            .edge_weights()
+                            .chain(current_snap.graph.unresolved().iter())
+                            .filter(|e| target_set.contains(&e.from))
+                            .cloned()
+                            .collect();
+                        let mut sub_out = AnalyzerOutput {
+                            edges: existing_edges,
+                            ..AnalyzerOutput::default()
+                        };
+                        let mut sub_limits = config.analyzer_limits;
+                        if let Some(Some(rem)) = rem_opt {
+                            sub_limits.tool_timeout = sub_limits.tool_timeout.min(rem);
+                        }
+                        let sub_ctx = AnalysisContext {
+                            source: fetched,
+                            root: &root.path,
+                            configuration: &config.configuration,
+                            registries: &config.registries,
+                            network: &config.network,
+                            sandbox: config.sandbox.as_deref(),
+                            store: &config.store,
+                            workspace: workspace_root,
+                            limits: sub_limits,
+                        };
+                        let sub_timed_out = match rem_opt {
+                            Some(Some(rem)) => tokio::time::timeout(
+                                rem,
+                                crate::analyzers::subagent::assist_output(
+                                    subagent_spec,
+                                    &sub_ctx,
+                                    aid,
+                                    &targets,
+                                    &mut sub_out,
+                                ),
+                            )
+                            .await
+                            .is_err(),
+                            Some(None) => true,
+                            None => {
+                                crate::analyzers::subagent::assist_output(
+                                    subagent_spec,
+                                    &sub_ctx,
+                                    aid,
+                                    &targets,
+                                    &mut sub_out,
+                                )
+                                .await;
+                                false
+                            }
+                        };
+                        if sub_timed_out {
+                            timeout_hit = true;
+                            break;
+                        }
+                        sub_out.normalize();
+                        diagnostics.extend(sub_out.diagnostics.clone());
+                        persist_merged_output(
+                            &config.store,
+                            &sub_out,
+                            &mut known_nodes,
+                            &mut plan_attempts,
+                        )
+                        .await?;
+                    }
                 }
-                let current_snap = config.store.load().await?;
-                let targets: Vec<PackageId> = root_analyzed_pkgs.into_iter().collect();
-                let target_set: BTreeSet<&PackageId> = targets.iter().collect();
-                let existing_edges = current_snap
-                    .graph
-                    .raw_graph()
-                    .edge_weights()
-                    .chain(current_snap.graph.unresolved().iter())
-                    .filter(|e| target_set.contains(&e.from))
-                    .cloned()
-                    .collect();
-                let mut sub_out = AnalyzerOutput {
-                    edges: existing_edges,
-                    ..AnalyzerOutput::default()
-                };
-                let sub_ctx = AnalysisContext {
-                    source: fetched,
-                    root: &root.path,
-                    configuration: &config.configuration,
-                    registries: &config.registries,
-                    network: &config.network,
-                    sandbox: config.sandbox.as_deref(),
-                    store: &config.store,
-                    workspace: workspace_root,
-                    limits: config.analyzer_limits,
-                };
-                crate::analyzers::subagent::assist_output(
-                    subagent_spec,
-                    &sub_ctx,
-                    aid,
-                    &targets,
-                    &mut sub_out,
-                )
-                .await;
-                sub_out.normalize();
-                diagnostics.extend(sub_out.diagnostics.clone());
-                persist_merged_output(
-                    &config.store,
-                    &sub_out,
-                    &mut known_nodes,
-                    &mut plan_attempts,
-                )
-                .await?;
             }
             if timeout_hit {
                 break;

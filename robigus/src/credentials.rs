@@ -888,8 +888,10 @@ pub enum SubagentCredentialSource {
     None,
     /// Read the API key from [`SUBAGENT_API_KEY_ENV`] (`ROBIGUS_SUBAGENT_API_KEY`).
     Env,
-    /// Run an absolute executable (without a shell, cleared environment) whose
-    /// first stdout line is the API key.
+    /// Run an absolute executable (without a shell, cleared environment; uses
+    /// `/usr/bin/bash` on Linux solely to close inherited file descriptors `> 2`
+    /// before `exec`, matching [`CredentialSource::Process`]) whose first
+    /// stdout line is the API key.
     Process {
         /// Absolute path of the helper executable.
         program: PathBuf,
@@ -1032,15 +1034,15 @@ fn run_simple_token_process(
     let stdout = child.stdout.take().ok_or("no stdout pipe")?;
     let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Result<Zeroizing<String>, String>>();
     let reader = std::thread::spawn(move || read_protocol_lines(stdout, &lines_tx));
-    let first = match lines_rx.recv_timeout(timeout) {
-        Ok(res) => res,
+    let (first, got_eof) = match lines_rx.recv_timeout(timeout) {
+        Ok(res) => (res, false),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err("timed out waiting for token output".into());
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("exited without producing a token".into())
+            (Err("exited without producing a token".into()), true)
         }
     };
     let status = match child.try_wait() {
@@ -1056,18 +1058,14 @@ fn run_simple_token_process(
             }
         }
     };
-    if first.is_ok() {
+    // Join the reader whenever either `lines_tx` already closed (EOF reached,
+    // so no grandchild holds stdout open) or a valid line was received.
+    if got_eof || first.is_ok() {
         let _ = reader.join();
     }
     if let Some(st) = status
         && !st.success()
-        && first.is_err()
-    {
-        return Err(format!("exited with {st}"));
-    }
-    if let Some(st) = status
-        && !st.success()
-        && st.code().is_some()
+        && (first.is_err() || st.code().is_some())
     {
         return Err(format!("exited with {st}"));
     }

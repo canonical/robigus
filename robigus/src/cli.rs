@@ -1102,5 +1102,13 @@ credential-provider = { env = true }
         assert_eq!(spec.timeout(), Duration::from_secs(45));
         assert_eq!(spec.max_calls(), 4);
         assert_eq!(spec.credentials(), &robigus::SubagentCredentialSource::Env);
+
+        // M8 regression: configuring a custom port (8443) on `[subagent]` must NOT
+        // widen the general `ProxyPolicy::ports` used by `cargo metadata` or
+        // build observation; only `build_scoped_proxy_policy` opens 8443!
+        let base_policy = valid.network.proxy_policy().unwrap();
+        assert_eq!(base_policy.ports, BTreeSet::from([80, 443]));
+        let scoped_policy = spec.build_scoped_proxy_policy(&base_policy).unwrap();
+        assert_eq!(scoped_policy.ports, BTreeSet::from([8443]));
     }
 }

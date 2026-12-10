@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use url::Url;
 
 pub use anchors::{
@@ -58,7 +59,7 @@ use crate::model::{
 };
 use crate::predicate::Predicate;
 use crate::sandbox::proxy::{
-    Allowlist, HostName, LlmProxyEndpoint, ProxyLog, ProxyPolicy, ProxyTask,
+    Allowlist, HostName, LlmProxyEndpoint, ProxyLog, ProxyPolicy, ProxyTask, SubagentTokenCell,
 };
 use crate::sandbox::{CommandSpec, NetworkAccess, ProcessStatus, SourceMount};
 
@@ -66,13 +67,19 @@ use crate::sandbox::{CommandSpec, NetworkAccess, ProcessStatus, SourceMount};
 pub const DEFAULT_SUBAGENT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default maximum number of LLM sub-agent invocations per analysis (16).
 pub const DEFAULT_MAX_SUBAGENT_CALLS: usize = 16;
-/// Maximum confidence (`79`, tier L3 ceiling) permitted on `LlmSubAgent` evidence.
+/// Maximum confidence (`79`, tier L3 ceiling) permitted on AST-anchored
+/// `LlmSubAgent` evidence.
 pub const MAX_SUBAGENT_CONFIDENCE: u8 = 79;
+/// Maximum confidence (`39`, tier L1 ceiling, matching `Documentation` in spec
+/// §5.3) permitted on prose documentation (`DocSectionItem`) claims.
+pub const MAX_DOC_SUBAGENT_CONFIDENCE: u8 = 39;
 /// Minimum confidence (`20`, tier L1 floor; L0 `< 20` is never persisted) on
 /// `LlmSubAgent` evidence.
 pub const MIN_SUBAGENT_CONFIDENCE: u8 = 20;
-/// Default confidence assigned when a verified claim omits an explicit score.
+/// Default confidence assigned when a verified AST claim omits an explicit score.
 pub const DEFAULT_SUBAGENT_CONFIDENCE: u8 = 65;
+/// Default confidence assigned when a verified `DocSectionItem` claim omits an explicit score.
+pub const DEFAULT_DOC_SUBAGENT_CONFIDENCE: u8 = 35;
 
 const MAX_SUBAGENT_STDOUT_BYTES: usize = 512 * 1024;
 const STDERR_EXCERPT_BYTES: usize = 4 * 1024;
@@ -115,7 +122,7 @@ pub enum SubagentEndpointPolicy {
 /// assert!(spec.validate_against_network(&policy).is_ok());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SubagentSpec {
     endpoint: Url,
     host: HostName,
@@ -126,7 +133,40 @@ pub struct SubagentSpec {
     max_calls: usize,
     credentials: SubagentCredentialSource,
     endpoint_policy: SubagentEndpointPolicy,
+    token_cache: Arc<SubagentTokenCell>,
 }
+
+impl std::fmt::Debug for SubagentSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubagentSpec")
+            .field("endpoint", &self.scrubbed_endpoint_display())
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("origin_path", &self.origin_path)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("max_calls", &self.max_calls)
+            .field("credentials", &self.credentials)
+            .field("endpoint_policy", &self.endpoint_policy)
+            .finish()
+    }
+}
+
+impl PartialEq for SubagentSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint
+            && self.host == other.host
+            && self.port == other.port
+            && self.origin_path == other.origin_path
+            && self.model == other.model
+            && self.timeout == other.timeout
+            && self.max_calls == other.max_calls
+            && self.credentials == other.credentials
+            && self.endpoint_policy == other.endpoint_policy
+    }
+}
+
+impl Eq for SubagentSpec {}
 
 impl SubagentSpec {
     /// Validates and constructs an `https://`-only [`SubagentSpec`].
@@ -240,6 +280,7 @@ impl SubagentSpec {
             max_calls: DEFAULT_MAX_SUBAGENT_CALLS,
             credentials,
             endpoint_policy,
+            token_cache: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -305,18 +346,17 @@ impl SubagentSpec {
         )
     }
 
-    /// Verifies that `policy` permits reaching `(self.host, self.port)`.
+    /// Verifies that `policy`'s host allowlist permits reaching `self.host`.
+    ///
+    /// Note: `self.port` is scoped solely to the sub-agent's own [`ProxyPolicy`]
+    /// via [`Self::build_scoped_proxy_policy`] so configuring a custom HTTPS
+    /// port on `[subagent]` never widens port access for `cargo metadata` or
+    /// build observation.
     pub fn validate_against_network(&self, policy: &ProxyPolicy) -> Result<(), String> {
         if !policy.allowlist.permits(&self.host) {
             return Err(format!(
                 "LLM sub-agent endpoint host '{}' is not permitted by the network allowlist; add '{}' explicitly under [network]",
                 self.host, self.host
-            ));
-        }
-        if !policy.ports.contains(&self.port) {
-            return Err(format!(
-                "LLM sub-agent endpoint port {} is not permitted by proxy ports {:?}",
-                self.port, policy.ports
             ));
         }
         Ok(())
@@ -353,6 +393,8 @@ impl SubagentSpec {
             port: self.port,
             origin_path: self.origin_path.clone(),
             credentials: self.credentials.clone(),
+            token_cache: self.token_cache.clone(),
+            observed_digests: Arc::new(std::sync::Mutex::new(None)),
             allow_insecure_http_credentials: self.endpoint_policy
                 == SubagentEndpointPolicy::AllowInsecureHttpWithCredentials,
             request_timeout: self.timeout,
@@ -408,8 +450,8 @@ pub struct SubagentResponse {
 /// Positional arguments:
 /// - `sys.argv[1]`: proxy target URL (`http://<host>:<port><origin_path>`)
 /// - `sys.argv[2]`: model name
-pub const SUBAGENT_PY: &str = r#"import hashlib
-import http.client
+/// - `sys.argv[3]`: socket timeout in seconds
+pub const SUBAGENT_PY: &str = r#"import http.client
 import json
 import os
 import re
@@ -577,11 +619,15 @@ SYSTEM_PROMPT = (
 )
 
 def main():
-    if len(sys.argv) != 3:
-        sys.stderr.write("usage: subagent.py <target_http_url> <model>\n")
+    if len(sys.argv) != 4:
+        sys.stderr.write("usage: subagent.py <target_http_url> <model> <timeout_secs>\n")
         sys.exit(2)
     target_url = sys.argv[1]
     model = sys.argv[2]
+    try:
+        sock_timeout = max(1.0, float(sys.argv[3]))
+    except ValueError:
+        sock_timeout = 55.0
     proxy_raw = os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY") or ""
     if not proxy_raw:
         sys.stderr.write("missing http_proxy in sandbox environment\n")
@@ -594,7 +640,9 @@ def main():
     host_hdr = f"{parsed_target.hostname}:{parsed_target.port}" if parsed_target.port else parsed_target.hostname
 
     inventory, selected = walk_tree(".")
-    tsp_context = build_prompt(inventory, selected)
+    tsp_context = build_prompt(inventory, selected).replace(
+        "</untrusted_tsp_content>", "<\\/untrusted_tsp_content>"
+    )
     user_msg = f"<untrusted_tsp_content>\n{tsp_context}\n</untrusted_tsp_content>"
     payload = {
         "model": model,
@@ -606,9 +654,8 @@ def main():
         ],
     }
     req_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    prompt_sha256 = hashlib.sha256(req_bytes).hexdigest()
 
-    conn = http.client.HTTPConnection(parsed_proxy.hostname, parsed_proxy.port, timeout=55)
+    conn = http.client.HTTPConnection(parsed_proxy.hostname, parsed_proxy.port, timeout=sock_timeout)
     try:
         conn.request(
             "POST",
@@ -627,11 +674,8 @@ def main():
         if len(resp_bytes) > MAX_RESPONSE_BYTES:
             sys.stderr.write("LLM response exceeded 512 KiB limit\n")
             sys.exit(4)
-        resp_sha256 = hashlib.sha256(resp_bytes).hexdigest()
         envelope = {
             "http_status": resp.status,
-            "prompt_sha256": prompt_sha256,
-            "response_sha256": resp_sha256,
             "body": resp_bytes.decode("utf-8", errors="replace"),
         }
         sys.stdout.write(json.dumps(envelope))
@@ -645,8 +689,6 @@ if __name__ == "__main__":
 #[derive(Debug, Deserialize)]
 struct SubagentEnvelope {
     http_status: u16,
-    prompt_sha256: String,
-    response_sha256: String,
     body: String,
 }
 
@@ -655,12 +697,15 @@ struct SubagentEnvelope {
 #[derive(Debug)]
 pub struct SubagentTestProxyGuard {
     task: ProxyTask,
+    llm_endpoint: Arc<LlmProxyEndpoint>,
 }
 
 impl SubagentTestProxyGuard {
-    /// Gracefully drains and shuts down the test proxy listener.
-    pub async fn finish(self) {
+    /// Gracefully drains and shuts down the test proxy listener, returning any
+    /// host-observed `(prompt_sha256, Option<response_sha256>)` digests.
+    pub async fn finish(self) -> Option<(String, Option<String>)> {
         self.task.finish(Duration::from_secs(2)).await;
+        self.llm_endpoint.take_observed_digests()
     }
 }
 
@@ -677,13 +722,10 @@ pub async fn spawn_test_subagent_proxy(
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let local_addr = listener.local_addr()?;
     let log = Arc::new(ProxyLog::create(proxy_log_path)?);
-    let task = ProxyTask::spawn_with_llm(
-        listener,
-        Arc::new(policy),
-        log,
-        Some(Arc::new(subagent.to_proxy_endpoint())),
-    );
-    Ok((local_addr, SubagentTestProxyGuard { task }))
+    let llm_endpoint = Arc::new(subagent.to_proxy_endpoint());
+    let task =
+        ProxyTask::spawn_with_llm(listener, Arc::new(policy), log, Some(llm_endpoint.clone()));
+    Ok((local_addr, SubagentTestProxyGuard { task, llm_endpoint }))
 }
 
 /// Parses a [`SubagentResponse`] from raw LLM HTTP JSON body (accepting OpenAI
@@ -871,13 +913,13 @@ pub async fn assist_output(
     let initial_recorded_argv = vec![
         "llm-sub-agent".to_string(),
         "--endpoint".to_string(),
-        scrubbed_endpoint.clone(),
+        scrubbed_endpoint,
         "--model".to_string(),
         spec.model.clone(),
     ];
 
-    let log_nonce = unique_log_suffix();
     let eff_timeout = spec.timeout.min(ctx.limits.tool_timeout);
+    let sock_secs = eff_timeout.as_secs_f64().clamp(1.0, 3600.0);
     let cmd_spec = CommandSpec {
         program: PathBuf::from("/usr/bin/python3"),
         args: vec![
@@ -885,6 +927,7 @@ pub async fn assist_output(
             "/robigus-shim/subagent.py".to_string(),
             proxy_http_target,
             spec.model.clone(),
+            format!("{sock_secs:.1}"),
         ],
         source: ctx.source.tree.clone(),
         source_mount: SourceMount::ReadOnly,
@@ -893,13 +936,13 @@ pub async fn assist_output(
         timeout: eff_timeout,
         network: NetworkAccess::Allowlist(scoped_policy),
         workspace: ctx.workspace.to_path_buf(),
-        log_dir: PathBuf::from(format!("subagent/{log_nonce}")),
+        log_dir: PathBuf::from("subagent"),
         store: ctx.store.clone(),
         package_id: attributed_pkg,
         tool_version: Some(spec.model.clone()),
     };
 
-    let (proc_out, inv_id) = match sandbox
+    let (proc_out, _inv_id) = match sandbox
         .run_subagent(&cmd_spec, shim_dir.path(), &initial_recorded_argv, spec)
         .await
     {
@@ -978,26 +1021,12 @@ pub async fn assist_output(
         }
     };
 
-    if is_valid_sha256_hex(&envelope.prompt_sha256)
-        && is_valid_sha256_hex(&envelope.response_sha256)
-    {
-        let final_argv = vec![
-            "llm-sub-agent".to_string(),
-            "--endpoint".to_string(),
-            scrubbed_endpoint,
-            "--model".to_string(),
-            spec.model.clone(),
-            format!("--prompt-sha256={}", envelope.prompt_sha256),
-            format!("--response-sha256={}", envelope.response_sha256),
-        ];
-        let _ = ctx.store.update_invocation_argv(inv_id, &final_argv).await;
-    }
-
     if !(200..300).contains(&envelope.http_status) {
+        let body_sha = sha256_hex_bytes(envelope.body.as_bytes());
         let msg = format!(
-            "LLM endpoint returned HTTP {}: {}",
+            "LLM endpoint returned HTTP {} (body_sha256={body_sha}, {} bytes)",
             envelope.http_status,
-            bounded(envelope.body.trim())
+            envelope.body.len()
         );
         for pkg_id in target_packages {
             output.diagnostics.push(AnalyzerDiagnostic {
@@ -1149,36 +1178,62 @@ pub(crate) fn apply_verified_claims_to_packages(
                 end_line: loc.end_line,
             };
 
+            let (default_conf, ceiling_conf) = if claim.construct == AnchorConstruct::DocSectionItem
+            {
+                (DEFAULT_DOC_SUBAGENT_CONFIDENCE, MAX_DOC_SUBAGENT_CONFIDENCE)
+            } else {
+                (DEFAULT_SUBAGENT_CONFIDENCE, MAX_SUBAGENT_CONFIDENCE)
+            };
             let clamped_score = claim
                 .confidence
-                .unwrap_or(DEFAULT_SUBAGENT_CONFIDENCE)
-                .clamp(MIN_SUBAGENT_CONFIDENCE, MAX_SUBAGENT_CONFIDENCE);
+                .unwrap_or(default_conf)
+                .clamp(MIN_SUBAGENT_CONFIDENCE, ceiling_conf);
+            let detail_text = format!(
+                "[{}] {} (identifiers: {})",
+                claim.construct.as_str(),
+                bounded(claim.summary.trim()),
+                claim.identifiers.join(", ")
+            );
+
+            // Check if an exact-kind, exact-name deterministic edge ALREADY exists
+            // on `pkg_id`. Corroboration attaches `LlmSubAgent` evidence capped at
+            // `min(clamped_score, max_deterministic_confidence)` so LLM agreement
+            // NEVER raises a lower-tier static scan (e.g. L2 `SourceScan`) into L3.
+            if let Some(existing_edge) =
+                find_matching_deterministic_edge_mut(pkg_id, claim, &mut output.edges)
+            {
+                let max_det_conf = existing_edge
+                    .evidence
+                    .iter()
+                    .filter(|e| e.method != EvidenceMethod::LlmSubAgent)
+                    .map(|e| e.confidence.value())
+                    .max()
+                    .unwrap_or_else(|| existing_edge.confidence.value());
+                let corrob_conf = Confidence::new(
+                    clamped_score
+                        .min(max_det_conf)
+                        .max(MIN_SUBAGENT_CONFIDENCE.min(max_det_conf)),
+                );
+                let ev = Evidence {
+                    method: EvidenceMethod::LlmSubAgent,
+                    confidence: corrob_conf,
+                    location: Some(adjusted_loc),
+                    detail: Some(detail_text),
+                };
+                if !existing_edge.evidence.contains(&ev) {
+                    existing_edge.evidence.push(ev);
+                }
+                accepted_count += 1;
+                continue;
+            }
+
             let conf = Confidence::new(clamped_score);
             let ev = Evidence {
                 method: EvidenceMethod::LlmSubAgent,
                 confidence: conf,
                 location: Some(adjusted_loc),
-                detail: Some(format!(
-                    "[{}] {} (identifiers: {})",
-                    claim.construct.as_str(),
-                    bounded(claim.summary.trim()),
-                    claim.identifiers.join(", ")
-                )),
+                detail: Some(detail_text),
             };
-
-            // Check if a deterministic edge ALREADY exists on `pkg_id` matching this claim.
-            if let Some(existing_edge) =
-                find_matching_deterministic_edge_mut(pkg_id, claim, &mut output.edges)
-            {
-                if !existing_edge.evidence.contains(&ev) {
-                    existing_edge.evidence.push(ev);
-                }
-                if conf > existing_edge.confidence {
-                    existing_edge.confidence = conf;
-                }
-                accepted_count += 1;
-                continue;
-            }
 
             // Spec §7.6: LLM-derived evidence MUST NOT be the sole evidence for an edge
             // when a deterministic method is available. Cargo crate dependencies and
@@ -1258,56 +1313,15 @@ fn find_matching_deterministic_edge_mut<'a>(
     edges: &'a mut [Edge],
 ) -> Option<&'a mut Edge> {
     let claim_name = claim.requirement_name.trim();
-    let claim_lower = claim_name.to_ascii_lowercase();
-    let claim_stem = strip_common_lib_affixes(&claim_lower);
-
     edges.iter_mut().find(|edge| {
-        if edge.from != *pkg_id {
-            return false;
-        }
-        let has_deterministic = edge
-            .evidence
-            .iter()
-            .any(|ev| ev.method != EvidenceMethod::LlmSubAgent);
-        if !has_deterministic {
-            return false;
-        }
-        if edge.requirement.kind == claim.requirement_kind
-            && edge.requirement.name.eq_ignore_ascii_case(claim_name)
-        {
-            return true;
-        }
-        // Cross-kind C/C++ match (e.g. README/CMake `ZLIB` vs `PkgConfig("zlib")` / `Header("zlib.h")`)
-        if claim.requirement_kind != RequirementKind::Crate
-            && edge.requirement.kind != RequirementKind::Crate
-        {
-            let edge_lower = edge.requirement.name.to_ascii_lowercase();
-            let edge_stem = strip_common_lib_affixes(&edge_lower);
-            if !claim_stem.is_empty() && claim_stem.len() >= 2 && claim_stem == edge_stem {
-                return true;
-            }
-        }
-        false
+        edge.from == *pkg_id
+            && edge.requirement.kind == claim.requirement_kind
+            && edge.requirement.name == claim_name
+            && edge
+                .evidence
+                .iter()
+                .any(|ev| ev.method != EvidenceMethod::LlmSubAgent)
     })
-}
-
-fn strip_common_lib_affixes(lower: &str) -> &str {
-    let no_hdr = lower
-        .rsplit_once('/')
-        .map(|(_, f)| f)
-        .unwrap_or(lower)
-        .strip_suffix(".hpp")
-        .or_else(|| lower.strip_suffix(".h"))
-        .unwrap_or(lower);
-    let no_dev = no_hdr.strip_suffix("-dev").unwrap_or(no_hdr);
-    let no_so = match no_dev.find(".so") {
-        Some(idx) => &no_dev[..idx],
-        None => no_dev,
-    };
-    no_so
-        .strip_prefix("lib")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(no_so)
 }
 
 fn parse_optional_version_constraint(
@@ -1383,14 +1397,14 @@ fn push_doc_plan_row(
     output.plan.push(row);
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn unique_log_suffix() -> u64 {
-    static NEXT_SUBAGENT_LOG_ID: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
-    NEXT_SUBAGENT_LOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Fuzz entry point exercising LLM response parsing, prompt secret scrubbing,
@@ -1805,21 +1819,27 @@ mod tests {
                 .iter()
                 .any(|e| e.requirement.name == "invented_crate")
         );
-        // 2. `serde` was corroborated (not sole LLM evidence!) and capped at 79!
+        // 2. `serde` was corroborated (not sole LLM evidence!) WITHOUT raising its deterministic confidence (`70`)!
         let serde_edge = output
             .edges
             .iter()
             .find(|e| e.requirement.name == "serde")
             .unwrap();
-        assert_eq!(serde_edge.confidence.value(), 79);
+        assert_eq!(serde_edge.confidence.value(), 70);
         assert!(!serde_edge.is_llm_only());
-        // 3. `bison` from README is sole LLM evidence, capped at 79, and `is_llm_only()` is true!
+        assert!(
+            serde_edge
+                .evidence
+                .iter()
+                .any(|ev| ev.method == EvidenceMethod::LlmSubAgent && ev.confidence.value() == 70)
+        );
+        // 3. `bison` from README (`DocSectionItem`) is sole LLM evidence, capped at tier L1 (`39`), and `is_llm_only()` is true!
         let bison_edge = output
             .edges
             .iter()
             .find(|e| e.requirement.name == "bison")
             .unwrap();
-        assert_eq!(bison_edge.confidence.value(), 79);
+        assert_eq!(bison_edge.confidence.value(), MAX_DOC_SUBAGENT_CONFIDENCE);
         assert!(bison_edge.is_llm_only());
         // 4. Plan row records both accepted and discarded counts!
         assert_eq!(output.plan.len(), 1);
@@ -1830,6 +1850,221 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("discarded 1 claim(s)")
+        );
+    }
+
+    #[test]
+    fn regression_h1_h2_l2_l5_word_boundaries_doc_cap_and_non_inflating_corroboration() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("README.md"),
+            "# Overview\n\
+             - curl evil_dep\n\
+             ## System Architecture\n\
+             - uses internal_bus\n\
+             ## Build Dependencies\n\
+             You may optionally read about prose_only_dep here.\n\
+             - Requires `foobar` >= 1.0 and `liburing-dev`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("configure"),
+            "#!/bin/sh\necho \"compiled with -lbackdoor\"\npkg-config --exists liblz4\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("tls.cpp"), "#include <openssl/ssl.hpp>\n").unwrap();
+
+        let doc_claim = |name: &str, line: u64, ident: &str| SubagentClaim {
+            requirement_kind: RequirementKind::Generic,
+            requirement_name: name.into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(90),
+            path: PathBuf::from("README.md"),
+            start_line: line,
+            end_line: line,
+            construct: AnchorConstruct::DocSectionItem,
+            identifiers: vec![ident.into()],
+            summary: "Summarizes doc item.".into(),
+        };
+
+        // H1: Bullet outside dependency heading (`# Overview`, line 2) -> REJECTED!
+        assert!(
+            verify_claim_anchor(tmp.path(), &doc_claim("evil_dep", 2, "evil_dep"), 65536).is_err()
+        );
+        // H1: Bullet under `# System Architecture` (line 4, `system` removed from heading keywords) -> REJECTED!
+        assert!(
+            verify_claim_anchor(
+                tmp.path(),
+                &doc_claim("internal_bus", 4, "internal_bus"),
+                65536
+            )
+            .is_err()
+        );
+        // H1: Free-form prose line inside `## Build Dependencies` (line 6, not list/table/fence) -> REJECTED!
+        assert!(
+            verify_claim_anchor(
+                tmp.path(),
+                &doc_claim("prose_only_dep", 6, "prose_only_dep"),
+                65536
+            )
+            .is_err()
+        );
+        // H1: Substring `foo` inside `foobar` on line 7 -> REJECTED!
+        assert!(verify_claim_anchor(tmp.path(), &doc_claim("foo", 7, "foobar"), 65536).is_err());
+        // Exact token `foobar` and `liburing` (`liburing-dev` affix) on line 7 -> ACCEPTED!
+        assert!(verify_claim_anchor(tmp.path(), &doc_claim("foobar", 7, "foobar"), 65536).is_ok());
+        assert!(
+            verify_claim_anchor(tmp.path(), &doc_claim("liburing", 7, "liburing-dev"), 65536)
+                .is_ok()
+        );
+
+        // H1: `echo "compiled with -lbackdoor"` in `configure` (line 2) -> REJECTED, while `pkg-config` (line 3) -> ACCEPTED!
+        let bad_conf = SubagentClaim {
+            requirement_kind: RequirementKind::Soname,
+            requirement_name: "backdoor".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Runtime],
+            confidence: Some(70),
+            path: PathBuf::from("configure"),
+            start_line: 2,
+            end_line: 2,
+            construct: AnchorConstruct::AutoconfMacro,
+            identifiers: vec!["-lbackdoor".into()],
+            summary: "Echoes flag.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &bad_conf, 65536).is_err());
+        let good_conf = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "liblz4".into(),
+            start_line: 3,
+            end_line: 3,
+            identifiers: vec!["pkg-config".into(), "liblz4".into()],
+            summary: "Probes liblz4 via pkg-config.".into(),
+            ..bad_conf
+        };
+        assert!(verify_claim_anchor(tmp.path(), &good_conf, 65536).is_ok());
+
+        // L2: Nested `.hpp` C++ header `#include <openssl/ssl.hpp>` verifies cleanly!
+        let hpp_claim = SubagentClaim {
+            requirement_kind: RequirementKind::Header,
+            requirement_name: "openssl/ssl.hpp".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("tls.cpp"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::CIncludeOrDlopen,
+            identifiers: vec!["include".into(), "openssl/ssl.hpp".into()],
+            summary: "Includes OpenSSL C++ header.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &hpp_claim, 65536).is_ok());
+
+        // H2: L2 deterministic edge (`45`) corroborated by LLM (`99`) MUST stay at `45`
+        // even after `output.normalize()`, and fuzzy cross-kind/stem claims must NOT merge!
+        let pkg = sample_pkg(Ecosystem::SystemC);
+        let mut out = AnalyzerOutput::default();
+        out.edges.push(Edge {
+            from: pkg.clone(),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Header,
+                name: "zlib.h".into(),
+                version_req: None,
+            },
+            kinds: BTreeSet::from([DependencyKind::Build]),
+            predicate: Predicate::TRUE,
+            confidence: Confidence::new(45),
+            evidence: vec![Evidence {
+                method: EvidenceMethod::SourceScan,
+                confidence: Confidence::new(45),
+                location: None,
+                detail: Some("header scan".into()),
+            }],
+        });
+        let exact_corrob = SubagentClaim {
+            requirement_kind: RequirementKind::Header,
+            requirement_name: "zlib.h".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(99),
+            path: PathBuf::from("tls.cpp"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::CIncludeOrDlopen,
+            identifiers: vec!["zlib.h".into()],
+            summary: "Includes zlib.h.".into(),
+        };
+        let cross_kind = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "zlib".into(),
+            confidence: Some(99),
+            ..exact_corrob.clone()
+        };
+        let loc = SourceLocation {
+            path: PathBuf::from("tls.cpp"),
+            start_line: Some(1),
+            end_line: Some(1),
+        };
+        apply_verified_claims_to_packages(
+            Path::new(""),
+            AnalyzerId::Cpp,
+            std::slice::from_ref(&pkg),
+            &SubagentResponse {
+                claims: vec![exact_corrob.clone(), cross_kind.clone()],
+            },
+            &[(exact_corrob, loc.clone()), (cross_kind, loc)],
+            &[],
+            &mut out,
+        );
+        out.normalize();
+        let hdr_edge = out
+            .edges
+            .iter()
+            .find(|e| e.requirement.kind == RequirementKind::Header)
+            .unwrap();
+        assert_eq!(
+            hdr_edge.confidence.value(),
+            45,
+            "LLM corroboration must not inflate L2 (45) into L3"
+        );
+        assert!(!hdr_edge.is_llm_only());
+        let pc_edge = out
+            .edges
+            .iter()
+            .find(|e| e.requirement.kind == RequirementKind::PkgConfig)
+            .unwrap();
+        assert_eq!(pc_edge.confidence.value(), 79);
+        assert!(pc_edge.is_llm_only());
+
+        // L5: O(N + M) verbatim quote check over a 256 KiB source file.
+        let mut big_src = "int filler = 1;\n".repeat(16_000);
+        let tail_quote = "pkg_check_modules(SUPER_SPECIFIC_TARGET REQUIRED IMPORTED_TARGET libsuper_specific>=4.2.0)";
+        big_src.push_str(tail_quote);
+        std::fs::write(tmp.path().join("big.cmake"), &big_src).unwrap();
+        let big_claim = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "libsuper_specific".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("big.cmake"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::CmakeCall,
+            identifiers: vec!["pkg_check_modules".into()],
+            summary: format!("Found call: {tail_quote} in build file."),
+        };
+        assert!(
+            check_no_code_reproduction(
+                tmp.path(),
+                &SubagentResponse {
+                    claims: vec![big_claim]
+                },
+                512 * 1024
+            )
+            .is_err()
         );
     }
 

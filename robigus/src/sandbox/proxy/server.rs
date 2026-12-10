@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -25,17 +26,63 @@ const MAX_LLM_RESPONSE_BODY: usize = 512 * 1024;
 /// Longest client-supplied text copied into a log record.
 const MAX_LOGGED_TEXT: usize = 512;
 
+/// Cached sub-agent API key shared across calls using the same [`crate::SubagentSpec`].
+pub(crate) type SubagentTokenCell =
+    tokio::sync::OnceCell<Option<Arc<crate::credentials::RegistryToken>>>;
+
+/// Host-observed `(prompt_sha256, Option<response_sha256>)` captured by the proxy.
+pub(crate) type ObservedLlmDigests = std::sync::Mutex<Option<(String, Option<String>)>>;
+
 /// Scoped upstream endpoint configuration for a single sandboxed
 /// `llm-sub-agent` invocation (spec §7.6, §10.2, §17; WP-3.6).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct LlmProxyEndpoint {
     pub(crate) target_url: url::Url,
     pub(crate) host: HostName,
     pub(crate) port: u16,
     pub(crate) origin_path: String,
     pub(crate) credentials: crate::credentials::SubagentCredentialSource,
+    pub(crate) token_cache: Arc<SubagentTokenCell>,
+    pub(crate) observed_digests: Arc<ObservedLlmDigests>,
     pub(crate) allow_insecure_http_credentials: bool,
     pub(crate) request_timeout: Duration,
+}
+
+impl std::fmt::Debug for LlmProxyEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmProxyEndpoint")
+            .field("target_url", &self.target_url)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("origin_path", &self.origin_path)
+            .field("credentials", &self.credentials)
+            .field("token_cache", &"<redacted>")
+            .field(
+                "allow_insecure_http_credentials",
+                &self.allow_insecure_http_credentials,
+            )
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+impl LlmProxyEndpoint {
+    pub(crate) fn take_observed_digests(&self) -> Option<(String, Option<String>)> {
+        self.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 /// Headers never forwarded on plain HTTP requests (RFC 9110 §7.6.1), in
 /// addition to `Host`, `Proxy-*`, and any header named by `Connection`.
@@ -518,6 +565,15 @@ impl Connection {
             }
         }
 
+        // Record the host-observed request SHA-256 before contacting the upstream
+        // so `tool_invocation` reflects the exact wire payload rather than
+        // trusting self-reported digests from inside the sandbox.
+        let prompt_sha256 = sha256_hex(&body);
+        *llm.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((prompt_sha256.clone(), None));
+
         let addresses = match resolve_validated_addresses(&self.policy, &llm.host, llm.port).await {
             Ok(addrs) => addrs,
             Err(refusal) => {
@@ -533,8 +589,12 @@ impl Connection {
             return;
         };
 
-        let token = match crate::credentials::obtain_subagent_token(&llm.credentials).await {
-            Ok(tok) => tok,
+        let token = match llm
+            .token_cache
+            .get_or_try_init(|| crate::credentials::obtain_subagent_token(&llm.credentials))
+            .await
+        {
+            Ok(tok) => tok.clone(),
             Err(reason) => {
                 let refusal = Refusal::failed(502, format!("LLM credential error: {reason}"));
                 self.log_refusal(&request.summary(), &refusal);
@@ -648,13 +708,19 @@ impl Connection {
             }
         }
 
-        // Scrub any echoed API key from the response body before relaying it into the sandbox.
+        // Scrub any echoed API key from the response body before relaying it into the sandbox,
+        // and record the host-observed SHA-256 of the scrubbed response bytes.
         let safe_body = if let Some(ref tok) = token {
             let text = String::from_utf8_lossy(&resp_bytes);
             tok.redact(&text).into_bytes()
         } else {
             resp_bytes
         };
+        let resp_sha256 = sha256_hex(&safe_body);
+        *llm.observed_digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((prompt_sha256, Some(resp_sha256)));
         let resp_len = u64::try_from(safe_body.len()).unwrap_or(u64::MAX);
         let reason_phrase = http_reason_phrase(status_code);
         let resp_head = format!(

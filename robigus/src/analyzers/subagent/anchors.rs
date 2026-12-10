@@ -184,13 +184,35 @@ fn contains_verbatim_source_quote(summary: &str, source_text: &str) -> bool {
     let norm_summary = collapse_ws(summary);
     let norm_source = collapse_ws(source_text);
 
-    // 1. Any contiguous >= 80-char whitespace-normalized excerpt copied from the file.
-    if norm_summary.chars().count() >= MIN_VERBATIM_QUOTE_CHARS {
-        let summary_chars: Vec<char> = norm_summary.chars().collect();
-        for win in summary_chars.windows(MIN_VERBATIM_QUOTE_CHARS) {
-            let needle: String = win.iter().collect();
-            if norm_source.contains(&needle) {
-                return true;
+    // 1. Any contiguous >= 80-char whitespace-normalized excerpt copied from the file
+    //    (computed in O(N + M) via a HashSet of summary windows and one linear pass
+    //    over `norm_source`'s char offsets).
+    let summary_offsets: Vec<usize> = norm_summary
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(norm_summary.len()))
+        .collect();
+    if summary_offsets.len().saturating_sub(1) >= MIN_VERBATIM_QUOTE_CHARS {
+        let mut summary_windows = std::collections::HashSet::with_capacity(
+            summary_offsets.len() - MIN_VERBATIM_QUOTE_CHARS,
+        );
+        for i in 0..=(summary_offsets.len() - 1 - MIN_VERBATIM_QUOTE_CHARS) {
+            let start = summary_offsets[i];
+            let end = summary_offsets[i + MIN_VERBATIM_QUOTE_CHARS];
+            summary_windows.insert(&norm_summary[start..end]);
+        }
+        let source_offsets: Vec<usize> = norm_source
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(norm_source.len()))
+            .collect();
+        if source_offsets.len().saturating_sub(1) >= MIN_VERBATIM_QUOTE_CHARS {
+            for i in 0..=(source_offsets.len() - 1 - MIN_VERBATIM_QUOTE_CHARS) {
+                let start = source_offsets[i];
+                let end = source_offsets[i + MIN_VERBATIM_QUOTE_CHARS];
+                if summary_windows.contains(&norm_source[start..end]) {
+                    return true;
+                }
             }
         }
     }
@@ -602,22 +624,27 @@ fn contains_token_or_stem(normalized_hay: &str, needle: &str) -> bool {
         return false;
     }
     if trimmed.contains(' ') {
-        return normalized_hay.contains(trimmed);
+        let hay_words: Vec<&str> = normalized_hay.split_whitespace().collect();
+        let needle_words: Vec<&str> = trimmed.split_whitespace().collect();
+        if needle_words.is_empty() || hay_words.len() < needle_words.len() {
+            return false;
+        }
+        return hay_words
+            .windows(needle_words.len())
+            .any(|win| win == needle_words.as_slice());
     }
-    // Single-character library stems (e.g. `z` or `m` from `libz.so.1` / `-lm`)
-    // must match as a standalone token or `-l<stem>` token (`lz`, `lm`) so `"z"`
-    // cannot accidentally match `"size"`.
+    let dash_l = format!("l{trimmed}");
     if trimmed.len() <= 2 {
-        let dash_l = format!("l{trimmed}");
         normalized_hay
             .split_whitespace()
             .any(|tok| tok == trimmed || tok == dash_l)
     } else {
         normalized_hay.split_whitespace().any(|tok| {
             tok == trimmed
+                || tok == dash_l
                 || tok.strip_prefix("lib") == Some(trimmed)
                 || tok.strip_suffix("_dev") == Some(trimmed)
-                || tok.contains(trimmed)
+                || tok.strip_prefix("lib").and_then(|s| s.strip_suffix("_dev")) == Some(trimmed)
         })
     }
 }
@@ -833,13 +860,18 @@ fn parse_autoconf_constructs(content: &str) -> Vec<ParsedSpan> {
         if t.is_empty() {
             continue;
         }
-        if t.contains("pkg-config")
-            || t.contains("$PKG_CONFIG")
-            || t.starts_with("LIBS=")
+        let is_pkg_config_probe = t.split_whitespace().any(|w| {
+            w == "pkg-config"
+                || w.ends_with("/pkg-config")
+                || w == "$PKG_CONFIG"
+                || w == "\"$PKG_CONFIG\""
+                || w == "${PKG_CONFIG}"
+        });
+        let is_libs_assign = t.starts_with("LIBS=")
             || t.starts_with("LDFLAGS=")
-            || t.split_whitespace()
-                .any(|w| w.starts_with("-l") && w.len() > 2)
-        {
+            || t.starts_with("PKG_LIBS=")
+            || t.starts_with("LDLIBS=");
+        if is_pkg_config_probe || is_libs_assign {
             let ln = u64::try_from(idx + 1).unwrap_or(1);
             spans.push(ParsedSpan {
                 start_line: ln,
@@ -1369,7 +1401,10 @@ fn parse_doc_section_items(content: &str) -> Vec<ParsedSpan> {
                 .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()));
         let is_table_row = trimmed.starts_with('|') && trimmed.ends_with('|');
 
-        if is_list_item || is_table_row || in_dep_section {
+        // Require BOTH an enclosing dependency/prerequisite/build heading AND a
+        // structured list or table item so arbitrary prose or non-dependency
+        // bullet lists cannot satisfy `DocSectionItem`.
+        if in_dep_section && (is_list_item || is_table_row) {
             spans.push(ParsedSpan {
                 start_line: ln,
                 end_line: ln,
@@ -1384,8 +1419,7 @@ fn parse_doc_section_items(content: &str) -> Vec<ParsedSpan> {
 fn is_dependency_or_build_heading(heading: &str) -> bool {
     let lower = heading.to_ascii_lowercase();
     [
-        "depend", "prereq", "require", "build", "install", "compil", "package", "librar", "system",
-        "tool", "setup",
+        "depend", "prereq", "require", "build", "install", "compil", "package", "librar",
     ]
     .iter()
     .any(|kw| lower.contains(kw))

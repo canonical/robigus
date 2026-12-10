@@ -30,12 +30,12 @@ pub use observation::{
     parse_pkg_config_invocation, soname_link_stem,
 };
 pub use subagent::{
-    AnchorConstruct, AnchorVerificationError, DEFAULT_MAX_SUBAGENT_CALLS,
-    DEFAULT_SUBAGENT_CONFIDENCE, DEFAULT_SUBAGENT_TIMEOUT, MAX_ANCHOR_SPAN_LINES,
-    MAX_CLAIM_IDENTIFIERS, MAX_RESPONSE_CLAIMS, MAX_SUBAGENT_CONFIDENCE, MAX_SUMMARY_CHARS,
-    MIN_SUBAGENT_CONFIDENCE, MIN_VERBATIM_QUOTE_CHARS, NoCodeReproductionError, SubagentClaim,
-    SubagentEndpointPolicy, SubagentResponse, SubagentSpec, assist_output,
-    check_no_code_reproduction, fuzz_subagent_verifiers, parse_llm_response_payload,
+    AnchorConstruct, AnchorVerificationError, DEFAULT_DOC_SUBAGENT_CONFIDENCE,
+    DEFAULT_MAX_SUBAGENT_CALLS, DEFAULT_SUBAGENT_CONFIDENCE, DEFAULT_SUBAGENT_TIMEOUT,
+    MAX_ANCHOR_SPAN_LINES, MAX_CLAIM_IDENTIFIERS, MAX_DOC_SUBAGENT_CONFIDENCE, MAX_RESPONSE_CLAIMS,
+    MAX_SUBAGENT_CONFIDENCE, MAX_SUMMARY_CHARS, MIN_SUBAGENT_CONFIDENCE, MIN_VERBATIM_QUOTE_CHARS,
+    NoCodeReproductionError, SubagentClaim, SubagentEndpointPolicy, SubagentResponse, SubagentSpec,
+    assist_output, check_no_code_reproduction, fuzz_subagent_verifiers, parse_llm_response_payload,
     scrub_prompt_text, verify_claim_anchor,
 };
 

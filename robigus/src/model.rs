@@ -724,6 +724,8 @@ pub enum AnalyzerId {
     Go,
     /// Node.js packages (detected only in v1).
     Node,
+    /// Markerless or ecosystem-neutral root (for example documentation-assisted analysis).
+    Generic,
 }
 
 stored_names!(AnalyzerId {
@@ -732,6 +734,7 @@ stored_names!(AnalyzerId {
     Python => "python",
     Go => "go",
     Node => "node",
+    Generic => "generic",
 });
 
 impl AnalyzerId {

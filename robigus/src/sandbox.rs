@@ -1737,7 +1737,9 @@ where
             (spec.program.to_string_lossy().into_owned(), v)
         }
     };
+    let base_argv = argv.clone();
     let llm_proxy_endpoint = subagent.map(|sup| sup.llm_endpoint);
+    let llm_for_digests = llm_proxy_endpoint.clone();
     let started_at = crate::clock::now_rfc3339().map_err(StoreError::from)?;
     let invocation_id = spec
         .store
@@ -1917,6 +1919,18 @@ where
         Some(task) => task.await.unwrap_or_default(),
         None => Vec::new(),
     };
+    if let Some(ref llm_ep) = llm_for_digests
+        && let Some((prompt_sha, maybe_resp_sha)) = llm_ep.take_observed_digests()
+    {
+        let mut updated_argv = base_argv;
+        updated_argv.push(format!("--prompt-sha256={prompt_sha}"));
+        if let Some(resp_sha) = maybe_resp_sha {
+            updated_argv.push(format!("--response-sha256={resp_sha}"));
+        }
+        spec.store
+            .update_invocation_argv(invocation_id, &updated_argv)
+            .await?;
+    }
     let status_text = match &outcome {
         Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
         Ok(ProcessStatus::Signaled) => "signaled".into(),

@@ -67,15 +67,10 @@ pub async fn run(
     } else if config.network.allowlist.is_none()
         && config.network.allow.is_empty()
         && config.network.deny.is_empty()
-        && subagent.is_none()
     {
         NetworkPolicy::Allowlist
     } else {
-        let mut policy = config.network.proxy_policy()?;
-        if let Some(ref sub) = subagent {
-            policy.ports.insert(sub.port());
-        }
-        NetworkPolicy::Custom(policy)
+        NetworkPolicy::Custom(config.network.proxy_policy()?)
     };
     let limits = config.expansion_limits(cli.jobs, args.max_depth, args.max_nodes);
     let cache = Cache::new(cli.cache.clone().unwrap_or_else(Cache::default_dir));

@@ -70,7 +70,9 @@ pub use policy::{Allowlist, DEFAULT_ALLOWLIST, HostName, ProxyPolicy};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use server::serve;
-pub(crate) use server::{LlmProxyEndpoint, ProxyLog, check_listener, serve_with_llm};
+pub(crate) use server::{
+    LlmProxyEndpoint, ProxyLog, SubagentTokenCell, check_listener, serve_with_llm,
+};
 
 /// A running proxy for one execution. Dropping it aborts every connection;
 /// [`ProxyTask::finish`] lets connections in progress complete first.
