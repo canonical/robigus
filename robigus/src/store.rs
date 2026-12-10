@@ -663,6 +663,9 @@ impl Store {
 
     /// Atomically claims one build-observation execution slot if fewer than
     /// `max_runs` slots have been claimed on this analysis store.
+    // TODO(MSRV >= 1.99.1): replace `fetch_update` with `try_update` once the
+    // workspace MSRV moves to Rust 1.99.1 or later.
+    #[allow(deprecated)]
     pub(crate) fn try_claim_observation_run(&self, max_runs: usize) -> bool {
         use std::sync::atomic::Ordering;
         self.observation_runs
