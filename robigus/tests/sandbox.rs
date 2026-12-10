@@ -1819,6 +1819,10 @@ async fn check_rlimits_and_metadata_resource_limits_posture_are_enforced_and_rec
             max_open_files: Some(8),
             ..ResourceLimits::default()
         },
+        ResourceLimits {
+            max_file_size_bytes: Some(1024),
+            ..ResourceLimits::default()
+        },
     ] {
         assert!(
             establish_sandbox_with_limits(pref, invalid).await.is_err(),
@@ -1826,13 +1830,15 @@ async fn check_rlimits_and_metadata_resource_limits_posture_are_enforced_and_rec
         );
     }
 
-    // Use 256 MiB (< 4 GiB) and pids_max = 16 to verify exact 1:1 RLIMIT_AS
-    // and per-userns RLIMIT_NPROC fork-bomb containment without any 16 GiB floor.
+    // Use 256 MiB (< 4 GiB), pids_max = 16, and max_file_size_bytes = 2 MiB to
+    // verify exact 1:1 RLIMIT_AS, per-userns RLIMIT_NPROC fork-bomb containment,
+    // and RLIMIT_FSIZE log/file-size enforcement.
     let limits = ResourceLimits {
         memory_max_bytes: Some(256 * 1024 * 1024),
         pids_max: Some(16),
         cpu_quota_percent: Some(200),
         max_open_files: Some(128),
+        max_file_size_bytes: Some(2 * 1024 * 1024),
     };
     let sandbox = match establish_sandbox_with_limits(pref, limits).await {
         Ok(sb) => sb,
@@ -1856,19 +1862,34 @@ async fn check_rlimits_and_metadata_resource_limits_posture_are_enforced_and_rec
 
     let mut fixture = Fixture::new("").await;
     let script = r#"
-import os, resource, time
+import errno, os, resource, signal, time
 
 core_cur, core_max = resource.getrlimit(resource.RLIMIT_CORE)
 nofile_cur, nofile_max = resource.getrlimit(resource.RLIMIT_NOFILE)
 cpu_cur, _ = resource.getrlimit(resource.RLIMIT_CPU)
 as_cur, as_max = resource.getrlimit(resource.RLIMIT_AS)
 nproc_cur, nproc_max = resource.getrlimit(resource.RLIMIT_NPROC)
+fsize_cur, fsize_max = resource.getrlimit(resource.RLIMIT_FSIZE)
 
 assert core_cur == 0 and core_max == 0, f"core={core_cur},{core_max}"
 assert nofile_cur <= 128 and nofile_max <= 128, f"nofile={nofile_cur},{nofile_max}"
 assert 0 < cpu_cur <= 30, f"cpu={cpu_cur}"
 assert as_cur <= 268435456 and as_max <= 268435456, f"as={as_cur},{as_max}"
 assert nproc_cur <= 16 and nproc_max <= 16, f"nproc={nproc_cur},{nproc_max}"
+assert fsize_cur <= 2097152 and fsize_max <= 2097152, f"fsize={fsize_cur},{fsize_max}"
+
+# Writing 3 MiB (> 2 MiB RLIMIT_FSIZE) must fail with EFBIG.
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+hit_efbig = False
+with open("/tmp/oversized.dat", "wb") as fh:
+    chunk = b"a" * (512 * 1024)
+    try:
+        for _ in range(6):
+            fh.write(chunk)
+            fh.flush()
+    except OSError as exc:
+        hit_efbig = (exc.errno == errno.EFBIG)
+assert hit_efbig, "expected EFBIG when exceeding RLIMIT_FSIZE"
 
 # Cgroup namespace hides host cgroup hierarchy inside the sandbox.
 cg_text = open("/proc/self/cgroup").read().strip()
@@ -1960,6 +1981,7 @@ async fn check_cgroup_v2_delegation_enforces_limits_and_cleans_up_leaf(
         pids_max: Some(pids_cap),
         cpu_quota_percent: Some(150),
         max_open_files: Some(128),
+        ..ResourceLimits::default()
     };
     let sandbox = match establish_sandbox_with_limits(pref, limits).await {
         Ok(sb) => sb,

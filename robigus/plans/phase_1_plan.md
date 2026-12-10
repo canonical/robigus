@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified locally**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) all pass local gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), and WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits) are implemented and pass local gates (including the live unprivileged `ROB_REQUIRE_NATIVE=1` sandbox, Cargo, `pkg-config`, and CLI E2E suites); WP-3.4, WP-3.6, WP-3.7, and remote CI remain.
+Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) pass all gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), WP-3.4 (sandboxed build observation with `goblin` ELF `DT_NEEDED` parsing and `pkg-config` wrapper shimming), and WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits) are implemented and pass all local gates; WP-3.6 and WP-3.7 remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -643,12 +643,12 @@ Files: `robigus/src/analyzers/observation.rs`.
 
 Tasks:
 
-- [ ] Run `configure`/`cmake`/`meson setup`/`cargo build` in the sandbox under timeouts and resource limits.
-- [ ] Parse ELF `NEEDED` entries from built artifacts with the `goblin` crate (no external `readelf` dependency — new dep to add to §6.3 table).
-- [ ] Capture `pkg-config` calls via a PATH-shimmed wrapper that logs invocations.
-- [ ] Record `tool_invocation`; `BuildObservation` evidence at L4 when cross-checked against static analysis, else L3.
+- [x] Run `configure`/`cmake`/`meson setup`/`cargo build` in the sandbox under timeouts and resource limits.
+- [x] Parse ELF `NEEDED` entries from built artifacts with the `goblin` crate (no external `readelf` dependency — new dep to add to §6.3 table).
+- [x] Capture `pkg-config` calls via a PATH-shimmed wrapper that logs invocations.
+- [x] Record `tool_invocation`; `BuildObservation` evidence at L4 when cross-checked against static analysis, else L3.
 
-Tests: fixture that builds a small C library; assert `NEEDED` extraction.
+**Status: met locally.** Implemented in `robigus/src/analyzers/observation.rs` (`goblin` `0.10` added to workspace + `AGENTS.md` §6.3) and wired into `CppAnalyzer`, `CargoAnalyzer`, `expand`, `AnalyzerLimits::{observe_build, observation_timeout, max_observations}`, `tsp-analyzer analyze --observe-build`, and `[observation]` in `config.toml`. Runs `configure` + `make`, `cmake`, `meson setup` + `meson compile`, `make`, and a single workspace-wide neutralized `cargo build --workspace` per Cargo root inside [`Sandbox::run_observed`] under `SourceMount::Scratch`, dedicated `observation_timeout` (120s default), per-analysis `max_observations` budget (16 default), and cgroup v2 / `rlimit` bounds (including `RLIMIT_FSIZE`). Mounts the `pkg-config` shim and compiler fallbacks on a read-only `/robigus-shim` overlay, streams shim records framed with a per-run `getrandom(2)` nonce over a write-only host pipe (`fd 8`; the nonce frames records but is readable by build code, so observed calls are treated as project claims and toolchain versions are trusted only before the harness's `ROBIGUS_BUILD_START` marker), kills leftover background build processes before copying in-tree `/source` ELFs, and inspects `/output` on the host after sandbox exit via `O_NOFOLLOW | O_NONBLOCK` (`S_IFREG`, caller-UID check) + `goblin`. Degrades all observation failures/partial exits to `PlanStatus::Skipped` (capping partial-build findings at L3), requires `ET_DYN` + `DT_SONAME` without static-dependency collision for in-tree soname filtering, and elevates to L4 (`85`) only when a successful build corroborates independent host-side static analysis. Verified with unit tests, fuzz coverage (`fuzz_cpp_parsers`), `tests/fixtures/cpp_observe_lib`, and live unprivileged `ROB_REQUIRE_NATIVE=1` tests in `tests/cpp_analyzer.rs`, `tests/sandbox.rs`, and `tests/integration/analyze.rs`. Not yet run in remote CI.
 
 ### WP-3.5 — Native sandbox backend and resource limits (L, ~4d)
 

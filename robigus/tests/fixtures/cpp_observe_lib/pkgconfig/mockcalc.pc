@@ -1,0 +1,5 @@
+Name: mockcalc
+Description: Mock calculation pkg-config module for WP-3.4 fixture
+Version: 2.1.0
+Libs: -lm
+Cflags: -I/source/include

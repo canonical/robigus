@@ -197,6 +197,30 @@ pub struct ProcessOutput {
     pub stderr_path: PathBuf,
 }
 
+/// Host directories mounted for a build-observation run ([`Sandbox::run_observed`];
+/// WP-3.4).
+#[derive(Debug, Clone, Copy)]
+pub struct ObservationMount<'a> {
+    /// Host directory containing the read-only `pkg-config` shim and compiler
+    /// fallback symlinks, mounted as a private `nodev,nosuid` read-only overlay
+    /// at `/robigus-shim`.
+    pub ro_shim_dir: &'a Path,
+    /// Empty ephemeral host directory mounted at `/output` (`nosuid,nodev`) so
+    /// the host can inspect built ELF binaries with `O_NOFOLLOW` after every
+    /// sandbox process has terminated.
+    pub output_dir: &'a Path,
+}
+
+/// Result of [`Sandbox::run_observed`], pairing [`ProcessOutput`] with bytes
+/// drained from the write-only shim pipe (`SHIM_LOG_FD`).
+#[derive(Debug, Clone)]
+pub struct ObservedProcessOutput {
+    /// Process exit status and `stdout.log` / `stderr.log` paths.
+    pub process: ProcessOutput,
+    /// Bounded bytes written to the shim log pipe (`<= 1 MiB`).
+    pub shim_log: Vec<u8>,
+}
+
 /// Failure to prepare, launch, or record an execution.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
@@ -260,6 +284,20 @@ pub trait Sandbox: Send + Sync {
     /// rejected, or could not be set up, supervised or recorded. The command
     /// never runs outside the sandbox.
     async fn run(&self, command: &CommandSpec) -> Result<ProcessOutput, SandboxError>;
+
+    /// Runs a build-observation command with a read-only `/robigus-shim`
+    /// overlay, an ephemeral `/output` collection directory, and an append-only
+    /// host pipe on descriptor `8` for `pkg-config` shim records (WP-3.4).
+    async fn run_observed(
+        &self,
+        command: &CommandSpec,
+        observation: ObservationMount<'_>,
+    ) -> Result<ObservedProcessOutput, SandboxError> {
+        let _ = (command, observation);
+        Err(SandboxError::InvalidCommand(
+            "this Sandbox implementation does not support run_observed".into(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -443,6 +481,7 @@ async fn probe_bwrap() -> Result<PathBuf, String> {
             status,
             Stdio::null(),
             Stdio::piped(),
+            None,
             None,
             None,
             ResourceLimits::default(),
@@ -672,14 +711,23 @@ const CONTROL_FD: i32 = 4;
 #[cfg(target_os = "linux")]
 const CGROUP_PROCS_FD: i32 = 5;
 
+/// Descriptor number of the write-only `pkg-config` shim pipe inside
+/// [`Sandbox::run_observed`].
+pub(crate) const SHIM_LOG_FD: i32 = 8;
+
+/// Maximum bytes retained from the shim pipe per [`Sandbox::run_observed`] run.
+#[cfg(target_os = "linux")]
+const SHIM_LOG_LIMIT: usize = 1024 * 1024;
+
 /// Fixed `util-linux` helper used inside `bubblewrap`'s user namespace to
-/// enforce per-userns `RLIMIT_NPROC` (`--nproc`) without invoking `bash`
-/// (which would inject `SHLVL` into the clean workload environment).
+/// enforce per-userns `RLIMIT_NPROC` (`--nproc`) and `RLIMIT_FSIZE` (`--fsize`)
+/// without invoking `bash` (which would inject `SHLVL` into the clean workload
+/// environment).
 const PRLIMIT: &str = "/usr/bin/prlimit";
 
 #[cfg(target_os = "linux")]
-fn clamped_nproc(desired: u64) -> u64 {
-    let current = rustix::process::getrlimit(rustix::process::Resource::Nproc);
+fn clamped_rlimit(resource: rustix::process::Resource, desired: u64) -> u64 {
+    let current = rustix::process::getrlimit(resource);
     match current.maximum {
         Some(max) => desired.min(max),
         None => desired,
@@ -807,6 +855,7 @@ fn isolated_command(
     stdout: Stdio,
     stderr: Stdio,
     network: Option<(std::os::fd::OwnedFd, &Path)>,
+    obs_mounts: Option<(&Path, &Path, std::os::fd::OwnedFd)>,
     cgroup_procs: Option<std::fs::File>,
     limits: ResourceLimits,
     timeout: Duration,
@@ -815,7 +864,7 @@ fn isolated_command(
     let filter = crate::sandbox_seccomp::filter_file()?;
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = cgroup_procs;
+        let _ = (obs_mounts, cgroup_procs);
         return Err("bubblewrap sandboxing requires Linux".into());
     }
 
@@ -836,6 +885,16 @@ fn isolated_command(
             });
             keep.push_str(&format!(" {CONTROL_FD}"));
             Some(ca_certs)
+        } else {
+            None
+        };
+        let obs_dirs = if let Some((ro_shim, out_dir, shim_fd)) = obs_mounts {
+            mappings.push(FdMapping {
+                parent_fd: shim_fd,
+                child_fd: SHIM_LOG_FD,
+            });
+            keep.push_str(&format!(" {SHIM_LOG_FD}"));
+            Some((ro_shim, out_dir))
         } else {
             None
         };
@@ -902,8 +961,13 @@ fn isolated_command(
         mount_runtime(&mut cmd, empty)?;
         let scratch_size = limits.scratch_tmpfs_bytes().to_string();
         cmd.args(["--proc", "/proc", "--dev", "/dev"]);
-        for dir in ["/tmp", "/output", "/cargo", "/home"] {
+        for dir in ["/tmp", "/cargo", "/home"] {
             cmd.args(["--size", &scratch_size, "--tmpfs", dir]);
+        }
+        if let Some((_, out_dir)) = obs_dirs {
+            cmd.arg("--bind").arg(out_dir).arg("/output");
+        } else {
+            cmd.args(["--size", &scratch_size, "--tmpfs", "/output"]);
         }
         cmd.args(["--dir", "/home/sandbox"]);
         match source_mount {
@@ -914,6 +978,9 @@ fn isolated_command(
         }
         if let Some(ca_certs) = ca_certs {
             overlay_tree(&mut cmd, ca_certs, empty, Path::new(CA_CERTIFICATES));
+        }
+        if let Some((ro_shim, _)) = obs_dirs {
+            overlay_tree(&mut cmd, ro_shim, empty, Path::new("/robigus-shim"));
         }
         for (key, value) in env {
             cmd.arg("--setenv").arg(key).arg(value);
@@ -1094,26 +1161,18 @@ impl Drop for ChildGuard {
     }
 }
 
-#[async_trait]
-impl Sandbox for BwrapSandbox {
-    fn mode(&self) -> SandboxMode {
-        SandboxMode::Bwrap
-    }
-
-    fn sandbox_source_root(&self) -> Option<&Path> {
-        Some(Path::new("/source"))
-    }
-
-    fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
-        Some(self.cgroups.status())
-    }
-
-    async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+impl BwrapSandbox {
+    async fn execute(
+        &self,
+        spec: &CommandSpec,
+        obs: Option<ObservationMount<'_>>,
+    ) -> Result<ObservedProcessOutput, SandboxError> {
         let limits = self.cgroups.limits();
         run_supervised(
             SandboxMode::Bwrap,
             &self.cgroups,
             spec,
+            obs,
             "bwrap-status.jsonl",
             |cause, stderr_path| SandboxError::BwrapSetup { cause, stderr_path },
             |prepared| {
@@ -1130,6 +1189,7 @@ impl Sandbox for BwrapSandbox {
                     Stdio::from(prepared.stdout),
                     Stdio::from(prepared.stderr),
                     prepared.network_mount,
+                    prepared.obs_mounts,
                     prepared.cgroup_procs_file,
                     limits,
                     spec.timeout,
@@ -1138,11 +1198,20 @@ impl Sandbox for BwrapSandbox {
                 #[cfg(unix)]
                 cmd.process_group(0);
                 #[cfg(target_os = "linux")]
-                if let Some(nproc) = limits.effective_rlimits(spec.timeout).nproc {
-                    let bounded = clamped_nproc(nproc);
-                    cmd.arg(PRLIMIT)
-                        .arg(format!("--nproc={bounded}:{bounded}"))
-                        .arg("--");
+                {
+                    let eff = limits.effective_rlimits(spec.timeout);
+                    if eff.nproc.is_some() || eff.fsize_bytes.is_some() {
+                        cmd.arg(PRLIMIT);
+                        if let Some(nproc) = eff.nproc {
+                            let b = clamped_rlimit(rustix::process::Resource::Nproc, nproc);
+                            cmd.arg(format!("--nproc={b}:{b}"));
+                        }
+                        if let Some(fsize) = eff.fsize_bytes {
+                            let b = clamped_rlimit(rustix::process::Resource::Fsize, fsize);
+                            cmd.arg(format!("--fsize={b}:{b}"));
+                        }
+                        cmd.arg("--");
+                    }
                 }
                 if prepared.is_networked {
                     cmd.args([
@@ -1179,9 +1248,9 @@ impl Sandbox for BwrapSandbox {
 }
 
 #[async_trait]
-impl Sandbox for native::NativeSandbox {
+impl Sandbox for BwrapSandbox {
     fn mode(&self) -> SandboxMode {
-        SandboxMode::Native
+        SandboxMode::Bwrap
     }
 
     fn sandbox_source_root(&self) -> Option<&Path> {
@@ -1193,11 +1262,30 @@ impl Sandbox for native::NativeSandbox {
     }
 
     async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+        Ok(self.execute(spec, None).await?.process)
+    }
+
+    async fn run_observed(
+        &self,
+        spec: &CommandSpec,
+        observation: ObservationMount<'_>,
+    ) -> Result<ObservedProcessOutput, SandboxError> {
+        self.execute(spec, Some(observation)).await
+    }
+}
+
+impl native::NativeSandbox {
+    async fn execute(
+        &self,
+        spec: &CommandSpec,
+        obs: Option<ObservationMount<'_>>,
+    ) -> Result<ObservedProcessOutput, SandboxError> {
         let limits = self.cgroups.limits();
         run_supervised(
             SandboxMode::Native,
             &self.cgroups,
             spec,
+            obs,
             "native-status.jsonl",
             |cause, stderr_path| SandboxError::NativeSetup { cause, stderr_path },
             |prepared| {
@@ -1214,6 +1302,7 @@ impl Sandbox for native::NativeSandbox {
                         Stdio::from(prepared.stdout),
                         Stdio::from(prepared.stderr),
                         prepared.network_mount,
+                        prepared.obs_mounts,
                         prepared.cgroup_procs_file,
                         limits,
                         spec.timeout,
@@ -1234,6 +1323,33 @@ impl Sandbox for native::NativeSandbox {
             },
         )
         .await
+    }
+}
+
+#[async_trait]
+impl Sandbox for native::NativeSandbox {
+    fn mode(&self) -> SandboxMode {
+        SandboxMode::Native
+    }
+
+    fn sandbox_source_root(&self) -> Option<&Path> {
+        Some(Path::new("/source"))
+    }
+
+    fn resource_limits_status(&self) -> Option<ResourceLimitsStatus> {
+        Some(self.cgroups.status())
+    }
+
+    async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+        Ok(self.execute(spec, None).await?.process)
+    }
+
+    async fn run_observed(
+        &self,
+        spec: &CommandSpec,
+        observation: ObservationMount<'_>,
+    ) -> Result<ObservedProcessOutput, SandboxError> {
+        self.execute(spec, Some(observation)).await
     }
 }
 
@@ -1258,10 +1374,8 @@ struct PreparedExecution<'a> {
     status_file: std::fs::File,
     cgroup_procs_file: Option<std::fs::File>,
     is_networked: bool,
-    #[cfg(target_os = "linux")]
     network_mount: Option<(std::os::fd::OwnedFd, &'a Path)>,
-    #[cfg(not(target_os = "linux"))]
-    network_mount: Option<(std::os::fd::OwnedFd, &'a Path)>,
+    obs_mounts: Option<(&'a Path, &'a Path, std::os::fd::OwnedFd)>,
 }
 
 struct SpawnedSupervisor {
@@ -1273,10 +1387,11 @@ async fn run_supervised<MakeErr, SpawnFn>(
     mode: SandboxMode,
     cgroups: &native::CgroupManager,
     spec: &CommandSpec,
+    obs: Option<ObservationMount<'_>>,
     status_filename: &str,
     make_setup_err: MakeErr,
     spawn_fn: SpawnFn,
-) -> Result<ProcessOutput, SandboxError>
+) -> Result<ObservedProcessOutput, SandboxError>
 where
     MakeErr: Fn(String, PathBuf) -> SandboxError,
     SpawnFn: FnOnce(PreparedExecution<'_>) -> Result<SpawnedSupervisor, SpawnFailure>,
@@ -1366,6 +1481,31 @@ where
     }
 
     let source = tokio::fs::canonicalize(&spec.source).await?;
+    let canonical_obs = match obs {
+        Some(o) => {
+            let shim_meta = tokio::fs::symlink_metadata(o.ro_shim_dir).await?;
+            let out_meta = tokio::fs::symlink_metadata(o.output_dir).await?;
+            if shim_meta.file_type().is_symlink() || !shim_meta.is_dir() {
+                return Err(SandboxError::InvalidCommand(
+                    "ro_shim_dir must be an existing directory and not a symlink".into(),
+                ));
+            }
+            if out_meta.file_type().is_symlink() || !out_meta.is_dir() {
+                return Err(SandboxError::InvalidCommand(
+                    "observation output_dir must be an existing directory and not a symlink".into(),
+                ));
+            }
+            let shim_canon = tokio::fs::canonicalize(o.ro_shim_dir).await?;
+            let out_canon = tokio::fs::canonicalize(o.output_dir).await?;
+            if out_canon.starts_with(&source) || source.starts_with(&out_canon) {
+                return Err(SandboxError::InvalidCommand(
+                    "observation output_dir must be outside the source tree".into(),
+                ));
+            }
+            Some((shim_canon, out_canon))
+        }
+        None => None,
+    };
     let workdir = tokio::fs::canonicalize(source.join(&spec.source_subdir)).await?;
     if !workdir.starts_with(&source) || !workdir.is_dir() {
         return Err(SandboxError::InvalidCommand(
@@ -1479,6 +1619,42 @@ where
     #[cfg(not(target_os = "linux"))]
     let network_mount: Option<(std::os::fd::OwnedFd, &Path)> = None;
 
+    #[cfg(target_os = "linux")]
+    let (shim_drain_task, obs_mounts) = match &canonical_obs {
+        Some((ro_shim, out_dir)) => {
+            let (mut reader, writer) = std::io::pipe()?;
+            let drain = tokio::task::spawn_blocking(move || -> Vec<u8> {
+                use std::io::Read;
+                let mut retained = Vec::new();
+                let _ = (&mut reader)
+                    .take(SHIM_LOG_LIMIT as u64)
+                    .read_to_end(&mut retained);
+                // Keep draining and discarding any excess so the writer inside
+                // the sandbox never blocks on a full kernel pipe buffer.
+                let mut discard = [0u8; 4096];
+                while matches!(reader.read(&mut discard), Ok(n) if n > 0) {}
+                retained
+            });
+            (
+                Some(drain),
+                Some((
+                    ro_shim.as_path(),
+                    out_dir.as_path(),
+                    std::os::fd::OwnedFd::from(writer),
+                )),
+            )
+        }
+        None => (None, None),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (shim_drain_task, obs_mounts): (
+        Option<tokio::task::JoinHandle<Vec<u8>>>,
+        Option<(&Path, &Path, std::os::fd::OwnedFd)>,
+    ) = {
+        let _ = &canonical_obs;
+        (None, None)
+    };
+
     let relative_log = log_dir
         .strip_prefix(&workspace)
         .map_err(|error| SandboxError::InvalidCommand(error.to_string()))?;
@@ -1526,6 +1702,7 @@ where
         cgroup_procs_file,
         is_networked: network_config.is_some(),
         network_mount,
+        obs_mounts,
     });
 
     let outcome = match spawned {
@@ -1657,6 +1834,10 @@ where
         }
     };
     drop(cgroup_scope);
+    let shim_log = match shim_drain_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let status_text = match &outcome {
         Ok(ProcessStatus::Exited(code)) => format!("exit:{code}"),
         Ok(ProcessStatus::Signaled) => "signaled".into(),
@@ -1673,10 +1854,13 @@ where
             u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         )
         .await?;
-    Ok(ProcessOutput {
-        status: outcome?,
-        stdout_path,
-        stderr_path,
+    Ok(ObservedProcessOutput {
+        process: ProcessOutput {
+            status: outcome?,
+            stdout_path,
+            stderr_path,
+        },
+        shim_log,
     })
 }
 

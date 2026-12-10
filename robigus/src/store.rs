@@ -333,6 +333,7 @@ impl IntegrityReport {
 #[derive(Debug, Clone)]
 pub struct Store {
     conn: Arc<Mutex<rusqlite::Connection>>,
+    observation_runs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The persisted columns describing a package's source (spec §11.2). The
@@ -656,7 +657,22 @@ impl Store {
             .map_err(join_error)??;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            observation_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// Atomically claims one build-observation execution slot if fewer than
+    /// `max_runs` slots have been claimed on this analysis store.
+    // TODO(MSRV >= 1.99.1): replace `fetch_update` with `try_update` once the
+    // workspace MSRV moves to Rust 1.99.1 or later.
+    #[allow(deprecated)]
+    pub(crate) fn try_claim_observation_run(&self, max_runs: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        self.observation_runs
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < max_runs).then_some(cur + 1)
+            })
+            .is_ok()
     }
 
     /// Reads the analysis metadata row, if one has been written. A stored

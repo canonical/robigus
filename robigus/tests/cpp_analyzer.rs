@@ -775,5 +775,356 @@ async fn monorepo_nested_roots_and_standalone_configure_script_isolate_cleanly()
             _ => {}
         }
     }
-    let _ = PathBuf::new();
+}
+
+async fn check_sandboxed_build_observation_builds_c_library_and_shims_pkg_config(
+    pref: SandboxPreference,
+    test: &str,
+) {
+    let req_var = match pref {
+        SandboxPreference::Bwrap | SandboxPreference::Auto => "ROB_REQUIRE_BWRAP",
+        SandboxPreference::Native => "ROB_REQUIRE_NATIVE",
+    };
+    let Some(sandbox) = maybe_sandbox(pref, test).await else {
+        return;
+    };
+    for bin in ["/usr/bin/cc", "/usr/bin/make", "/usr/bin/pkg-config"] {
+        if !Path::new(bin).is_file() {
+            assert!(
+                std::env::var_os(req_var).as_deref() != Some(std::ffi::OsStr::new("1")),
+                "{test}: {bin} is required when {req_var}=1"
+            );
+            let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {bin} missing");
+            return;
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("cpp_observe_lib");
+    copy_dir_normalized(&fixture_dir("cpp_observe_lib"), &proj);
+
+    let fetched = fetch_path(&proj).await.unwrap();
+    let store = Store::open(&dir.path().join("obs.db")).await.unwrap();
+    let mut cfg = ExpandConfig::new(store.clone(), Cache::new(dir.path().join("cache")));
+    cfg.configuration
+        .env
+        .insert("PKG_CONFIG_PATH".into(), "pkgconfig".into());
+    cfg.analyzer_limits.observe_build = true;
+    cfg.sandbox = Some(Arc::from(sandbox));
+
+    let report = expand(&fetched, cfg).await.unwrap();
+    assert!(report.is_complete(), "{:?}", report.incomplete_reasons);
+    assert!(store.check().await.unwrap().is_ok());
+    assert_eq!(report.analysis.metadata.options["observe_build"], true);
+
+    // Host source directory MUST remain untouched (`SourceMount::Scratch`).
+    assert!(!proj.join("libobs_calc.so.1").exists());
+    assert!(!proj.join("obs_runner").exists());
+    assert!(!proj.join("config.mk").exists());
+
+    let unresolved = report.analysis.graph.unresolved();
+
+    // 1. In-tree built `libobs_calc.so.1` MUST NOT appear as an external requirement.
+    assert!(
+        !unresolved
+            .iter()
+            .any(|e| e.requirement.name.contains("obs_calc")),
+        "in-tree shared library leaked as external dependency: {unresolved:?}"
+    );
+
+    // 2. ELF `DT_NEEDED` `libm.so.6` cross-checked against static `AC_CHECK_LIB([m])` -> L4 (`85`).
+    let libm = unresolved
+        .iter()
+        .find(|e| {
+            e.requirement.kind == RequirementKind::Soname && e.requirement.name == "libm.so.6"
+        })
+        .expect("expected ELF DT_NEEDED libm.so.6");
+    assert_eq!(libm.confidence.value(), 85);
+    assert!(
+        libm.evidence
+            .iter()
+            .any(|ev| ev.method == EvidenceMethod::BuildObservation && ev.confidence.value() == 85)
+    );
+
+    // 3. ELF `DT_NEEDED` `libc.so.6` (not statically declared) -> L3 (`70`).
+    let libc_edge = unresolved
+        .iter()
+        .find(|e| {
+            e.requirement.kind == RequirementKind::Soname && e.requirement.name == "libc.so.6"
+        })
+        .expect("expected ELF DT_NEEDED libc.so.6");
+    assert_eq!(libc_edge.confidence.value(), 70);
+    assert!(
+        libc_edge
+            .evidence
+            .iter()
+            .all(|ev| ev.method == EvidenceMethod::BuildObservation && ev.confidence.value() == 70)
+    );
+
+    // 4. Shimmed `pkg-config`: `mockcalc` cross-checked with `configure.ac` -> L4 (`85`),
+    //    while dynamic `extraprobe` (only observed at runtime) -> L3 (`70`).
+    let mockcalc = unresolved
+        .iter()
+        .find(|e| {
+            e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "mockcalc"
+        })
+        .expect("expected PkgConfig mockcalc");
+    assert_eq!(mockcalc.confidence.value(), 85);
+    assert!(
+        mockcalc
+            .evidence
+            .iter()
+            .any(|ev| ev.method == EvidenceMethod::BuildObservation && ev.confidence.value() == 85)
+    );
+
+    let extraprobe = unresolved
+        .iter()
+        .find(|e| {
+            e.requirement.kind == RequirementKind::PkgConfig && e.requirement.name == "extraprobe"
+        })
+        .expect("expected shimmed PkgConfig extraprobe");
+    assert_eq!(extraprobe.confidence.value(), 70);
+
+    // Static L2 `SourceScan` (`Header("math.h")` at 45) coexists on the same
+    // package alongside L3 (`70`) and L4 (`85`) edges without cross-contaminating.
+    let math_hdr = unresolved
+        .iter()
+        .find(|e| e.requirement.kind == RequirementKind::Header && e.requirement.name == "math.h")
+        .expect("expected static Header math.h");
+    assert_eq!(math_hdr.confidence.value(), 45);
+
+    // 5. `BuildObservation` plan row completed and `tool_invocation` recorded.
+    let plans = store.plan_rows().await.unwrap();
+    assert!(plans.iter().any(|r| {
+        r.analyzer == AnalyzerId::Cpp
+            && r.strategy == AnalysisStrategy::BuildObservation
+            && r.build_system == Some(BuildSystem::Autotools)
+            && r.status == PlanStatus::Complete
+    }));
+    let snap = store.export_snapshot().await.unwrap();
+    assert!(
+        snap.invocations.iter().any(|inv| inv
+            .invocation
+            .argv
+            .iter()
+            .any(|a| a == "robigus-observe")
+            && inv.invocation.exit_status == "exit:0"),
+        "expected recorded build observation tool_invocation"
+    );
+    assert!(report.analysis.metadata.toolchain.contains_key("cc"));
+    assert!(report.analysis.metadata.toolchain.contains_key("make"));
+}
+
+#[tokio::test]
+async fn sandboxed_bwrap_build_observation_extracts_needed_and_shims_pkg_config() {
+    check_sandboxed_build_observation_builds_c_library_and_shims_pkg_config(
+        SandboxPreference::Bwrap,
+        "sandboxed_bwrap_build_observation_extracts_needed_and_shims_pkg_config",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sandboxed_native_build_observation_extracts_needed_and_shims_pkg_config() {
+    check_sandboxed_build_observation_builds_c_library_and_shims_pkg_config(
+        SandboxPreference::Native,
+        "sandboxed_native_build_observation_extracts_needed_and_shims_pkg_config",
+    )
+    .await;
+}
+
+async fn check_build_observation_degrades_on_timeout_and_missing_tool(
+    pref: SandboxPreference,
+    test: &str,
+) {
+    let Some(sandbox) = maybe_sandbox(pref, test).await else {
+        return;
+    };
+    let sandbox_arc: Arc<dyn Sandbox> = Arc::from(sandbox);
+
+    // 1. Build command exceeding `observation_timeout` degrades to
+    //    `PlanStatus::Skipped` without marking the statically-analyzed C package `Error`.
+    let dir = tempfile::tempdir().unwrap();
+    let slow_proj = dir.path().join("slow_make");
+    write_file(&slow_proj, "Makefile", "LDLIBS = -lm\nall:\n\tsleep 5\n");
+    let fetched_slow = fetch_path(&slow_proj).await.unwrap();
+    let slow_store = Store::open(&dir.path().join("slow.db")).await.unwrap();
+    let mut slow_cfg = ExpandConfig::new(slow_store.clone(), Cache::new(dir.path().join("c1")));
+    slow_cfg.analyzer_limits.observe_build = true;
+    slow_cfg.analyzer_limits.observation_timeout = Duration::from_millis(400);
+    slow_cfg.sandbox = Some(sandbox_arc.clone());
+
+    let slow_report = expand(&fetched_slow, slow_cfg).await.unwrap();
+    assert!(
+        slow_report.is_complete(),
+        "{:?}",
+        slow_report.incomplete_reasons
+    );
+    let slow_plans = slow_store.plan_rows().await.unwrap();
+    assert!(slow_plans.iter().any(|r| {
+        r.strategy == AnalysisStrategy::BuildObservation
+            && r.status == PlanStatus::Skipped
+            && r.detail.as_deref().is_some_and(|d| d.contains("timed out"))
+    }));
+
+    // 2. Partial failure (`exit 1`) after `configure` ran `pkg-config` on a
+    //    statically-declared module (`foo`) records `PlanStatus::Skipped` and
+    //    caps `BuildObservation` at tier L3 (`70`), NEVER promoting a failed
+    //    build to tier L4 (`85`).
+    let partial_proj = dir.path().join("partial_auto");
+    write_file(
+        &partial_proj,
+        "configure.ac",
+        "AC_INIT([part], [1.0])\nPKG_CHECK_MODULES([FOO], [foo])\n",
+    );
+    write_file(
+        &partial_proj,
+        "configure",
+        "#!/bin/sh\nprefix=partial\npkg-config --exists foo || true\npkg-config --exists \"${prefix}_mod\" || true\nexit 1\n",
+    );
+    let fetched_part = fetch_path(&partial_proj).await.unwrap();
+    let part_store = Store::open(&dir.path().join("part.db")).await.unwrap();
+    let mut part_cfg = ExpandConfig::new(part_store.clone(), Cache::new(dir.path().join("c2")));
+    part_cfg.analyzer_limits.observe_build = true;
+    part_cfg.sandbox = Some(sandbox_arc.clone());
+
+    let part_report = expand(&fetched_part, part_cfg).await.unwrap();
+    assert!(part_report.is_complete());
+    let part_plans = part_store.plan_rows().await.unwrap();
+    assert!(part_plans.iter().any(|r| {
+        r.strategy == AnalysisStrategy::BuildObservation && r.status == PlanStatus::Skipped
+    }));
+    let foo_edge = part_report
+        .analysis
+        .graph
+        .unresolved()
+        .iter()
+        .find(|e| e.requirement.name == "foo")
+        .expect("static + partial foo edge");
+    assert_eq!(
+        foo_edge.confidence.value(),
+        70,
+        "failed build must cap BuildObservation at L3 (70), not L4 (85)"
+    );
+    let part_edge = part_report
+        .analysis
+        .graph
+        .unresolved()
+        .iter()
+        .find(|e| e.requirement.name == "partial_mod")
+        .expect("partial configure pkg-config call must still be recorded");
+    assert_eq!(part_edge.confidence.value(), 70);
+
+    // 3. Hostile build attempting to overwrite `/robigus-shim/pkg-config`,
+    //    inject un-nonced records onto fd 8, emit corrupt stdout bytes, plant a
+    //    symlink in `/output`, and spawn a background sleeper cannot forge
+    //    findings or abort `expand` (review findings #1 & #2).
+    let hostile_proj = dir.path().join("hostile_auto");
+    write_file(
+        &hostile_proj,
+        "configure",
+        r#"#!/bin/sh
+if (echo pwned > /robigus-shim/pkg-config) 2>/dev/null; then
+  exit 99
+fi
+printf 'ROBIGUS_PC\037--libs\037forged_unnonced_mod\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\tcc\tFORGED-CC 0\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\trustc\tFORGED-RUSTC 0\n' >&8 2>/dev/null || true
+printf 'ROBIGUS_TC\tforged-tool\tFORGED 0\n' >&8 2>/dev/null || true
+printf '\377\000NOT_A_TAR_STREAM'
+ln -s /usr/bin/true /output/symlink_escape.so 2>/dev/null || true
+(sleep 10 &)
+p="legit"
+pkg-config --exists "${p}_mod" || true
+exit 0
+"#,
+    );
+    let fetched_hostile = fetch_path(&hostile_proj).await.unwrap();
+    let hostile_store = Store::open(&dir.path().join("hostile.db")).await.unwrap();
+    let mut hostile_cfg =
+        ExpandConfig::new(hostile_store.clone(), Cache::new(dir.path().join("c3")));
+    hostile_cfg.analyzer_limits.observe_build = true;
+    hostile_cfg.sandbox = Some(sandbox_arc.clone());
+
+    let hostile_report = expand(&fetched_hostile, hostile_cfg).await.unwrap();
+    assert!(hostile_report.is_complete());
+    let hostile_unresolved = hostile_report.analysis.graph.unresolved();
+    assert!(
+        !hostile_unresolved
+            .iter()
+            .any(|e| e.requirement.name == "forged_unnonced_mod"),
+        "un-nonced shim record should have been rejected"
+    );
+    assert!(
+        !hostile_unresolved
+            .iter()
+            .any(|e| e.requirement.name.contains("libc")),
+        "symlink `/output/symlink_escape.so -> /usr/bin/true` must be ignored by O_NOFOLLOW"
+    );
+    assert!(
+        hostile_unresolved
+            .iter()
+            .any(|e| e.requirement.name == "legit_mod" && e.confidence.value() == 70)
+    );
+    // Toolchain records written by project code after the harness's build-start
+    // marker must never reach analysis metadata. `rustc` is a known tool the
+    // autotools arm never records, so only the marker check can reject it.
+    assert!(
+        !hostile_report
+            .analysis
+            .metadata
+            .toolchain
+            .get("rustc")
+            .is_some_and(|v| v.contains("FORGED")),
+        "post-build-start rustc record was trusted"
+    );
+    let hostile_toolchain = &hostile_report.analysis.metadata.toolchain;
+    assert!(
+        !hostile_toolchain.contains_key("forged-tool")
+            && hostile_toolchain.values().all(|v| !v.contains("FORGED")),
+        "forged ROBIGUS_TC records reached metadata: {hostile_toolchain:?}"
+    );
+
+    // 4. `max_observations = 0` skips observation cleanly with diagnostic, and
+    //    custom `Sandbox` without `run_observed` (`LocalPkgConfigSandbox`)
+    //    degrades to `Skipped` rather than returning `Err`.
+    let cap_store = Store::open(&dir.path().join("cap.db")).await.unwrap();
+    let mut cap_cfg = ExpandConfig::new(cap_store.clone(), Cache::new(dir.path().join("c4")));
+    cap_cfg.analyzer_limits.observe_build = true;
+    cap_cfg.analyzer_limits.max_observations = 0;
+    cap_cfg.sandbox = Some(sandbox_arc);
+    let cap_report = expand(&fetched_hostile, cap_cfg).await.unwrap();
+    assert!(cap_report.is_complete());
+    assert!(cap_store.plan_rows().await.unwrap().iter().any(|r| {
+        r.strategy == AnalysisStrategy::BuildObservation
+            && r.status == PlanStatus::Skipped
+            && r.detail
+                .as_deref()
+                .is_some_and(|d| d.contains("max_observations"))
+    }));
+
+    let mock_store = Store::open(&dir.path().join("mock.db")).await.unwrap();
+    let mut mock_cfg = ExpandConfig::new(mock_store.clone(), Cache::new(dir.path().join("c5")));
+    mock_cfg.analyzer_limits.observe_build = true;
+    mock_cfg.sandbox = Some(Arc::new(LocalPkgConfigSandbox));
+    let mock_report = expand(&fetched_hostile, mock_cfg).await.unwrap();
+    assert!(mock_report.is_complete());
+}
+
+#[tokio::test]
+async fn sandboxed_bwrap_build_observation_degrades_on_timeout_and_partial_failure() {
+    check_build_observation_degrades_on_timeout_and_missing_tool(
+        SandboxPreference::Bwrap,
+        "sandboxed_bwrap_build_observation_degrades_on_timeout_and_partial_failure",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sandboxed_native_build_observation_degrades_on_timeout_and_partial_failure() {
+    check_build_observation_degrades_on_timeout_and_missing_tool(
+        SandboxPreference::Native,
+        "sandboxed_native_build_observation_degrades_on_timeout_and_partial_failure",
+    )
+    .await;
 }

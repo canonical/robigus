@@ -9,7 +9,7 @@ This repository is a Cargo workspace with two crates:
 
 | Crate | What it is | Status |
 |---|---|---|
-| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestones M1 and M2 are implemented, along with M3's C/C++ static + `pkg-config` analyzer and native (`Landlock` + `seccomp` + namespaces) sandbox; build observation, LLM sub-agents, and cross-validation remain in M3. |
+| [`robigus`](robigus/) | Library and `tsp-analyzer` CLI that discovers, records, and validates the complete dependency graph of a target software project (TSP). | Phase 1 in progress: Milestones M1 and M2 are implemented, along with M3's C/C++ static + `pkg-config` analyzer, native (`Landlock` + `seccomp` + namespaces) sandbox, and sandboxed build observation (`--observe-build`); LLM sub-agents and cross-validation remain in M3. |
 | [`rapt`](rapt/) | Library and `rapt` CLI for querying the Ubuntu archive: package and source records, dependencies, reverse dependencies, `madison`-style version tables. | Usable; robigus will use it for Ubuntu archive mapping in Phase 2. |
 
 The two crates are independent today. robigus answers *"what does this project depend on?"*; rapt answers *"what does Ubuntu already provide?"*. Phase 2 joins them to decide which dependencies the archive satisfies and which must be packaged.
@@ -41,9 +41,9 @@ robigus analyzes a target software project, discovers and expands its full trans
 - **Sandbox** (`sandbox`): a mandatory, fail-closed sandbox with two Linux backends — `bubblewrap` (`--sandbox bwrap`, preferred by `--sandbox auto`) and the native `Landlock` + `seccomp` + namespaces backend (`--sandbox native`) — plus cgroup v2 / `rlimit` resource bounds (see [Sandbox requirements](#sandbox-requirements)).
 - **Allowlist proxy** (`sandbox::proxy`): sandboxed commands that need the network reach it only through an allowlisting forward proxy. It enforces the host allowlist, `Host`/`CONNECT`/TLS SNI agreement and public-only upstream addresses, relays TLS without interception, and logs every request.
 - **Rust/Cargo analysis & expansion** (`analyzers::cargo`, `expand`, `analyze`): sandboxed `cargo metadata` behind the allowlist proxy (with offline `toml_edit` fallback), `Cargo.lock` v1–v4 checksum/commit verification, static `build.rs` scanning, concurrent `BTreeSet` expansion (`--jobs`), Tarjan SCC cycle completion, depth/node/time limits, resumable runs, and `print --why` feature provenance.
-- **C/C++ analysis** (`analyzers::cpp`): static CMake, Meson, Autotools, and Make dependency extraction, `#include <...>` header scanning, and sandboxed `pkg-config` version verification.
+- **C/C++ analysis & build observation** (`analyzers::cpp`, `analyzers::observation`): static CMake, Meson, Autotools, and Make dependency extraction, `#include <...>` header scanning, sandboxed `pkg-config` version verification, and opt-in sandboxed build observation (`--observe-build` / `[observation] enabled = true`) that executes `configure`/`cmake`/`meson setup`/`make`/`cargo build`, captures `pkg-config` calls via a `PATH`-shimmed wrapper, parses ELF `DT_NEEDED` entries with `goblin`, and elevates static-corroborated findings to L4 confidence.
 
-Not yet implemented: build observation (`WP-3.4`), LLM-assisted analysis (`WP-3.6`), and cross-method validation (`WP-3.7`).
+Not yet implemented: LLM-assisted analysis (`WP-3.6`) and cross-method validation (`WP-3.7`).
 
 ### `tsp-analyzer` quickstart
 

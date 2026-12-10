@@ -306,7 +306,8 @@ flowchart TD
 | Diagnostics | `miette` | 1 |
 | File traversal | `walkdir`, `ignore` | 1 |
 | pkg-config | `pkg-config` | 1 |
-| Sandbox | `landlock`, `nix`, `bubblewrap` (external) | 1 |
+| ELF inspection | `goblin` | 1 |
+| Sandbox | `landlock`, `nix`, `seccompiler`, `bubblewrap` (external) | 1 |
 | Build-file parsing | `regex`, `tree-sitter` (later) | 1–2 |
 | Ubuntu archive | `rapt`, `ubuntu-info-rust` | 2 |
 | Constraint solving | `pubgrub` or `resolvo` | 2–3 |

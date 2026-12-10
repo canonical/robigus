@@ -18,7 +18,7 @@ mod cmake;
 mod headers;
 mod make;
 mod meson;
-mod pkg_config;
+pub(crate) mod pkg_config;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,13 @@ pub fn fuzz_cpp_parsers(data: &[u8]) {
 
     let make_findings = make::scan_makefile(&text, "Makefile");
     let hdr_findings = scan_system_includes(&text);
+    let _ = crate::analyzers::observation::parse_elf_artifact(data, Path::new("fuzz.so"));
+    let fuzz_argv: Vec<String> = text
+        .split_whitespace()
+        .take(32)
+        .map(str::to_string)
+        .collect();
+    let _ = crate::analyzers::observation::parse_pkg_config_invocation(&fuzz_argv);
 
     for proj in [&cmake_proj, &meson_proj, &ac_proj, &sh_proj] {
         if let Some(name) = &proj.name {
@@ -340,21 +347,29 @@ async fn analyze_impl(
         NetworkMode::Allowlist
     };
 
-    let (touched_pkgs, canonical_tree_root, mut output) = tokio::task::spawn_blocking(move || {
-        analyze_static_blocking(
-            explicit_package,
-            is_root,
-            &source,
-            &root_rel,
-            &limits,
-            network_mode,
-        )
-    })
-    .await
-    .map_err(|error| AnalyzerError::Task(error.to_string()))??;
+    let (touched_pkgs, pkg_dirs_and_systems, canonical_tree_root, mut output) =
+        tokio::task::spawn_blocking(move || {
+            analyze_static_blocking(
+                explicit_package,
+                is_root,
+                &source,
+                &root_rel,
+                &limits,
+                network_mode,
+            )
+        })
+        .await
+        .map_err(|error| AnalyzerError::Task(error.to_string()))??;
 
     pkg_config::resolve_pkg_config_modules(&touched_pkgs, &canonical_tree_root, ctx, &mut output)
         .await?;
+    crate::analyzers::observation::observe_cpp_packages(
+        &pkg_dirs_and_systems,
+        &canonical_tree_root,
+        ctx,
+        &mut output,
+    )
+    .await;
     output.normalize();
     Ok(output)
 }
@@ -366,6 +381,13 @@ struct WalkedCppTree {
     diagnostics: Vec<AnalyzerDiagnostic>,
 }
 
+type CppStaticResult = (
+    BTreeSet<PackageId>,
+    BTreeMap<PackageId, (PathBuf, BTreeSet<BuildSystem>)>,
+    PathBuf,
+    AnalyzerOutput,
+);
+
 fn analyze_static_blocking(
     explicit_package: Option<PackageId>,
     is_root: bool,
@@ -373,7 +395,7 @@ fn analyze_static_blocking(
     root_rel: &Path,
     limits: &AnalyzerLimits,
     network_mode: NetworkMode,
-) -> Result<(BTreeSet<PackageId>, PathBuf, AnalyzerOutput), AnalyzerError> {
+) -> Result<CppStaticResult, AnalyzerError> {
     let canonical_tree_root = std::fs::canonicalize(&source.tree).map_err(|error| {
         AnalyzerError::Project(format!("cannot resolve source tree root: {error}"))
     })?;
@@ -702,8 +724,20 @@ fn analyze_static_blocking(
         output.plan.push(base_row);
     }
 
-    let touched_set: BTreeSet<PackageId> = touched_packages.into_keys().collect();
-    Ok((touched_set, canonical_tree_root, output))
+    let mut pkg_dirs_and_systems: BTreeMap<PackageId, (PathBuf, BTreeSet<BuildSystem>)> =
+        BTreeMap::new();
+    let mut touched_set = BTreeSet::new();
+    for (pkg_id, (pkg_dir, _)) in touched_packages {
+        let systems = pkg_build_systems.remove(&pkg_id).unwrap_or_default();
+        pkg_dirs_and_systems.insert(pkg_id.clone(), (pkg_dir, systems));
+        touched_set.insert(pkg_id);
+    }
+    Ok((
+        touched_set,
+        pkg_dirs_and_systems,
+        canonical_tree_root,
+        output,
+    ))
 }
 
 fn append_findings_as_edges(
@@ -1139,7 +1173,7 @@ pub(super) fn is_valid_dep_token(s: &str) -> bool {
 /// Validates a `pkg-config` module name: must satisfy [`is_valid_dep_token`]
 /// and MUST NOT end in `.pc` (case-insensitively), because `pkg-config` treats
 /// arguments ending in `.pc` as direct filesystem paths relative to CWD.
-pub(super) fn is_valid_pkg_config_module(s: &str) -> bool {
+pub(crate) fn is_valid_pkg_config_module(s: &str) -> bool {
     is_valid_dep_token(s) && !s.to_ascii_lowercase().ends_with(".pc")
 }
 

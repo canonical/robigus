@@ -649,6 +649,8 @@ fn config_rejects_unknown_fields_and_invalid_limits() {
         "[limits.sandbox]\npids_max = 2\n",
         "[limits.sandbox]\ncpu_quota_percent = 0\n",
         "[limits.sandbox]\nmax_open_files = 8\n",
+        "[limits.sandbox]\nmax_file_size = 1024\n",
+        "[observation]\ntimeout = 0\n",
     ] {
         fs::write(&config, contents).expect("invalid config fixture");
         cli(&dir)

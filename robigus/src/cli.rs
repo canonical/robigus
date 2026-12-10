@@ -41,14 +41,19 @@ wall_clock = 3600 # seconds, positive integer
 tool_timeout = 900 # seconds, positive integer
 [limits.sandbox]
 memory_max = 4294967296 # bytes, positive integer (cgroup v2 / rlimit)
-pids_max = 512 # positive integer (cgroup v2)
+pids_max = 512 # positive integer (cgroup v2 / RLIMIT_NPROC)
 cpu_quota_percent = 400 # positive integer, 100 = 1 core (cgroup v2)
 max_open_files = 1024 # positive integer (RLIMIT_NOFILE)
+max_file_size = 536870912 # bytes, positive integer (RLIMIT_FSIZE)
 [configuration]
 # Optional primary Configuration override for analyze and print:
 # arches = [\"amd64\", \"arm64\"], platform = \"linux\", series = \"noble\",
 # build-profiles = [\"nocheck\"], env = { CC = \"clang\" },
 # features = { mypkg = [\"serde\"] }
+[observation]
+enabled = false # run configure/cmake/meson/make/cargo build in the sandbox (WP-3.4)
+timeout = 120 # seconds, positive integer per observation build
+max_runs = 16 # max sandboxed build-observation runs per analysis (0 disables)
 [subagent]
 enabled = false # future opt-in placeholder; no sub-agent is invoked
 [registries.internal] # Cargo registry for `fetch crate:<name>@<version> --registry internal`
@@ -198,6 +203,7 @@ pub struct Config {
     pub configuration: ConfigurationConfig,
     pub network: NetworkConfig,
     pub limits: LimitsConfig,
+    pub observation: ObservationConfig,
     pub subagent: SubagentConfig,
     /// Named Cargo registries (spec §14), Cargo's `[registries]` syntax.
     pub registries: BTreeMap<String, RegistryConfig>,
@@ -400,6 +406,14 @@ impl NetworkConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct ObservationConfig {
+    pub enabled: bool,
+    pub timeout: Option<NonZeroU64>,
+    pub max_runs: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubagentConfig {
     pub enabled: bool,
 }
@@ -421,6 +435,7 @@ pub struct SandboxLimitsConfig {
     pub pids_max: Option<NonZeroU64>,
     pub cpu_quota_percent: Option<std::num::NonZeroU32>,
     pub max_open_files: Option<NonZeroU64>,
+    pub max_file_size: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -615,6 +630,12 @@ impl Config {
                 .max_open_files
                 .map(NonZeroU64::get)
                 .or(rl_defaults.max_open_files),
+            max_file_size_bytes: self
+                .limits
+                .sandbox
+                .max_file_size
+                .map(NonZeroU64::get)
+                .or(rl_defaults.max_file_size_bytes),
         };
         robigus::AnalyzerLimits {
             tool_timeout: self
@@ -625,6 +646,17 @@ impl Config {
                     Duration::from_secs(secs.get())
                 }),
             resource_limits,
+            observe_build: self.observation.enabled,
+            observation_timeout: self
+                .observation
+                .timeout
+                .map_or(defaults.observation_timeout, |secs| {
+                    Duration::from_secs(secs.get())
+                }),
+            max_observations: self
+                .observation
+                .max_runs
+                .unwrap_or(defaults.max_observations),
             ..defaults
         }
     }

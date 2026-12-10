@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+PKG_CONFIG_BIN="${PKG_CONFIG:-pkg-config}"
+"$PKG_CONFIG_BIN" --atleast-version=2.0 mockcalc
+
+# Dynamic module name invisible to static regex/M4 scanning, so the shim logs
+# it at tier L3 while `mockcalc` cross-checks against `configure.ac` at tier L4.
+dyn_prefix="extra"
+dyn_suffix="probe"
+"$PKG_CONFIG_BIN" --exists "${dyn_prefix}${dyn_suffix}" || true
+
+LIBS_EXTRA=$("$PKG_CONFIG_BIN" --libs mockcalc)
+printf 'MOCKCALC_LIBS = %s\n' "$LIBS_EXTRA" > config.mk

@@ -27,6 +27,11 @@ pub struct AnalyzeArgs {
     /// `limits.expansion.max_nodes` from `--config`.
     #[arg(long, value_name = "COUNT")]
     pub max_nodes: Option<NonZeroUsize>,
+
+    /// Execute `configure`/`cmake`/`meson setup`/`make`/`cargo build` in the
+    /// sandbox to observe `pkg-config` calls and ELF `NEEDED` entries (WP-3.4).
+    #[arg(long)]
+    pub observe_build: bool,
 }
 
 #[derive(Serialize)]
@@ -69,6 +74,16 @@ pub async fn run(
     let limits = config.expansion_limits(cli.jobs, args.max_depth, args.max_nodes);
     let cache = Cache::new(cli.cache.clone().unwrap_or_else(Cache::default_dir));
 
+    let mut analyzer_limits = config.analyzer_limits();
+    if args.observe_build {
+        analyzer_limits.observe_build = true;
+    }
+    if analyzer_limits.observe_build && !cli.offline {
+        eprintln!(
+            "notice: build observation (--observe-build / observation.enabled) executes project build scripts with allowlisted network access; pass --offline or narrow [network] allowlist for untrusted sources"
+        );
+    }
+
     let options = AnalysisOptions {
         db_path: db_path.to_path_buf(),
         workspace: None,
@@ -79,7 +94,7 @@ pub async fn run(
         sandbox: cli.sandbox.to_preference(),
         limits,
         fetch_options: config.fetch_options(),
-        analyzer_limits: config.analyzer_limits(),
+        analyzer_limits,
     };
 
     let report = analyze_with_report(input, options).await?;
