@@ -16,7 +16,7 @@ The two crates are independent today. robigus answers *"what does this project d
 
 ```mermaid
 flowchart TD
-    TSP[Upstream project: git URL, tarball URL, or local path] --> R[robigus / tsp-analyzer]
+    TSP[Upstream project: git URL, tarball URL, local path, or registry crate] --> R[robigus / tsp-analyzer]
     R --> DB[(SQLite dependency graph)]
     DB --> M[Phase 2: archive mapping]
     A[Ubuntu archive] --> RAPT[rapt]
@@ -74,7 +74,7 @@ tsp-analyzer --db analysis.db --format json export > analysis.json   # lossless
 tsp-analyzer --db analysis.db --format dot export | dot -Tsvg > graph.svg
 ```
 
-Global options include `--db`, `--format text|json|dot`, `--offline`, `--cache <PATH>` (default `$XDG_CACHE_HOME/robigus`), `--config <PATH>` for TOML acquisition limits (see `tsp-analyzer --help`), `--sandbox auto|bwrap|native`, and `--verbose`.
+Global options include `--db`, `--format text|json|dot`, `--offline`, `--cache <PATH>` (default `$XDG_CACHE_HOME/robigus`), `--config <PATH>` for TOML configuration (limits, `[network]`, `[registries]`, `[observation]`, `[subagent]`, and `[validation]`; see `tsp-analyzer --help`), `--sandbox auto|bwrap|native`, and `--verbose`.
 
 Exit codes: `0` success, `1` analysis failure, `2` usage error, `3` database or schema error, `4` no sandbox available, `5` incomplete graph.
 
@@ -209,7 +209,7 @@ ROB_REQUIRE_BWRAP=1 ROB_REQUIRE_NATIVE=1 cargo test -p robigus --test sandbox
 
 Add `ROB_NETWORK_TESTS=1` to also run the live smoke test, which resolves a crates.io dependency with `cargo metadata` through the proxy and needs internet access.
 
-Fuzz targets for the predicate parser and the dpkg comparator live in [`fuzz/`](fuzz/). They need a nightly toolchain: `cargo +nightly fuzz run parse_arbitrary`.
+Fuzz targets for the predicate parser, the dpkg comparator, and the C/C++, ELF/shim, and LLM anchor scanners (`cpp_scanners`) live in [`fuzz/`](fuzz/). They need a nightly toolchain: `cargo +nightly fuzz run parse_arbitrary`.
 
 CI (`.github/workflows/build-and-test.yml`) runs all of the above, plus an MSRV job and a strict unprivileged sandbox job on `ubuntu-26.04`. Fuzzing runs nightly in `.github/workflows/fuzz.yml`. Optional git hooks are in [`git-hooks/`](git-hooks/).
 

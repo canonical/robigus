@@ -1,6 +1,6 @@
 # robigus Test Fixtures & Snapshot Guide
 
-This directory contains integration tests, canonical project fixtures (`fixtures/`), and `insta` snapshots (`snapshots/`) for `robigus` and `tsp-analyzer` (spec §16; WP-2.4).
+This directory contains integration tests, canonical project fixtures (`fixtures/`), and `insta` snapshots (`snapshots/`) for `robigus` and `tsp-analyzer` (spec §16; WP-2.4, WP-3.1, WP-3.4, WP-3.7).
 
 ## Fixture Catalog (`tests/fixtures/`)
 
@@ -53,8 +53,8 @@ INSTA_UPDATE=always cargo test -p robigus --test fixtures_snapshots
 5. **Evidence & confidence tier caps (spec §5.3):**
    - `LlmSubAgent` never exceeds L3 (`<= 79`) and is never L0 (`< 20`).
    - `Documentation` stays in L1 (`20..=39`).
-   - `BuildScript` / `SourceScan` / `HeaderScan` stay in L2 (`40..=59`).
-   - Unverified single-source `Manifest` / `ToolOutput` stay in L3 (`60..=79`).
+   - `BuildScript` / `SourceScan` (including header scans) stay in L2 (`40..=59`).
+   - Unverified single-source `Manifest` / `ToolOutput` / `BuildObservation` stay in L3 (`60..=79`).
    - Tier L4 (`80..=100`) edges always have at least two distinct `method`s in `evidence` (cross-validation), and `edge.confidence == max(evidence.confidence)`.
 6. **Status & plan invariants (spec §5.1, §11.3):**
    - No plan row remains in `Running` after expansion finishes.
