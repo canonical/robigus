@@ -26,7 +26,7 @@ pub(super) fn target_spec_to_predicate(spec: &str) -> Result<Predicate, String> 
 /// Named targets (`x86_64-unknown-linux-gnu`) become `cfg("target" = "<triple>")`,
 /// matching [`crate::Configuration::for_arch`]. Bare `target_family` shorthands
 /// (`unix`, `windows`, `wasm`) become `cfg("target_family" = "<family>")`.
-pub(super) fn platform_to_predicate(platform: &Platform) -> Result<Predicate, String> {
+pub(crate) fn platform_to_predicate(platform: &Platform) -> Result<Predicate, String> {
     match platform {
         Platform::Name(triple) => Ok(Predicate::cfg("target", triple.clone())),
         Platform::Cfg(expr) => cfg_expr_to_predicate(expr, 0),

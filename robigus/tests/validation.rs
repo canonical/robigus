@@ -386,23 +386,37 @@ async fn validation_divergence_fixture_surfaces_both_cross_check_disagreements_i
             .any(|f| matches!(f.requirement_name.as_str(), "unix_helper" | "win_helper"))
     );
 
-    // Persisted `AnalysisStrategy::Validation` plan row carries `detail` naming both disagreements.
+    // Persisted `AnalysisStrategy::Validation` plan row carries `disagreements=2;` prefix and both names.
     let plans = store.plan_rows().await.unwrap();
     let val_row = plans
         .iter()
-        .find(|r| r.strategy == AnalysisStrategy::Validation)
+        .find(|r| {
+            r.strategy == AnalysisStrategy::Validation
+                && matches!(&r.subject, robigus::PlanSubject::Package(id) if id.name == "validation-divergence-demo")
+        })
         .expect("Validation plan row");
     assert_eq!(val_row.status, PlanStatus::Complete);
     let detail = val_row.detail.as_deref().unwrap();
-    assert!(detail.starts_with("validation found 2 disagreement(s)"));
+    assert!(detail.starts_with("disagreements=2;"), "{detail}");
     assert!(detail.contains("shared_api"));
     assert!(detail.contains("atomic_fast"));
 
-    // `Store::check()` and `tsp-analyzer check` surface `validation_disagreements` as informational!
+    // `Store::check()` and `tsp-analyzer check` surface structured `validation_disagreements` (2 items)!
     let integrity = store.check().await.unwrap();
     assert!(integrity.is_ok(), "{integrity:?}");
-    assert_eq!(integrity.validation_disagreements.len(), 1);
-    assert!(integrity.validation_disagreements[0].contains("validation found 2 disagreement(s)"));
+    assert_eq!(integrity.validation_disagreements.len(), 2);
+    assert!(
+        integrity
+            .validation_disagreements
+            .iter()
+            .any(|s| s.contains("shared_api"))
+    );
+    assert!(
+        integrity
+            .validation_disagreements
+            .iter()
+            .any(|s| s.contains("atomic_fast"))
+    );
 
     let check_text = String::from_utf8(
         AssertCommand::cargo_bin("tsp-analyzer")
@@ -415,7 +429,7 @@ async fn validation_divergence_fixture_surfaces_both_cross_check_disagreements_i
             .clone(),
     )
     .unwrap();
-    assert!(check_text.contains("Validation disagreements (informational; 1):"));
+    assert!(check_text.contains("Validation disagreements (informational; 2):"));
     assert!(check_text.contains("shared_api"));
 
     let check_json: serde_json::Value = serde_json::from_slice(
@@ -440,7 +454,7 @@ async fn validation_divergence_fixture_surfaces_both_cross_check_disagreements_i
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
 }
 
@@ -452,13 +466,19 @@ async fn consistent_cargo_workspace_has_zero_validation_disagreements_and_offlin
 
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("consistent_ws");
+    // M2 regression: `unix_sub` is declared as `Normal` under `cfg(unix)`, `Build`
+    // under `cfg(windows)`, AND `Development` unconditionally; Cargo retains all
+    // three `DepKindInfo` entries on `rnode.deps` even under `--filter-platform`,
+    // so per-kind `dk.target` filtering is required to avoid a spurious `KindsMismatch`!
     write_file(
         &proj,
         "Cargo.toml",
         "[package]\nname = \"consistent-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = [\"extra\"]\nextra = [\"dep:opt_sub\"]\n\n\
          [dependencies]\nopt_sub = { path = \"sub\", optional = true }\n\n\
+         [dev-dependencies]\nunix_sub = { path = \"unix_sub\" }\n\n\
          [target.'cfg(unix)'.dependencies]\nunix_sub = { path = \"unix_sub\" }\n\n\
+         [target.'cfg(windows)'.build-dependencies]\nunix_sub = { path = \"unix_sub\" }\n\n\
          [target.'cfg(windows)'.dependencies]\nwin_sub = { path = \"win_sub\" }\n",
     );
     write_file(&proj, "src/lib.rs", "pub fn app() {}\n");
@@ -537,7 +557,8 @@ async fn consistent_cargo_workspace_has_zero_validation_disagreements_and_offlin
 }
 
 #[tokio::test]
-async fn cpp_validation_flags_unresolved_pkg_config_modules_and_skips_offline() {
+async fn cpp_validation_checks_pkg_config_version_constraint_without_flagging_host_missing_modules()
+{
     if !Path::new("/usr/bin/pkg-config").is_file() {
         return;
     }
@@ -545,11 +566,15 @@ async fn cpp_validation_flags_unresolved_pkg_config_modules_and_skips_offline() 
     let dir = tempfile::tempdir().unwrap();
     let proj = dir.path().join("cpp_val");
     copy_dir_normalized(&fixture_dir("cpp_make"), &proj);
-    // Add an extra `pkg-config --libs missing_ghost_pc` to Makefile alongside resolvable `zlib`.
+    // `pkgconfig/zlib.pc` has `Version: 1.3.1`. Require `zlib >= 2.0` (version
+    // conflict!) alongside `missing_ghost_pc >= 1.0` (absent on host -> M4: must
+    // NOT be reported as a validation disagreement!).
     write_file(
         &proj,
-        "Makefile",
-        "CFLAGS := $(shell pkg-config --cflags zlib missing_ghost_pc)\nLDLIBS := -lz\n",
+        "configure.ac",
+        "AC_INIT([cpp_val], [1.0])\n\
+         PKG_CHECK_MODULES([ZLIB], [zlib >= 2.0])\n\
+         PKG_CHECK_MODULES([GHOST], [missing_ghost_pc >= 1.0])\n",
     );
 
     let fetched = fetch_path(&proj).await.unwrap();
@@ -564,14 +589,353 @@ async fn cpp_validation_flags_unresolved_pkg_config_modules_and_skips_offline() 
 
     let report = expand(&fetched, cfg).await.unwrap();
     assert!(report.is_complete());
-    assert_eq!(report.validation_findings.len(), 1);
     assert_eq!(
-        report.validation_findings[0].requirement_name,
-        "missing_ghost_pc"
+        report.validation_findings.len(),
+        1,
+        "{:?}",
+        report.validation_findings
+    );
+    assert_eq!(report.validation_findings[0].requirement_name, "zlib");
+    assert_eq!(
+        report.validation_findings[0].disagreement,
+        ValidationDisagreementKind::VersionReqMismatch
     );
     assert_eq!(
         report.validation_findings[0].check,
         ValidationCheckKind::CppManifestVsObserved
+    );
+}
+
+#[tokio::test]
+async fn regression_review_findings_failed_platform_impostor_member_cargo_fail_truncation_and_ansi()
+{
+    // 1. L6: `ValidationFinding::Display` scrubs ANSI escapes and newlines.
+    let dirty_finding = robigus::ValidationFinding {
+        package: pkg("bad\x1b[31mpkg\n", "0.1.0"),
+        check: ValidationCheckKind::CrossMethod {
+            primary: "p\x1b[2J".into(),
+            secondary: "s".into(),
+        },
+        disagreement: ValidationDisagreementKind::OnlyInPrimary,
+        requirement_kind: RequirementKind::Crate,
+        requirement_name: "evil\x1b[31m_dep\r\n".into(),
+        primary_summary: "ver=\x1b]0;title\x07".into(),
+        secondary_summary: "absent".into(),
+    };
+    let rendered = dirty_finding.to_string();
+    assert!(!rendered.contains('\x1b'), "{rendered:?}");
+    assert!(!rendered.contains('\n'), "{rendered:?}");
+    assert!(!rendered.contains('\r'), "{rendered:?}");
+    assert!(!rendered.contains('\x07'), "{rendered:?}");
+
+    if !Path::new("/usr/bin/cargo").is_file() || !Path::new("/usr/bin/rustc").is_file() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("reg_ws");
+    write_file(
+        &proj,
+        "Cargo.toml",
+        "[package]\nname = \"reg-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&proj, "src/lib.rs", "pub fn ok() {}\n");
+    let fetched = fetch_path(&proj).await.unwrap();
+
+    // 2. M1: When `--filter-platform` fails (`Exited(101)`), the `Validation` plan
+    //    row explicitly records the failed check instead of claiming clean validation.
+    struct FailFilterPlatformSandbox(LocalToolSandbox);
+    #[async_trait::async_trait]
+    impl Sandbox for FailFilterPlatformSandbox {
+        fn mode(&self) -> SandboxMode {
+            SandboxMode::Native
+        }
+        fn sandbox_source_root(&self) -> Option<&Path> {
+            self.0.sandbox_source_root()
+        }
+        async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+            if spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("--filter-platform="))
+            {
+                let err_dir = spec.workspace.join(&spec.log_dir).join("fp_fail");
+                std::fs::create_dir_all(&err_dir).map_err(SandboxError::Io)?;
+                let out_p = err_dir.join("stdout.log");
+                let err_p = err_dir.join("stderr.log");
+                std::fs::write(&out_p, b"").map_err(SandboxError::Io)?;
+                std::fs::write(&err_p, b"simulated filter-platform failure\n")
+                    .map_err(SandboxError::Io)?;
+                return Ok(ProcessOutput {
+                    status: ProcessStatus::Exited(101),
+                    stdout_path: out_p,
+                    stderr_path: err_p,
+                });
+            }
+            self.0.run(spec).await
+        }
+    }
+
+    let m1_store = Store::open(&dir.path().join("m1.db")).await.unwrap();
+    let mut m1_cfg = ExpandConfig::new(m1_store.clone(), Cache::new(dir.path().join("c_m1")));
+    m1_cfg.network = NetworkAccess::Allowlist(ProxyPolicy::default());
+    m1_cfg.sandbox = Some(Arc::new(FailFilterPlatformSandbox(LocalToolSandbox::new())));
+    m1_cfg.analyzer_limits.validate = true;
+    let m1_rep = expand(&fetched, m1_cfg).await.unwrap();
+    assert!(m1_rep.is_complete());
+    let m1_val_row = m1_store
+        .plan_rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.strategy == AnalysisStrategy::Validation)
+        .unwrap();
+    let m1_detail = m1_val_row.detail.as_deref().unwrap();
+    assert!(
+        m1_detail.contains("skipped/failed")
+            && m1_detail.contains("cargo_filter_platform[x86_64-unknown-linux-gnu]"),
+        "expected failed platform check in plan detail, got: {m1_detail}"
+    );
+
+    // 3. M3: If `--filter-platform` JSON contains a registry crate with the same
+    //    `(name, version)` as the workspace member (`source != null`) while omitting
+    //    the workspace member itself, it must NOT match the impostor or report clean agreement!
+    struct ImpostorFilterPlatformSandbox(LocalToolSandbox);
+    #[async_trait::async_trait]
+    impl Sandbox for ImpostorFilterPlatformSandbox {
+        fn mode(&self) -> SandboxMode {
+            SandboxMode::Native
+        }
+        fn sandbox_source_root(&self) -> Option<&Path> {
+            self.0.sandbox_source_root()
+        }
+        async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+            let mut out = self.0.run(spec).await?;
+            if spec
+                .args
+                .iter()
+                .any(|a| a.starts_with("--filter-platform="))
+            {
+                let raw = std::fs::read_to_string(&out.stdout_path).map_err(SandboxError::Io)?;
+                let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                val["workspace_members"] = serde_json::json!([]);
+                if let Some(pkgs) = val["packages"].as_array_mut() {
+                    for p in pkgs {
+                        p["source"] = serde_json::json!(
+                            "registry+https://github.com/rust-lang/crates.io-index"
+                        );
+                    }
+                }
+                let modified = out.stdout_path.with_extension("impostor.json");
+                std::fs::write(&modified, serde_json::to_vec(&val).unwrap())
+                    .map_err(SandboxError::Io)?;
+                out.stdout_path = modified;
+            }
+            Ok(out)
+        }
+    }
+
+    let m3_store = Store::open(&dir.path().join("m3.db")).await.unwrap();
+    let mut m3_cfg = ExpandConfig::new(m3_store.clone(), Cache::new(dir.path().join("c_m3")));
+    m3_cfg.network = NetworkAccess::Allowlist(ProxyPolicy::default());
+    m3_cfg.sandbox = Some(Arc::new(ImpostorFilterPlatformSandbox(
+        LocalToolSandbox::new(),
+    )));
+    m3_cfg.analyzer_limits.validate = true;
+    let _ = expand(&fetched, m3_cfg).await.unwrap();
+    let m3_val_row = m3_store
+        .plan_rows()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.strategy == AnalysisStrategy::Validation)
+        .unwrap();
+    let m3_detail = m3_val_row.detail.as_deref().unwrap();
+    assert!(
+        m3_detail.contains("skipped/failed") && m3_detail.contains("missing from cargo metadata"),
+        "expected impostor registry package to be rejected, got: {m3_detail}"
+    );
+
+    // 4. L3: When primary `cargo metadata` fails (`Exited(101)`) while `validate = true`,
+    //    `fail_tool_introspection_output` records a `PlanStatus::Skipped` `Validation` row.
+    struct FailPrimaryCargoSandbox(LocalToolSandbox);
+    #[async_trait::async_trait]
+    impl Sandbox for FailPrimaryCargoSandbox {
+        fn mode(&self) -> SandboxMode {
+            SandboxMode::Native
+        }
+        fn sandbox_source_root(&self) -> Option<&Path> {
+            self.0.sandbox_source_root()
+        }
+        async fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput, SandboxError> {
+            if spec.args.iter().any(|a| a == "metadata") {
+                let err_dir = spec.workspace.join(&spec.log_dir).join("meta_fail");
+                std::fs::create_dir_all(&err_dir).map_err(SandboxError::Io)?;
+                let out_p = err_dir.join("stdout.log");
+                let err_p = err_dir.join("stderr.log");
+                std::fs::write(&out_p, b"").map_err(SandboxError::Io)?;
+                std::fs::write(&err_p, b"error: simulated metadata failure\n")
+                    .map_err(SandboxError::Io)?;
+                return Ok(ProcessOutput {
+                    status: ProcessStatus::Exited(101),
+                    stdout_path: out_p,
+                    stderr_path: err_p,
+                });
+            }
+            self.0.run(spec).await
+        }
+    }
+
+    let l3_store = Store::open(&dir.path().join("l3.db")).await.unwrap();
+    let mut l3_cfg = ExpandConfig::new(l3_store.clone(), Cache::new(dir.path().join("c_l3")));
+    l3_cfg.network = NetworkAccess::Allowlist(ProxyPolicy::default());
+    l3_cfg.sandbox = Some(Arc::new(FailPrimaryCargoSandbox(LocalToolSandbox::new())));
+    l3_cfg.analyzer_limits.validate = true;
+    let l3_rep = expand(&fetched, l3_cfg).await.unwrap();
+    assert!(!l3_rep.is_complete());
+    assert!(
+        l3_store
+            .plan_rows()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.strategy == AnalysisStrategy::Validation && r.status == PlanStatus::Skipped)
+    );
+
+    // 5. M5: Structured `metadata.options["validation_findings"]` preserves all 20
+    //    findings in `Store::check()` without 512-char truncation loss!
+    let m5_store = Store::open(&dir.path().join("m5.db")).await.unwrap();
+    let mut many_findings = Vec::new();
+    for idx in 0..20 {
+        many_findings.push(robigus::ValidationFinding {
+            package: pkg("app", "0.1.0"),
+            check: ValidationCheckKind::CargoMetadataVsTomlEdit,
+            disagreement: ValidationDisagreementKind::OnlyInPrimary,
+            requirement_kind: RequirementKind::Crate,
+            requirement_name: format!("long_dependency_crate_number_{idx:02}"),
+            primary_summary: "version_req=^1.0, kinds=[normal], predicate=true".into(),
+            secondary_summary: "absent".into(),
+        });
+    }
+    m5_store
+        .write_metadata(&robigus::AnalysisMetadata {
+            robigus_version: "0.1.0".into(),
+            project_name: "app".into(),
+            project_version: "0.1.0".into(),
+            source_kind: "path".into(),
+            source_uri: "/src/app".into(),
+            source_digest: "a".repeat(64),
+            configuration: robigus::Configuration::default(),
+            toolchain: Default::default(),
+            network_mode: "allowlist".into(),
+            sandbox_mode: "native".into(),
+            options: serde_json::json!({
+                "validate": true,
+                "validation_findings": many_findings,
+            }),
+            created_at: "2026-12-10T00:00:00Z".into(),
+            updated_at: "2026-12-10T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    let m5_check = m5_store.check().await.unwrap();
+    assert!(m5_check.is_ok());
+    assert_eq!(m5_check.validation_disagreements.len(), 20);
+
+    // 6. L5: Expanded non-member transitive Cargo dependency nodes (`ext_dep`,
+    //    excluded from `[workspace]` so it expands through the dependency queue
+    //    via `CargoAnalyzer::analyze_package`) also run `AnalysisStrategy::Validation`!
+    let l5_ws = dir.path().join("l5_ws");
+    write_file(
+        &l5_ws,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\nexclude = [\"ext_dep\"]\n",
+    );
+    write_file(
+        &l5_ws,
+        "app/Cargo.toml",
+        "[package]\nname = \"l5-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_dep = { path = \"../ext_dep\" }\n",
+    );
+    write_file(&l5_ws, "app/src/lib.rs", "pub fn a() {}\n");
+    write_file(
+        &l5_ws,
+        "ext_dep/Cargo.toml",
+        "[package]\nname = \"ext_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&l5_ws, "ext_dep/src/lib.rs", "pub fn e() {}\n");
+
+    let fetched_l5 = fetch_path(&l5_ws).await.unwrap();
+    let l5_store = Store::open(&dir.path().join("l5.db")).await.unwrap();
+    let mut l5_cfg = ExpandConfig::new(l5_store.clone(), Cache::new(dir.path().join("c_l5")));
+    l5_cfg.network = NetworkAccess::Allowlist(ProxyPolicy::default());
+    l5_cfg.sandbox = Some(Arc::new(LocalToolSandbox::new()));
+    l5_cfg.analyzer_limits.validate = true;
+    let l5_rep = expand(&fetched_l5, l5_cfg).await.unwrap();
+    assert!(l5_rep.is_complete(), "{:?}", l5_rep.incomplete_reasons);
+    let l5_plans = l5_store.plan_rows().await.unwrap();
+    assert!(
+        l5_plans.iter().any(|r| {
+            r.strategy == AnalysisStrategy::Validation
+                && r.status == PlanStatus::Complete
+                && matches!(&r.subject, robigus::PlanSubject::Package(id) if id.name == "ext_dep")
+        }),
+        "expected transitive dependency ext_dep to have a completed Validation plan row: {l5_plans:?}"
+    );
+
+    // Direct `analyze_package` call on `ext_dep` when `Store` holds an extra
+    // `cargo metadata` edge (`injected_meta_dep`) not declared in `ext_dep/Cargo.toml`!
+    let ext_dep_id = l5_rep
+        .analysis
+        .graph
+        .nodes()
+        .find(|(id, _)| id.name == "ext_dep")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    l5_store
+        .upsert_edges(
+            &ext_dep_id,
+            &[Edge {
+                from: ext_dep_id.clone(),
+                to: None,
+                requirement: Requirement {
+                    kind: RequirementKind::Crate,
+                    name: "injected_meta_dep".into(),
+                    version_req: None,
+                },
+                kinds: BTreeSet::from([DependencyKind::Normal]),
+                predicate: Predicate::TRUE,
+                confidence: Confidence::new(75),
+                evidence: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let ws_tmp = dir.path().join("ws_l5_direct");
+    std::fs::create_dir_all(&ws_tmp).unwrap();
+    let cfg_default = robigus::Configuration::default();
+    let lims = robigus::AnalyzerLimits {
+        validate: true,
+        ..robigus::AnalyzerLimits::default()
+    };
+    let dep_ctx = robigus::AnalysisContext {
+        source: &fetched_l5,
+        root: Path::new("ext_dep"),
+        configuration: &cfg_default,
+        registries: &[],
+        network: &NetworkAccess::Allowlist(ProxyPolicy::default()),
+        sandbox: Some(&LocalToolSandbox::new()),
+        store: &l5_store,
+        workspace: &ws_tmp,
+        limits: lims,
+    };
+    let dep_out =
+        robigus::ProjectAnalyzer::analyze_package(&robigus::CargoAnalyzer, &ext_dep_id, &dep_ctx)
+            .await
+            .unwrap();
+    assert_eq!(dep_out.validation_findings.len(), 1);
+    assert_eq!(
+        dep_out.validation_findings[0].requirement_name,
+        "injected_meta_dep"
     );
 }
 

@@ -1091,7 +1091,11 @@ async fn expand_with_workspace(
     let mut depth_skipped_nodes: BTreeSet<PackageId> = BTreeSet::new();
     let mut timeout_hit = false;
     let mut skipped_root_analyzers: Vec<String> = Vec::new();
-    let mut validation_findings: Vec<ValidationFinding> = Vec::new();
+    let mut validation_findings: Vec<ValidationFinding> = metadata
+        .options
+        .get("validation_findings")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
 
     // 3. Run root analyzers on each detected ProjectRoot (unless all root and
     //    in-tree packages are already `Complete` on resume).
@@ -2045,8 +2049,21 @@ async fn expand_with_workspace(
             metadata.project_version = only_root.version.to_string();
         }
     }
+    diagnostics.sort();
+    diagnostics.dedup();
+    validation_findings.sort();
+    validation_findings.dedup();
+
     metadata.toolchain = toolchain;
     metadata.network_mode = network_mode_str.to_string();
+    if !validation_findings.is_empty()
+        && let serde_json::Value::Object(ref mut opts_map) = metadata.options
+    {
+        let capped = &validation_findings[..validation_findings.len().min(256)];
+        if let Ok(val) = serde_json::to_value(capped) {
+            opts_map.insert("validation_findings".to_string(), val);
+        }
+    }
     config.store.write_metadata(&metadata).await?;
 
     let final_analysis = config.store.load().await?;
@@ -2055,11 +2072,6 @@ async fn expand_with_workspace(
         cycle.sort();
     }
     cycles.sort();
-
-    diagnostics.sort();
-    diagnostics.dedup();
-    validation_findings.sort();
-    validation_findings.dedup();
 
     // Check total node count against `max_nodes` in case all excess nodes were
     // inserted as `Not_Started` during a single batch.

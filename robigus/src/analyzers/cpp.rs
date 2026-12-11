@@ -361,16 +361,27 @@ async fn analyze_impl(
         .await
         .map_err(|error| AnalyzerError::Task(error.to_string()))??;
 
-    pkg_config::resolve_pkg_config_modules(&touched_pkgs, &canonical_tree_root, ctx, &mut output)
-        .await?;
-    crate::analyzers::observation::observe_cpp_packages(
+    let resolved_pc_by_pkg = pkg_config::resolve_pkg_config_modules(
+        &touched_pkgs,
+        &canonical_tree_root,
+        ctx,
+        &mut output,
+    )
+    .await?;
+    let observed_ok_pkgs = crate::analyzers::observation::observe_cpp_packages(
         &pkg_dirs_and_systems,
         &canonical_tree_root,
         ctx,
         &mut output,
     )
     .await;
-    crate::analyzers::validation::validate_cpp_packages(&pkg_dirs_and_systems, ctx, &mut output);
+    crate::analyzers::validation::validate_cpp_packages(
+        &pkg_dirs_and_systems,
+        &resolved_pc_by_pkg,
+        &observed_ok_pkgs,
+        ctx,
+        &mut output,
+    );
     output.normalize();
     Ok(output)
 }

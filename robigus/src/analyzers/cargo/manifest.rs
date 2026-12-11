@@ -1066,7 +1066,7 @@ pub(super) fn inspect_single_package(
     root_rel: &Path,
     package: &PackageId,
     limits: &AnalyzerLimits,
-) -> Result<AnalyzerOutput, AnalyzerError> {
+) -> Result<(AnalyzerOutput, Vec<Edge>), AnalyzerError> {
     let canonical_tree_root = std::fs::canonicalize(source_tree).map_err(|error| {
         AnalyzerError::Project(format!("cannot resolve dependency source root: {error}"))
     })?;
@@ -1188,8 +1188,43 @@ pub(super) fn inspect_single_package(
     }
     output.plan.push(manifest_row);
 
+    let toml_crate_edges = declared_crate_edges_for_parsed(&parsed);
     output.normalize();
-    Ok(output)
+    Ok((output, toml_crate_edges))
+}
+
+fn declared_crate_edges_for_parsed(pkg: &ParsedCargoPackage) -> Vec<Edge> {
+    let optional_aliases: BTreeSet<String> = pkg
+        .declarations
+        .iter()
+        .filter(|d| d.optional)
+        .map(|d| d.alias.clone())
+        .collect();
+    let (feature_model, _) = PackageFeatures::from_raw(&pkg.raw_features, &optional_aliases);
+    let mut graph = crate::model::DependencyGraph::new();
+    for decl in &pkg.declarations {
+        if decl.containment_error.is_some() {
+            continue;
+        }
+        let opt_pred = decl
+            .optional
+            .then(|| feature_model.activation_predicate(&decl.alias));
+        let predicate = combine_predicates(decl.platform_predicate.clone(), opt_pred);
+        graph.add_edge(Edge {
+            from: pkg.id.clone(),
+            to: None,
+            requirement: Requirement {
+                kind: RequirementKind::Crate,
+                name: decl.crate_name.clone(),
+                version_req: decl.version_req.clone(),
+            },
+            kinds: BTreeSet::from([decl.kind]),
+            predicate,
+            confidence: OFFLINE_MANIFEST_CONFIDENCE,
+            evidence: Vec::new(),
+        });
+    }
+    graph.unresolved().to_vec()
 }
 
 /// Why a plain dependency declaration stays unresolved in manifest-only

@@ -47,7 +47,8 @@ pub(super) async fn resolve_pkg_config_modules(
     canonical_tree_root: &Path,
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
-) -> Result<(), AnalyzerError> {
+) -> Result<BTreeMap<PackageId, BTreeMap<String, String>>, AnalyzerError> {
+    let mut resolved_by_pkg: BTreeMap<PackageId, BTreeMap<String, String>> = BTreeMap::new();
     let mut modules_by_pkg: BTreeMap<PackageId, BTreeSet<String>> = BTreeMap::new();
     for edge in &output.edges {
         if pkg_ids.contains(&edge.from)
@@ -63,7 +64,7 @@ pub(super) async fn resolve_pkg_config_modules(
     }
 
     if modules_by_pkg.is_empty() {
-        return Ok(());
+        return Ok(resolved_by_pkg);
     }
 
     let Some(sandbox) = ctx.sandbox else {
@@ -78,7 +79,7 @@ pub(super) async fn resolve_pkg_config_modules(
             row.detail = Some("offline mode: pkg-config introspection skipped".to_string());
             output.plan.push(row);
         }
-        return Ok(());
+        return Ok(resolved_by_pkg);
     };
 
     let probe_timeout = ctx.limits.tool_timeout.min(PKG_CONFIG_PROBE_TIMEOUT);
@@ -121,7 +122,7 @@ pub(super) async fn resolve_pkg_config_modules(
                 row.detail = Some(reason.clone());
                 output.plan.push(row);
             }
-            return Ok(());
+            return Ok(resolved_by_pkg);
         }
     };
 
@@ -153,7 +154,7 @@ pub(super) async fn resolve_pkg_config_modules(
                 ));
                 output.plan.push(row);
             }
-            return Ok(());
+            return Ok(resolved_by_pkg);
         }
         other => {
             let stderr = read_trimmed_capped(&version_out.stderr_path, OUTPUT_LIMIT).await;
@@ -175,13 +176,14 @@ pub(super) async fn resolve_pkg_config_modules(
                 row.detail = Some(reason.clone());
                 output.plan.push(row);
             }
-            return Ok(());
+            return Ok(resolved_by_pkg);
         }
     };
 
     let env = build_pkg_config_env(sandbox, canonical_tree_root, &ctx.source.tree, ctx);
 
     for (pkg_id, all_modules) in modules_by_pkg {
+        let mut pkg_resolved_versions: BTreeMap<String, String> = BTreeMap::new();
         let attributed_pkg = match ctx.store.contains_package(&pkg_id).await {
             Ok(true) => Some(pkg_id.clone()),
             Ok(false) => None,
@@ -281,6 +283,7 @@ pub(super) async fn resolve_pkg_config_modules(
                     let raw_ver = read_trimmed_capped(&modver_out.stdout_path, OUTPUT_LIMIT).await;
                     let ver = bounded(raw_ver.lines().next().unwrap_or_default().trim());
                     resolved_count += 1;
+                    pkg_resolved_versions.insert((*module).clone(), ver.clone());
                     attach_pkg_config_evidence(&pkg_id, module, &ver, output);
                 }
                 ProcessStatus::Exited(_) => {
@@ -316,7 +319,7 @@ pub(super) async fn resolve_pkg_config_modules(
             output.plan.push(row);
         } else {
             let mut row = PlanRow::new(
-                PlanSubject::Package(pkg_id),
+                PlanSubject::Package(pkg_id.clone()),
                 AnalyzerId::Cpp,
                 AnalysisStrategy::ToolIntrospection,
                 None,
@@ -328,10 +331,11 @@ pub(super) async fn resolve_pkg_config_modules(
                 capped_modules.len()
             ));
             output.plan.push(row);
+            resolved_by_pkg.insert(pkg_id, pkg_resolved_versions);
         }
     }
 
-    Ok(())
+    Ok(resolved_by_pkg)
 }
 
 fn attach_pkg_config_evidence(

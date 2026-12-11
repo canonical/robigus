@@ -40,8 +40,8 @@ pub use subagent::{
     scrub_prompt_text, verify_claim_anchor,
 };
 pub use validation::{
-    DEFAULT_MAX_VALIDATION_PLATFORMS, ValidationCheckKind, ValidationDisagreementKind,
-    ValidationFinding, ValidationReport, diff_node_edge_sets,
+    DEFAULT_MAX_VALIDATION_PLATFORMS, MAX_VALIDATION_PLATFORMS, ValidationCheckKind,
+    ValidationDisagreementKind, ValidationFinding, ValidationReport, diff_node_edge_sets,
 };
 
 use crate::credentials::CredentialSource;
@@ -318,6 +318,18 @@ impl AnalyzerOutput {
         self.plan.dedup();
         self.expansions.sort();
         self.expansions.dedup();
+        self.diagnostics.sort();
+        self.diagnostics.dedup();
+        self.validation_findings.sort();
+        self.validation_findings.dedup();
+    }
+
+    /// Sorts and deduplicates `plan`, `diagnostics`, and `validation_findings`
+    /// without rebuilding `DependencyGraph` when `nodes` and `edges` are
+    /// unchanged.
+    pub(crate) fn sort_aux_collections(&mut self) {
+        self.plan.sort();
+        self.plan.dedup();
         self.diagnostics.sort();
         self.diagnostics.dedup();
         self.validation_findings.sort();

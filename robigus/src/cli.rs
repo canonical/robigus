@@ -529,6 +529,14 @@ impl Config {
             .resource_limits
             .validate()
             .map_err(CliError::Usage)?;
+        if let Some(max_p) = self.validation.max_platforms
+            && max_p > robigus::MAX_VALIDATION_PLATFORMS
+        {
+            return Err(CliError::Usage(format!(
+                "validation.max_platforms ({max_p}) exceeds maximum ({})",
+                robigus::MAX_VALIDATION_PLATFORMS
+            )));
+        }
         if let Some(sub) = self.subagent_spec()? {
             let policy = self.network.proxy_policy()?;
             let explicit_hosts: Vec<robigus::HostName> = self
@@ -1140,5 +1148,10 @@ max-platforms = 3
         let al = val_cfg.analyzer_limits();
         assert!(al.validate);
         assert_eq!(al.max_validation_platforms, 3);
+
+        // L1 regression: `validation.max_platforms` above `MAX_VALIDATION_PLATFORMS` (8) rejected!
+        let over_cap: Config =
+            toml::from_str("[validation]\nenabled = true\nmax_platforms = 9").unwrap();
+        assert!(over_cap.validate().is_err());
     }
 }

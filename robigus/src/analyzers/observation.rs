@@ -606,9 +606,10 @@ pub(crate) async fn observe_cpp_packages(
     canonical_tree_root: &Path,
     ctx: &AnalysisContext<'_>,
     output: &mut AnalyzerOutput,
-) {
+) -> BTreeSet<PackageId> {
+    let mut completed_pkgs = BTreeSet::new();
     if !ctx.limits.observe_build || pkg_dirs_and_systems.is_empty() {
-        return;
+        return completed_pkgs;
     }
 
     let Some(sandbox) = ctx.sandbox else {
@@ -621,7 +622,7 @@ pub(crate) async fn observe_cpp_packages(
                 "no sandbox available: build observation skipped".to_string(),
             );
         }
-        return;
+        return completed_pkgs;
     };
 
     let pc_env = crate::analyzers::cpp::pkg_config::build_pkg_config_env(
@@ -683,6 +684,12 @@ pub(crate) async fn observe_cpp_packages(
         )
         .await;
 
+        if matches!(
+            &exec_outcome,
+            ObservationExecOutcome::Ran { exit_code: 0, .. }
+        ) {
+            completed_pkgs.insert(pkg_id.clone());
+        }
         finalize_single_pkg_observation(
             pkg_id,
             AnalyzerId::Cpp,
@@ -693,6 +700,7 @@ pub(crate) async fn observe_cpp_packages(
             output,
         );
     }
+    completed_pkgs
 }
 
 /// Runs **one** `cargo build --workspace` observation across an entire Cargo
