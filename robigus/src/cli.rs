@@ -54,6 +54,9 @@ max_file_size = 536870912 # bytes, positive integer (RLIMIT_FSIZE)
 enabled = false # run configure/cmake/meson/make/cargo build in the sandbox (WP-3.4)
 timeout = 120 # seconds, positive integer per observation build
 max_runs = 16 # max sandboxed build-observation runs per analysis (0 disables)
+[validation]
+enabled = false # run cross-method validation (cargo metadata vs toml_edit, --filter-platform; WP-3.7)
+max_platforms = 2 # max `--filter-platform <triple>` runs per Cargo root (0 disables platform pass)
 [subagent]
 enabled = false # opt-in sandboxed LLM sub-agent (WP-3.6; endpoint host must be in [network])
 # endpoint = \"https://llm.example.com/v1/chat/completions\" # required when enabled = true
@@ -209,6 +212,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub limits: LimitsConfig,
     pub observation: ObservationConfig,
+    pub validation: ValidationConfig,
     pub subagent: SubagentConfig,
     /// Named Cargo registries (spec §14), Cargo's `[registries]` syntax.
     pub registries: BTreeMap<String, RegistryConfig>,
@@ -419,6 +423,14 @@ pub struct ObservationConfig {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct ValidationConfig {
+    pub enabled: bool,
+    #[serde(alias = "max-platforms")]
+    pub max_platforms: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubagentConfig {
     pub enabled: bool,
     pub endpoint: Option<String>,
@@ -517,6 +529,14 @@ impl Config {
             .resource_limits
             .validate()
             .map_err(CliError::Usage)?;
+        if let Some(max_p) = self.validation.max_platforms
+            && max_p > robigus::MAX_VALIDATION_PLATFORMS
+        {
+            return Err(CliError::Usage(format!(
+                "validation.max_platforms ({max_p}) exceeds maximum ({})",
+                robigus::MAX_VALIDATION_PLATFORMS
+            )));
+        }
         if let Some(sub) = self.subagent_spec()? {
             let policy = self.network.proxy_policy()?;
             let explicit_hosts: Vec<robigus::HostName> = self
@@ -747,6 +767,11 @@ impl Config {
                 .observation
                 .max_runs
                 .unwrap_or(defaults.max_observations),
+            validate: self.validation.enabled,
+            max_validation_platforms: self
+                .validation
+                .max_platforms
+                .unwrap_or(defaults.max_validation_platforms),
             ..defaults
         }
     }
@@ -1110,5 +1135,23 @@ credential-provider = { env = true }
         assert_eq!(base_policy.ports, BTreeSet::from([80, 443]));
         let scoped_policy = spec.build_scoped_proxy_policy(&base_policy).unwrap();
         assert_eq!(scoped_policy.ports, BTreeSet::from([8443]));
+
+        let val_cfg: Config = toml::from_str(
+            "\
+[validation]
+enabled = true
+max-platforms = 3
+",
+        )
+        .unwrap();
+        val_cfg.validate().unwrap();
+        let al = val_cfg.analyzer_limits();
+        assert!(al.validate);
+        assert_eq!(al.max_validation_platforms, 3);
+
+        // L1 regression: `validation.max_platforms` above `MAX_VALIDATION_PLATFORMS` (8) rejected!
+        let over_cap: Config =
+            toml::from_str("[validation]\nenabled = true\nmax_platforms = 9").unwrap();
+        assert!(over_cap.validate().is_err());
     }
 }

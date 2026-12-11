@@ -293,6 +293,11 @@ pub struct IntegrityReport {
     /// fail [`IntegrityReport::is_ok`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub llm_only_edges: Vec<String>,
+    /// Informational: persisted [`crate::AnalysisStrategy::Validation`] plan
+    /// rows reporting cross-method disagreements (WP-3.7). Does not fail
+    /// [`IntegrityReport::is_ok`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation_disagreements: Vec<String>,
 }
 
 impl IntegrityReport {
@@ -2486,6 +2491,57 @@ fn run_checks(conn: &rusqlite::Connection) -> Result<IntegrityReport, StoreError
             let count: i64 = row.get(1)?;
             if let Some(kind) = RequirementKind::parse(&kind_text) {
                 report.unresolved_requirements.insert(kind, count as usize);
+            }
+        }
+    }
+
+    // Informational: persisted `Validation` disagreements (preferring structured
+    // `metadata.options["validation_findings"]` so truncation of `plan.detail`
+    // cannot lose findings, falling back to `disagreements=<N>;` plan rows when
+    // `AnalyzerOutput::persist` was called standalone without `expand`).
+    {
+        let mut structured_loaded = false;
+        if let Ok(opts_text) =
+            conn.query_row("SELECT options FROM metadata WHERE id = 1", [], |r| {
+                r.get::<_, String>(0)
+            })
+            && let Ok(opts_val) = serde_json::from_str::<serde_json::Value>(&opts_text)
+            && let Some(arr_val) = opts_val.get("validation_findings")
+            && let Ok(findings) =
+                serde_json::from_value::<Vec<crate::ValidationFinding>>(arr_val.clone())
+            && !findings.is_empty()
+        {
+            structured_loaded = true;
+            for f in findings {
+                report.validation_disagreements.push(f.to_string());
+            }
+        }
+
+        if !structured_loaded {
+            let prefix_pattern = format!(
+                "{}%",
+                crate::analyzers::validation::DISAGREEMENT_DETAIL_PREFIX
+            );
+            let mut statement = conn.prepare(
+                "SELECT COALESCE(p.name, ap.root_path, '<root>'), ap.analyzer, ap.detail
+                 FROM analysis_plan ap
+                 LEFT JOIN package p ON p.id = ap.package_id
+                 WHERE ap.strategy = 'validation'
+                   AND ap.detail IS NOT NULL
+                   AND ap.detail LIKE ?1
+                 ORDER BY ap.id",
+            )?;
+            let mut rows = statement.query(params![prefix_pattern])?;
+            while let Some(row) = rows.next()? {
+                let subject_name: String = row.get(0)?;
+                let analyzer: String = row.get(1)?;
+                let detail: String = row.get(2)?;
+                report.validation_disagreements.push(format!(
+                    "{} ({}): {}",
+                    crate::credentials::bounded(&subject_name),
+                    crate::credentials::bounded(&analyzer),
+                    crate::credentials::bounded(&detail),
+                ));
             }
         }
     }

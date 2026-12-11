@@ -32,6 +32,7 @@ pub fn render(report: &IntegrityReport, json: bool) -> Result<String, serde_json
     report.confidence_violations.sort();
     report.orphans.sort();
     report.llm_only_edges.sort();
+    report.validation_disagreements.sort();
     for cycle in &mut report.cycles {
         cycle.sort();
     }
@@ -119,6 +120,16 @@ pub fn render(report: &IntegrityReport, json: bool) -> Result<String, serde_json
             report.llm_only_edges.len()
         );
         for item in &report.llm_only_edges {
+            let _ = writeln!(output, "  - {item}");
+        }
+    }
+    if !report.validation_disagreements.is_empty() {
+        let _ = writeln!(
+            output,
+            "Validation disagreements (informational; {}):",
+            report.validation_disagreements.len()
+        );
+        for item in &report.validation_disagreements {
             let _ = writeln!(output, "  - {item}");
         }
     }

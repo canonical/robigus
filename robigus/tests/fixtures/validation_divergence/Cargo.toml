@@ -1,0 +1,16 @@
+[package]
+name = "validation-divergence-demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+shared_api = { path = "crates/shared_v1" }
+
+[target.'cfg(unix)'.dependencies]
+unix_helper = { path = "crates/unix_helper" }
+
+[target.'cfg(windows)'.dependencies]
+win_helper = { path = "crates/win_helper" }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+atomic_fast = { path = "crates/atomic_fast" }

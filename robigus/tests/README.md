@@ -19,6 +19,8 @@ This directory contains integration tests, canonical project fixtures (`fixtures
 | `cpp_meson/` | Standalone Meson C project covering `project(..., version: ...)`, `dependency()`, `cc.find_library(..., has_headers: ...)`, `find_program()`, and `#include <...>`. |
 | `cpp_autotools/` | Standalone Autotools C project covering `AC_INIT`, `PKG_CHECK_MODULES`, `AC_CHECK_LIB`, `AC_CHECK_HEADERS`, and `#include <...>`. |
 | `cpp_make/` | Standalone Make C project covering `-l` link flags, `pkg-config` invocations, `#include <...>`, and a fixture `pkgconfig/zlib.pc` file for sandboxed `PKG_CONFIG_PATH` resolution. |
+| `cpp_observe_lib/` | Autotools + Make C shared-library/executable project (`libobs_calc.so.1` + `obs_runner`) for sandboxed `--observe-build` (`DT_NEEDED`, `DT_SONAME` in-tree suppression, and `pkg-config` wrapper shimming). |
+| `validation_divergence/` | Cargo cross-validation fixture (`.cargo/config.toml` `paths` override + `[target.'cfg(target_has_atomic = "64")'.dependencies]`) exercising both `cargo metadata` vs. `toml_edit` and `cargo metadata --filter-platform` vs. unfiltered `Evaluator` disagreement detection (WP-3.7). |
 
 ## Redaction Rules (`tests/common/mod.rs`)
 

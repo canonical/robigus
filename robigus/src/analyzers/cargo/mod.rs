@@ -11,7 +11,7 @@
 //! crate edges (`to = None`) at tier L3 with `network_mode = "offline"`.
 
 mod build_script;
-mod cfg;
+pub(crate) mod cfg;
 mod lockfile;
 mod manifest;
 mod metadata;
@@ -768,7 +768,7 @@ pub(crate) async fn analyze_package(
     let root_rel = ctx.root.to_path_buf();
     let pkg_clone = package.clone();
     let limits = ctx.limits;
-    let mut output = tokio::task::spawn_blocking(move || {
+    let (mut output, toml_crate_edges) = tokio::task::spawn_blocking(move || {
         inspect_single_package(&source_tree, &root_rel, &pkg_clone, &limits)
     })
     .await
@@ -821,7 +821,93 @@ pub(crate) async fn analyze_package(
         output.normalize();
     }
 
+    if ctx.limits.validate {
+        validate_cargo_single_package(package, &toml_crate_edges, ctx, &mut output).await;
+        output.sort_aux_collections();
+    }
+
     Ok(output)
+}
+
+async fn validate_cargo_single_package(
+    package: &PackageId,
+    toml_crate_edges: &[crate::model::Edge],
+    ctx: &AnalysisContext<'_>,
+    output: &mut AnalyzerOutput,
+) {
+    use crate::analyzers::validation::{
+        ValidationCheckKind, ValidationReport, diff_cargo_metadata_vs_toml_edit,
+    };
+
+    if matches!(ctx.network, NetworkAccess::Offline) {
+        let mut row = PlanRow::new(
+            PlanSubject::Package(package.clone()),
+            AnalyzerId::Cargo,
+            AnalysisStrategy::Validation,
+            None,
+            PlanStatus::Skipped,
+        );
+        row.detail = Some("offline mode (--offline): Cargo cross-validation skipped".into());
+        output.plan.push(row);
+        return;
+    }
+
+    let loaded = match ctx.store.load().await {
+        Ok(a) => a,
+        Err(err) => {
+            let mut row = PlanRow::new(
+                PlanSubject::Package(package.clone()),
+                AnalyzerId::Cargo,
+                AnalysisStrategy::Validation,
+                None,
+                PlanStatus::Skipped,
+            );
+            row.detail = Some(format!(
+                "Cargo dependency cross-validation skipped (store read failed: {})",
+                bounded(&err.to_string())
+            ));
+            output.plan.push(row);
+            return;
+        }
+    };
+
+    let meta_edges: Vec<crate::model::Edge> = loaded
+        .graph
+        .raw_graph()
+        .edge_weights()
+        .chain(loaded.graph.unresolved().iter())
+        .filter(|e| {
+            &e.from == package && e.requirement.kind == crate::model::RequirementKind::Crate
+        })
+        .cloned()
+        .collect();
+
+    let findings =
+        diff_cargo_metadata_vs_toml_edit(package, &meta_edges, toml_crate_edges, &BTreeMap::new());
+    for f in &findings {
+        output.diagnostics.push(AnalyzerDiagnostic {
+            path: ctx.root.to_path_buf(),
+            message: f.to_string(),
+        });
+    }
+    let report = ValidationReport {
+        package: package.clone(),
+        checks_run: vec![ValidationCheckKind::CargoMetadataVsTomlEdit],
+        skipped_checks: Vec::new(),
+        findings: findings.clone(),
+    };
+    output.validation_findings.extend(findings);
+
+    let mut row = PlanRow::new(
+        PlanSubject::Package(package.clone()),
+        AnalyzerId::Cargo,
+        AnalysisStrategy::Validation,
+        None,
+        report.plan_status(),
+    );
+    row.attempts = 1;
+    row.detail = Some(report.plan_detail());
+    output.plan.push(row);
 }
 
 /// Runs the Rust/Cargo analyzer on `ctx` (spec §8.1).
@@ -876,6 +962,13 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
         .await
         .map_err(|error| AnalyzerError::Task(error.to_string()))?;
         maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await;
+        if ctx.limits.validate {
+            push_skipped_cargo_validation_rows(
+                &manifests,
+                "offline mode (--offline): Cargo cross-validation skipped",
+                &mut output,
+            );
+        }
         output.normalize();
         return Ok(output);
     }
@@ -911,7 +1004,7 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
         workspace: ctx.workspace.to_path_buf(),
         log_dir: PathBuf::from("cargo"),
         store: ctx.store.clone(),
-        package_id: attributed_pkg,
+        package_id: attributed_pkg.clone(),
         tool_version: toolchain.get("cargo").cloned(),
     };
 
@@ -955,6 +1048,18 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
             output.toolchain = toolchain;
             maybe_observe_cargo_workspace(&manifests, ctx, &mut output).await;
             output.normalize();
+            if ctx.limits.validate {
+                maybe_validate_cargo_workspace(
+                    &manifests,
+                    &feature_args,
+                    sandbox,
+                    &attributed_pkg,
+                    ctx,
+                    &mut output,
+                )
+                .await;
+                output.sort_aux_collections();
+            }
             Ok(output)
         }
         other_status => {
@@ -979,18 +1084,27 @@ pub async fn analyze(ctx: &AnalysisContext<'_>) -> Result<AnalyzerOutput, Analyz
                 );
                 let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
                 let limits_for_fallback = ctx.limits;
-                let mut output = tokio::task::spawn_blocking(move || {
-                    build_offline_output(
+                let (manifests, mut output) = tokio::task::spawn_blocking(move || {
+                    let out = build_offline_output(
                         &registries_for_fallback,
                         &limits_for_fallback,
                         &manifests,
                         &detail,
                         NetworkMode::Allowlist,
-                    )
+                    );
+                    (manifests, out)
                 })
                 .await
                 .map_err(|error| AnalyzerError::Task(error.to_string()))?;
                 output.toolchain = toolchain;
+                if ctx.limits.validate {
+                    push_skipped_cargo_validation_rows(
+                        &manifests,
+                        "cargo metadata unavailable (authenticated registry fallback): Cargo cross-validation skipped",
+                        &mut output,
+                    );
+                }
+                output.normalize();
                 return Ok(output);
             }
 
@@ -1021,14 +1135,15 @@ async fn fail_tool_introspection_output(
     let registries_for_fallback: Vec<RegistrySpec> = ctx.registries.to_vec();
     let limits_for_fallback = ctx.limits;
     let msg_for_blocking = failure_msg.clone();
-    let mut output = tokio::task::spawn_blocking(move || {
-        build_offline_output(
+    let (manifests, mut output) = tokio::task::spawn_blocking(move || {
+        let out = build_offline_output(
             &registries_for_fallback,
             &limits_for_fallback,
             &manifests,
             &msg_for_blocking,
             NetworkMode::Allowlist,
-        )
+        );
+        (manifests, out)
     })
     .await
     .map_err(|error| AnalyzerError::Task(error.to_string()))?;
@@ -1044,6 +1159,13 @@ async fn fail_tool_introspection_output(
             // would record it twice per row.
             row.detail = None;
         }
+    }
+    if ctx.limits.validate {
+        push_skipped_cargo_validation_rows(
+            &manifests,
+            "cargo metadata failed: Cargo cross-validation skipped",
+            &mut output,
+        );
     }
     output
         .plan
@@ -1377,6 +1499,306 @@ async fn maybe_observe_cargo_workspace(
         output,
     )
     .await;
+}
+
+fn push_skipped_cargo_validation_rows(
+    manifests: &WorkspaceManifests,
+    reason: &str,
+    output: &mut AnalyzerOutput,
+) {
+    for pkg in manifests
+        .packages
+        .values()
+        .filter(|p| p.is_workspace_member)
+    {
+        let mut row = PlanRow::new(
+            PlanSubject::Package(pkg.id.clone()),
+            AnalyzerId::Cargo,
+            AnalysisStrategy::Validation,
+            None,
+            PlanStatus::Skipped,
+        );
+        row.detail = Some(reason.to_string());
+        output.plan.push(row);
+    }
+}
+
+async fn maybe_validate_cargo_workspace(
+    manifests: &WorkspaceManifests,
+    feature_args: &[String],
+    sandbox: &dyn Sandbox,
+    attributed_pkg: &Option<PackageId>,
+    ctx: &AnalysisContext<'_>,
+    output: &mut AnalyzerOutput,
+) {
+    use crate::analyzers::validation::{
+        ValidationCheckKind, ValidationFinding, ValidationReport,
+        diff_cargo_filter_platform_vs_evaluator, diff_cargo_metadata_vs_toml_edit,
+        select_cargo_validation_platforms,
+    };
+
+    if !ctx.limits.validate {
+        return;
+    }
+
+    let members: Vec<(PackageId, PathBuf)> = manifests
+        .packages
+        .values()
+        .filter(|p| p.is_workspace_member)
+        .map(|p| (p.id.clone(), p.rel_dir.clone()))
+        .collect();
+    if members.is_empty() {
+        return;
+    }
+
+    let registries_for_toml: Vec<RegistrySpec> = ctx.registries.to_vec();
+    let limits_for_toml = ctx.limits;
+    let manifests_for_toml = manifests.clone();
+    let toml_res = tokio::task::spawn_blocking(move || {
+        let toml_out = build_offline_output(
+            &registries_for_toml,
+            &limits_for_toml,
+            &manifests_for_toml,
+            "validation secondary toml_edit pass",
+            NetworkMode::Offline,
+        );
+        let expected_targets = manifests_for_toml.expected_in_tree_path_targets();
+        (toml_out, expected_targets)
+    })
+    .await;
+
+    let (toml_out, expected_targets) = match toml_res {
+        Ok(pair) => pair,
+        Err(join_err) => {
+            let msg = format!(
+                "Cargo cross-validation skipped (toml_edit task failed: {})",
+                bounded(&join_err.to_string())
+            );
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: manifests.cargo_root_rel.clone(),
+                message: msg.clone(),
+            });
+            push_skipped_cargo_validation_rows(manifests, &msg, output);
+            return;
+        }
+    };
+
+    let mut checks_run = vec![ValidationCheckKind::CargoMetadataVsTomlEdit];
+    let mut shared_skipped: Vec<(ValidationCheckKind, String)> = Vec::new();
+    let mut member_skipped: BTreeMap<PackageId, Vec<(ValidationCheckKind, String)>> =
+        BTreeMap::new();
+    let mut findings_by_pkg: BTreeMap<PackageId, Vec<ValidationFinding>> = BTreeMap::new();
+    for (pkg_id, _) in &members {
+        let diffs = diff_cargo_metadata_vs_toml_edit(
+            pkg_id,
+            &output.edges,
+            &toml_out.edges,
+            &expected_targets,
+        );
+        findings_by_pkg.insert(pkg_id.clone(), diffs);
+    }
+
+    // Cross-check 2: `cargo metadata --filter-platform=<triple>` vs. unfiltered `Evaluator`.
+    let mut active_features_by_pkg: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in &output.nodes {
+        if !node.active_features.is_empty() {
+            active_features_by_pkg
+                .entry(node.id.name.clone())
+                .or_default()
+                .extend(node.active_features.iter().cloned());
+        }
+    }
+
+    let platforms = select_cargo_validation_platforms(
+        ctx.configuration,
+        &output.edges,
+        ctx.limits.max_validation_platforms,
+    );
+    let env = build_cargo_metadata_env(manifests);
+    let sandbox_source_root = sandbox
+        .sandbox_source_root()
+        .unwrap_or(&ctx.source.tree)
+        .to_path_buf();
+
+    for (arch, triple) in platforms {
+        let platform_check = ValidationCheckKind::CargoFilterPlatform {
+            triple: triple.to_string(),
+        };
+        let mut fp_args = build_cargo_metadata_args(manifests, feature_args);
+        fp_args.push(format!("--filter-platform={triple}"));
+
+        let fp_spec = CommandSpec {
+            program: PathBuf::from(CARGO_BIN),
+            args: fp_args,
+            source: ctx.source.tree.clone(),
+            source_mount: SourceMount::Scratch,
+            source_subdir: manifests.cargo_root_rel.clone(),
+            env: env.clone(),
+            timeout: ctx.limits.tool_timeout,
+            network: ctx.network.clone(),
+            workspace: ctx.workspace.to_path_buf(),
+            log_dir: PathBuf::from("cargo/validation"),
+            store: ctx.store.clone(),
+            package_id: attributed_pkg.clone(),
+            tool_version: output.toolchain.get("cargo").cloned(),
+        };
+
+        let fp_run = match sandbox.run(&fp_spec).await {
+            Ok(out) => out,
+            Err(err) => {
+                let reason = bounded(&err.to_string());
+                output.diagnostics.push(AnalyzerDiagnostic {
+                    path: manifests.cargo_root_rel.clone(),
+                    message: format!(
+                        "cargo metadata --filter-platform={triple} validation skipped: {reason}"
+                    ),
+                });
+                shared_skipped.push((platform_check, reason));
+                continue;
+            }
+        };
+
+        if fp_run.status != ProcessStatus::Exited(0) {
+            let stderr = read_stderr_excerpt(&fp_run.stderr_path).await;
+            let reason = if stderr.is_empty() {
+                format!("{:?}", fp_run.status)
+            } else {
+                format!("{:?}: {stderr}", fp_run.status)
+            };
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: manifests.cargo_root_rel.clone(),
+                message: format!(
+                    "cargo metadata --filter-platform={triple} validation failed ({reason})"
+                ),
+            });
+            shared_skipped.push((platform_check, reason));
+            continue;
+        }
+
+        let stdout_bytes =
+            match read_output_capped(&fp_run.stdout_path, ctx.limits.max_tool_output).await {
+                Ok(b) => b,
+                Err(err) => {
+                    let reason = bounded(&err.to_string());
+                    output.diagnostics.push(AnalyzerDiagnostic {
+                        path: manifests.cargo_root_rel.clone(),
+                        message: format!(
+                            "cargo metadata --filter-platform={triple} output unreadable: {reason}"
+                        ),
+                    });
+                    shared_skipped.push((platform_check, reason));
+                    continue;
+                }
+            };
+
+        let parsed_fp: Result<cargo_metadata::Metadata, String> =
+            tokio::task::spawn_blocking(move || {
+                let s = String::from_utf8(stdout_bytes)
+                    .map_err(|e| format!("stdout is not UTF-8: {e}"))?;
+                serde_json::from_str(&s).map_err(|e| format!("invalid metadata JSON: {e}"))
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+
+        let filtered_meta = match parsed_fp {
+            Ok(m) => m,
+            Err(reason) => {
+                let bounded_reason = bounded(&reason);
+                output.diagnostics.push(AnalyzerDiagnostic {
+                    path: manifests.cargo_root_rel.clone(),
+                    message: format!(
+                        "cargo metadata --filter-platform={triple} parse failed: {bounded_reason}"
+                    ),
+                });
+                shared_skipped.push((platform_check, bounded_reason));
+                continue;
+            }
+        };
+
+        let mut any_member_checked = false;
+        for (pkg_id, pkg_rel_dir) in &members {
+            match diff_cargo_filter_platform_vs_evaluator(
+                pkg_id,
+                pkg_rel_dir,
+                &sandbox_source_root,
+                &manifests.canonical_tree_root,
+                true,
+                arch,
+                triple,
+                ctx.configuration,
+                &active_features_by_pkg,
+                &output.edges,
+                &filtered_meta,
+            ) {
+                Ok(platform_diffs) => {
+                    any_member_checked = true;
+                    findings_by_pkg
+                        .entry(pkg_id.clone())
+                        .or_default()
+                        .extend(platform_diffs);
+                }
+                Err(reason) => {
+                    output.diagnostics.push(AnalyzerDiagnostic {
+                        path: manifests.cargo_root_rel.clone(),
+                        message: bounded(&reason),
+                    });
+                    member_skipped
+                        .entry(pkg_id.clone())
+                        .or_default()
+                        .push((platform_check.clone(), reason));
+                }
+            }
+        }
+        if any_member_checked {
+            checks_run.push(platform_check);
+        }
+    }
+
+    for (pkg_id, _) in members {
+        let mut pkg_findings = findings_by_pkg.remove(&pkg_id).unwrap_or_default();
+        pkg_findings.sort();
+        pkg_findings.dedup();
+
+        for f in &pkg_findings {
+            output.diagnostics.push(AnalyzerDiagnostic {
+                path: manifests.cargo_root_rel.clone(),
+                message: f.to_string(),
+            });
+        }
+        let mut pkg_skipped = shared_skipped.clone();
+        let member_failed_platforms: BTreeSet<ValidationCheckKind> = member_skipped
+            .get(&pkg_id)
+            .map(|v| v.iter().map(|(c, _)| c.clone()).collect())
+            .unwrap_or_default();
+        if let Some(extra_skipped) = member_skipped.remove(&pkg_id) {
+            pkg_skipped.extend(extra_skipped);
+        }
+        let pkg_checks_run: Vec<ValidationCheckKind> = checks_run
+            .iter()
+            .filter(|c| !member_failed_platforms.contains(c))
+            .cloned()
+            .collect();
+
+        let report = ValidationReport {
+            package: pkg_id.clone(),
+            checks_run: pkg_checks_run,
+            skipped_checks: pkg_skipped,
+            findings: pkg_findings.clone(),
+        };
+        output.validation_findings.extend(pkg_findings);
+
+        let mut row = PlanRow::new(
+            PlanSubject::Package(pkg_id),
+            AnalyzerId::Cargo,
+            AnalysisStrategy::Validation,
+            None,
+            report.plan_status(),
+        );
+        row.attempts = 1;
+        row.detail = Some(report.plan_detail());
+        output.plan.push(row);
+    }
 }
 
 fn build_cargo_metadata_env(manifests: &WorkspaceManifests) -> BTreeMap<String, String> {

@@ -36,7 +36,7 @@ use url::Url;
 
 use crate::analyzers::{
     AnalysisContext, AnalyzerDiagnostic, AnalyzerLimits, AnalyzerOutput, DependencyFetchPolicy,
-    ExpansionTask, NetworkMode, SubagentSpec, acquire_dependency_with_policy,
+    ExpansionTask, NetworkMode, SubagentSpec, ValidationFinding, acquire_dependency_with_policy,
 };
 use crate::credentials::bounded;
 use crate::detect::{
@@ -272,6 +272,9 @@ pub struct ExpansionReport {
     pub incomplete_reasons: Vec<IncompleteReason>,
     /// Non-fatal diagnostics collected across root and dependency analyses.
     pub diagnostics: Vec<AnalyzerDiagnostic>,
+    /// Cross-method validation disagreements collected when
+    /// [`AnalyzerLimits::validate`] is enabled (WP-3.7).
+    pub validation_findings: Vec<ValidationFinding>,
     /// True when the run resumed an existing database with a prior metadata row.
     pub resumed: bool,
 }
@@ -928,6 +931,9 @@ pub async fn expand(
     if config.analyzer_limits.observe_build {
         extra_options.insert("observe_build".to_string(), serde_json::Value::Bool(true));
     }
+    if config.analyzer_limits.validate {
+        extra_options.insert("validate".to_string(), serde_json::Value::Bool(true));
+    }
     if let Some(ref sub) = config.subagent {
         extra_options.insert(
             "subagent".to_string(),
@@ -1085,6 +1091,11 @@ async fn expand_with_workspace(
     let mut depth_skipped_nodes: BTreeSet<PackageId> = BTreeSet::new();
     let mut timeout_hit = false;
     let mut skipped_root_analyzers: Vec<String> = Vec::new();
+    let mut validation_findings: Vec<ValidationFinding> = metadata
+        .options
+        .get("validation_findings")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
 
     // 3. Run root analyzers on each detected ProjectRoot (unless all root and
     //    in-tree packages are already `Complete` on resume).
@@ -1506,6 +1517,7 @@ async fn expand_with_workspace(
 
                         toolchain.extend(output.toolchain.clone());
                         diagnostics.extend(output.diagnostics.clone());
+                        validation_findings.extend(output.validation_findings.clone());
 
                         persist_output_with_limits(
                             &config.store,
@@ -1853,6 +1865,7 @@ async fn expand_with_workspace(
                 for (_aid, mut out) in outputs {
                     toolchain.extend(out.toolchain.clone());
                     diagnostics.extend(out.diagnostics.clone());
+                    validation_findings.extend(out.validation_findings.clone());
 
                     for row in &mut out.plan {
                         if matches!(&row.subject, PlanSubject::Package(id) if id == &task_out.pkg_id)
@@ -2036,8 +2049,21 @@ async fn expand_with_workspace(
             metadata.project_version = only_root.version.to_string();
         }
     }
+    diagnostics.sort();
+    diagnostics.dedup();
+    validation_findings.sort();
+    validation_findings.dedup();
+
     metadata.toolchain = toolchain;
     metadata.network_mode = network_mode_str.to_string();
+    if !validation_findings.is_empty()
+        && let serde_json::Value::Object(ref mut opts_map) = metadata.options
+    {
+        let capped = &validation_findings[..validation_findings.len().min(256)];
+        if let Ok(val) = serde_json::to_value(capped) {
+            opts_map.insert("validation_findings".to_string(), val);
+        }
+    }
     config.store.write_metadata(&metadata).await?;
 
     let final_analysis = config.store.load().await?;
@@ -2046,9 +2072,6 @@ async fn expand_with_workspace(
         cycle.sort();
     }
     cycles.sort();
-
-    diagnostics.sort();
-    diagnostics.dedup();
 
     // Check total node count against `max_nodes` in case all excess nodes were
     // inserted as `Not_Started` during a single batch.
@@ -2116,6 +2139,7 @@ async fn expand_with_workspace(
         cycles,
         incomplete_reasons,
         diagnostics,
+        validation_findings,
         resumed,
     })
 }
@@ -2354,6 +2378,12 @@ async fn persist_output_with_limits(
             toolchain: output.toolchain.clone(),
             network_mode: output.network_mode,
             diagnostics: output.diagnostics.clone(),
+            validation_findings: output
+                .validation_findings
+                .iter()
+                .filter(|f| !excluded_pkgs.contains(&f.package))
+                .cloned()
+                .collect(),
         };
         persist_merged_output(store, &filtered, known_nodes, plan_attempts).await?;
     }
