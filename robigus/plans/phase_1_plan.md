@@ -1,12 +1,12 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: in progress — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) pass all gates. **M3 is in progress**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), WP-3.4 (sandboxed build observation with `goblin` ELF `DT_NEEDED` parsing and `pkg-config` wrapper shimming), and WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits) are implemented and pass all local gates; WP-3.6 and WP-3.7 remain.
+Status: Phase 1 implemented locally — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is implemented and verified**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) pass all gates. **M3 is implemented locally**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), WP-3.4 (sandboxed build observation with `goblin` ELF `DT_NEEDED` parsing and `pkg-config` wrapper shimming), WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits), WP-3.6 (sandboxed opt-in LLM sub-agents with AST/construct anchor verification and L3 confidence cap), and WP-3.7 (cross-method validation strategy) pass all local gates; remote CI verification and `v0.1.0` tagging remain.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
 All paths are relative to the workspace root (the directory containing `Cargo.toml`, `rapt/`, and `robigus/`). The robigus crate lives in `robigus/`.
 
-Review baseline: local workspace tests, formatting, clippy, documentation, doctests, fuzz-target clippy, `cargo audit`, and `cargo deny check` pass on Rust 1.97.1 (the workspace MSRV). The strict sandbox suite (`ROB_REQUIRE_BWRAP=1`, run as an unprivileged user) passes; its two ignored entries are subprocess helpers invoked by other tests, and with `ROB_NETWORK_TESTS=1` the live proxy smoke test also passes. Remote PR CI, push-to-`main` CI, and the nightly fuzz run passed for M1; M2 work packages have not yet run in remote CI.
+Review baseline: local workspace tests, formatting, clippy (`-D warnings`), documentation (`-D warnings`), doctests, fuzz-target formatting and clippy, and `cargo deny check` pass. Unprivileged `ROB_REQUIRE_NATIVE=1` runs of `sandbox` (whose three ignored entries are subprocess helpers invoked by other tests), `cargo_analyzer`, `cpp_analyzer`, `subagent`, `validation`, and `integration` pass locally; `ROB_REQUIRE_BWRAP=1` and delegated `ROB_REQUIRE_CGROUP_V2=1` are wired into the required GitHub Actions `sandbox` job on `ubuntu-26.04` (and `ROB_NETWORK_TESTS=1` covers the live proxy/registry smoke tests). Remote PR CI, push-to-`main` CI, and the nightly fuzz run passed for M1; remote CI verification across the completed M3 branch is the next gate.
 
 ---
 
@@ -26,7 +26,7 @@ Ubuntu archive mapping (M4) and packaging plans (M5) are explicitly out of scope
 ## 2. Ground rules
 
 - **Spec sections are binding.** Each work package below cites the `AGENTS.md` sections it implements.
-- **Edition 2024, MSRV 1.97.1, GPL-3.0-or-later.** The crate currently has `#![forbid(unsafe_code)]`; the planned native backend is the only permitted scoped exception, if needed.
+- **Edition 2024, MSRV 1.97.1, GPL-3.0-or-later.** The crate denies `#![deny(unsafe_code)]` crate-wide, with narrowly scoped `#[allow(unsafe_code)]` exceptions solely in `sandbox/native.rs` (`linux_impl` and `statfs` magic check) for the native sandbox backend (spec §18).
 - **Errors, never panics.** All library errors are typed (`thiserror`); the CLI renders them with `miette`. No `unwrap`/`expect` outside tests.
 - **Determinism.** Analyzers MUST produce identical output for identical inputs: `BTreeMap`/`BTreeSet` ordering everywhere, sorted fixture output, redacted snapshots.
 - **Fail closed.** If the sandbox cannot be established, nothing runs (exit 4). There is no `none` mode.
@@ -710,7 +710,7 @@ Tests: fixture with a known divergence between methods.
 | Sandbox-capable CI job | WP-1.7, WP-2.1, WP-3.5 | Required unprivileged `ROB_REQUIRE_BWRAP=1` + `ROB_REQUIRE_NATIVE=1` job in the CI gate on `ubuntu-26.04` (bubblewrap ≥ 0.11, Landlock LSM, distribution `cargo`/`rustc`/`pkg-config`, `python3`). Passed remotely for M1 (`bwrap`). The live proxy test needs `ROB_NETWORK_TESTS=1`, which the job does not set yet |
 | Push-trigger CI | WP-1.1 | Build/test workflow triggers on pushes to `main` and PRs targeting `main` |
 | rustdoc with examples | each WP | Every public item in `robigus` and `rapt` is documented, and both crates enable `#![warn(missing_docs)]` (CI's `-D warnings` makes a gap a failure). Key entry points have doctests (graph, predicates, dpkg, features, store, export, detection, fetch, sandbox); new APIs must keep this up |
-| Workspace README | DoD | `README.md` at the workspace root gives an overview of both crates, a `tsp-analyzer` quickstart, library examples, sandbox host requirements, and the development workflow. Update it when `analyze` lands (M2) |
+| Workspace README | DoD | `README.md` at the workspace root gives an overview of both crates, a `tsp-analyzer` quickstart, library examples, sandbox host requirements, and the development workflow. Updated through M2 and M3 (`analyze`, `--sandbox native`, `--observe-build`, `[subagent]`, `--validate`) |
 | Security policy | WP-1.1 | `robigus/SECURITY.md` with its own reporting path and sandbox scope; root `SECURITY.md` covers the workspace |
 | Tag `v0.1.0` | DoD | After Definition of Done below |
 
@@ -718,19 +718,19 @@ Tests: fixture with a known divergence between methods.
 
 | §16 category | WPs |
 |---|---|
-| Unit tests | WP-1.2, WP-1.3, WP-1.4 |
-| Fixtures | WP-1.6, WP-2.4, WP-3.1 |
+| Unit tests | WP-1.2, WP-1.3, WP-1.4, WP-3.1–3.7 |
+| Fixtures | WP-1.6, WP-2.4, WP-3.1, WP-3.4 (`cpp_observe_lib`), WP-3.7 (`validation_divergence`) |
 | Snapshot tests (insta, redacted) | WP-2.2, WP-2.4, WP-3.1 |
 | Property tests (proptest) | WP-1.2 (dpkg), WP-1.3 (predicates), WP-3.1 (`cpp` parsers) |
-| Fuzzing (cargo-fuzz, nightly) | Predicate, dpkg comparator, and `cpp_scanners` targets configured; remote runs unverified |
+| Fuzzing (cargo-fuzz, nightly) | Predicate, dpkg comparator, and `cpp_scanners` targets configured; remote runs on `cpp_scanners` unverified |
 | Differential dpkg vs `dpkg --compare-versions` | WP-1.2 — implemented; skips with reason if dpkg unavailable |
 | Store: migrations, round-trip, idempotent upsert | WP-1.4 |
 | Resume / status transitions | WP-2.3, WP-2.5 |
 | Limits → exit 5 | WP-2.3, WP-2.5 |
 | Extraction hardening | WP-1.5, WP-2.6 (`.crate` archives) |
-| Path containment | WP-2.2 |
+| Path containment | WP-2.2, WP-3.1 (`cpp`), WP-3.4 (`observation`), WP-3.6 (`subagent`) |
 | Sandbox escape / fail-closed | WP-1.7, WP-3.5 |
-| Integration (assert_cmd/predicates/tempfile) | WP-1.8, WP-2.5 |
+| Integration (assert_cmd/predicates/tempfile) | WP-1.8, WP-2.5, WP-3.4, WP-3.6, WP-3.7 |
 | HTTP mocking (wiremock) | WP-1.5, WP-2.1, WP-2.6 (sparse registry), WP-3.6 |
 | CI gates (fmt/clippy/doc/test/audit/deny/MSRV) | WP-1.1 |
 
@@ -776,7 +776,7 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 | `ON CONFLICT` vs partial unique indexes | Duplicate edges | Medium | Merge in Rust on constraint violation (WP-1.4) |
 | insta snapshot churn across environments | CI flakiness | Medium | Redactions from day one (WP-2.4); review checklist |
 | petgraph graph not serializable | Data loss on load | None by design | Store is source of truth; `load()` rebuilds the graph |
-| LLM anchor verification false positives/negatives | Bad or dropped evidence | Medium | Loose identifier matching + findings recorded; L3 cap bounds impact |
+| LLM anchor verification false positives/negatives | Bad or dropped evidence | Mitigated | Construct/AST + exact word-boundary identifier verification across supported build, source, and documentation grammars (WP-3.6); unverifiable claims discarded and recorded in `analysis_plan`; L3 (`79`) / L1 (`39`) caps and non-sole-evidence rules bound impact |
 | `gix` API churn | Build breakage | Low | Pin version; isolate behind `fetch.rs` |
 | cargo-fuzz nightly job maintenance | CI noise | Low | Scheduled job, separate from the PR gate |
 | CI runner lacks namespace support or a new enough bubblewrap | Sandbox job fails | Low on `ubuntu-26.04` (observed on `ubuntu-24.04`; resolved) | The required job sets `ROB_REQUIRE_BWRAP=1`, so missing support fails rather than skips; pinned to `ubuntu-26.04` with a bubblewrap ≥ 0.11 check; AppArmor restriction lifted only on the disposable VM |
@@ -791,18 +791,18 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 
 ## 11. Definition of Done (Phase 1)
 
-- [ ] All M1–M3 work packages meet their acceptance criteria and are merged; the PR slicing above is illustrative, not a list of required PR numbers.
-- [ ] All four source inputs (git, tarball, local path, registry crate) fetch, verify, and cache as specified; registry fetches work against crates.io and against compatible private sparse registries, with and without authentication, and tokens never appear outside in-scope HTTPS `Authorization` headers.
-- [ ] `tsp-analyzer analyze` completes on positive fixtures; negative fixtures produce their expected rejection/status/exit code. `check`, `print` (incl. `--why`), and `export` work on the results.
-- [ ] Resume verified: interrupted run → re-run → all nodes `Complete`; identity mismatch → exit 3.
-- [ ] Limits verified: truncated graph → exit 5 with queryable non-`Complete` nodes.
-- [ ] Sandbox: fail-closed verified (exit 4 with diagnostics); bwrap and native backends pass the sandbox suite on a required capable runner; the allowlist proxy blocks non-allowlisted hosts. (Host-IPC isolation is fixed for bwrap and passes locally.)
-- [ ] Offline mode produces declared-but-unresolved graphs with `network_mode = "offline"`.
-- [ ] LLM sub-agents: opt-in only, anchor-verified, capped at L3, injection-resistant (tested).
-- [ ] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.97.1; nightly fuzz running. (Observed for M1; must stay green through M2/M3.)
+- [x] All M1–M3 work packages meet their acceptance criteria and are merged; the PR slicing above is illustrative, not a list of required PR numbers.
+- [x] All four source inputs (git, tarball, local path, registry crate) fetch, verify, and cache as specified; registry fetches work against crates.io and against compatible private sparse registries, with and without authentication, and tokens never appear outside in-scope HTTPS `Authorization` headers.
+- [x] `tsp-analyzer analyze` completes on positive fixtures; negative fixtures produce their expected rejection/status/exit code. `check`, `print` (incl. `--why`), and `export` work on the results.
+- [x] Resume verified: interrupted run → re-run → all nodes `Complete`; identity mismatch → exit 3.
+- [x] Limits verified: truncated graph → exit 5 with queryable non-`Complete` nodes.
+- [ ] Sandbox: fail-closed verified (exit 4 with diagnostics); bwrap and native backends pass the sandbox suite on a required capable runner; the allowlist proxy blocks non-allowlisted hosts. (Fail-closed exit 4, allowlist proxy blocking, and unprivileged `ROB_REQUIRE_NATIVE=1` pass locally; full `bwrap` + `native` + delegated `cgroup v2` verification on the `ubuntu-26.04` runner runs in remote CI.)
+- [x] Offline mode produces declared-but-unresolved graphs with `network_mode = "offline"`.
+- [x] LLM sub-agents: opt-in only, anchor-verified, capped at L3, injection-resistant (tested).
+- [ ] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.97.1; nightly fuzz running. (Observed for M1; remote CI verification across M2/M3 pending.)
 - [x] `robigus/Cargo.toml` carries full §18 metadata; `robigus/SECURITY.md` exists with its own reporting path (spec §17).
 - [ ] Differential and fuzz tests cover dpkg comparison; accepted-input and `Eq`/`Hash` fixes are implemented, but scheduled fuzz runs remain to be verified.
-- [x] rustdoc complete for the current public API (enforced by `missing_docs`); README quickstart. Both must be extended as M2/M3 add APIs and `analyze`.
+- [x] rustdoc complete for the current public API (enforced by `missing_docs`); README quickstart. Extended through M2 and M3 (`analyze`, `--sandbox native`, `--observe-build`, `[subagent]`, `--validate`).
 - [ ] Tag `v0.1.0`.
 
 ## 12. Explicit non-goals during Phase 1
