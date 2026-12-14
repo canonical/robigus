@@ -414,6 +414,17 @@ pub async fn establish_sandbox_with_limits(
             }],
         });
     }
+    // Migrate this process into `robigus-supervisor` and enable delegated
+    // `cgroup.subtree_control` *before* spawning any `bwrap` or `native`
+    // namespace-probe child process, so concurrent `establish_sandbox*` calls
+    // never leave transient probe children inside `parent_dir/cgroup.procs`
+    // (`EBUSY` under cgroup v2's no-internal-processes rule).
+    #[cfg(target_os = "linux")]
+    let mut predetected_cgroups =
+        (!rustix::process::geteuid().is_root()).then(|| native::CgroupManager::detect(limits));
+    #[cfg(not(target_os = "linux"))]
+    let mut predetected_cgroups: Option<native::CgroupManager> = None;
+
     let mut attempts = Vec::new();
     if matches!(
         preference,
@@ -423,7 +434,9 @@ pub async fn establish_sandbox_with_limits(
             Ok(executable) => {
                 return Ok(Box::new(BwrapSandbox {
                     executable,
-                    cgroups: native::CgroupManager::detect(limits),
+                    cgroups: predetected_cgroups
+                        .take()
+                        .unwrap_or_else(|| native::CgroupManager::detect(limits)),
                 }));
             }
             Err(cause) => attempts.push(SandboxAttempt {
@@ -436,7 +449,7 @@ pub async fn establish_sandbox_with_limits(
         preference,
         SandboxPreference::Auto | SandboxPreference::Native
     ) {
-        match native::probe_native(limits).await {
+        match native::probe_native(limits, predetected_cgroups.take()).await {
             Ok(sandbox) => return Ok(Box::new(sandbox)),
             Err(cause) => attempts.push(SandboxAttempt {
                 mechanism: "native (Landlock, seccomp and namespaces)".into(),
