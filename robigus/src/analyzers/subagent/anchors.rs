@@ -633,7 +633,7 @@ fn contains_token_or_stem(normalized_hay: &str, needle: &str) -> bool {
             .windows(needle_words.len())
             .any(|win| win == needle_words.as_slice());
     }
-    let dash_l = format!("l{trimmed}");
+    let dash_l = format!("_l{trimmed}");
     if trimmed.len() <= 2 {
         normalized_hay
             .split_whitespace()
@@ -689,7 +689,11 @@ fn is_allowed_cmake_command(cmd: &str) -> bool {
 
 fn parse_cmake_calls(content: &str) -> Vec<ParsedSpan> {
     let cleaned = strip_cmake_comments(content);
-    parse_paren_invocations(&cleaned, is_allowed_cmake_command)
+    parse_paren_invocations(
+        &cleaned,
+        ParenQuoteStyle::DoubleOnly,
+        is_allowed_cmake_command,
+    )
 }
 
 fn strip_cmake_comments(content: &str) -> String {
@@ -701,9 +705,9 @@ fn strip_cmake_comments(content: &str) -> String {
         let b = bytes[i];
         if in_quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(char::from(b));
-                out.push(char::from(bytes[i + 1]));
-                i += 2;
+                out.push('\\');
+                i += 1;
+                push_char_at(content, &mut i, &mut out);
                 continue;
             }
             if b == b'"' {
@@ -759,7 +763,7 @@ fn is_allowed_meson_call(name: &str) -> bool {
 
 fn parse_meson_calls(content: &str) -> Vec<ParsedSpan> {
     let cleaned = strip_hash_comments_with_quotes(content);
-    parse_paren_invocations(&cleaned, is_allowed_meson_call)
+    parse_paren_invocations(&cleaned, ParenQuoteStyle::Meson, is_allowed_meson_call)
 }
 
 fn strip_hash_comments_with_quotes(content: &str) -> String {
@@ -781,9 +785,9 @@ fn strip_hash_comments_with_quotes(content: &str) -> String {
         }
         if let Some(q) = quote {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(char::from(bytes[i]));
-                out.push(char::from(bytes[i + 1]));
-                i += 2;
+                out.push('\\');
+                i += 1;
+                push_char_at(content, &mut i, &mut out);
                 continue;
             }
             if bytes[i] == q {
@@ -835,7 +839,7 @@ fn parse_autoconf_constructs(content: &str) -> Vec<ParsedSpan> {
         cleaned.push('\n');
     }
 
-    let mut spans = parse_paren_invocations(&cleaned, |name| {
+    let mut spans = parse_paren_invocations(&cleaned, ParenQuoteStyle::DoubleOnly, |name| {
         let up = name.to_ascii_uppercase();
         matches!(
             up.as_str(),
@@ -940,16 +944,27 @@ fn parse_make_constructs(content: &str) -> Vec<ParsedSpan> {
 fn strip_unquoted_hash(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 1;
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+                continue;
+            }
             if b == q {
                 quote = None;
             }
+        } else if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+            i += 2;
+            continue;
         } else if b == b'\'' || b == b'"' {
             quote = Some(b);
         } else if b == b'#' {
-            return &line[..idx];
+            return &line[..i];
         }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
     line
 }
@@ -998,9 +1013,11 @@ fn parse_c_constructs(content: &str) -> Vec<ParsedSpan> {
             }
         }
     }
-    spans.extend(parse_paren_invocations(&stripped, |name| {
-        matches!(name, "dlopen" | "dlsym")
-    }));
+    spans.extend(parse_paren_invocations(
+        &stripped,
+        ParenQuoteStyle::CLike,
+        |name| matches!(name, "dlopen" | "dlsym"),
+    ));
     spans
 }
 
@@ -1050,13 +1067,17 @@ fn strip_c_comments_preserving_lines(content: &str) -> String {
         }
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                if line_is_directive || q == b'"' {
-                    out.push(char::from(b));
-                    out.push(char::from(bytes[i + 1]));
+                i += 1;
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if line_is_directive || q == b'"' {
+                    out.push('\\');
+                    push_char_at(content, &mut i, &mut out);
                 } else {
                     out.push(' ');
+                    i += content[i..].chars().next().map_or(1, char::len_utf8);
                 }
-                i += 2;
                 continue;
             }
             if b == q {
@@ -1183,7 +1204,7 @@ fn parse_cargo_toml_entries(content: &str) -> Result<Vec<ParsedSpan>, String> {
 
 fn parse_rust_constructs(content: &str) -> Vec<ParsedSpan> {
     let stripped = strip_rust_comments_preserving_lines(content);
-    let mut spans = parse_paren_invocations(&stripped, |callee| {
+    let mut spans = parse_paren_invocations(&stripped, ParenQuoteStyle::DoubleOnly, |callee| {
         let clean = callee.trim_end_matches('!');
         clean.contains("pkg_config")
             || clean.contains("cc::")
@@ -1274,9 +1295,9 @@ fn strip_rust_comments_preserving_lines(content: &str) -> String {
         }
         if in_string {
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(char::from(b));
-                out.push(char::from(bytes[i + 1]));
-                i += 2;
+                out.push('\\');
+                i += 1;
+                push_char_at(content, &mut i, &mut out);
                 continue;
             }
             if b == b'"' {
@@ -1296,6 +1317,29 @@ fn strip_rust_comments_preserving_lines(content: &str) -> String {
             out.push_str("  ");
             i += 2;
             continue;
+        }
+        if b == b'\'' {
+            let mut chars = content[i + 1..].chars();
+            match chars.next() {
+                Some('\\') => {
+                    if let Some(esc) = chars.next()
+                        && esc != '\n'
+                        && chars.next() == Some('\'')
+                    {
+                        let lit_len = 1 + 1 + esc.len_utf8() + 1;
+                        out.push_str(&content[i..i + lit_len]);
+                        i += lit_len;
+                        continue;
+                    }
+                }
+                Some(ch) if ch != '\'' && ch != '\n' && chars.next() == Some('\'') => {
+                    let lit_len = 1 + ch.len_utf8() + 1;
+                    out.push_str(&content[i..i + lit_len]);
+                    i += lit_len;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if b == b'r' {
             let mut j = i + 1;
@@ -1453,30 +1497,51 @@ fn strip_html_comments_preserving_lines(content: &str) -> String {
     out
 }
 
-fn parse_paren_invocations<F>(cleaned: &str, accept_callee: F) -> Vec<ParsedSpan>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParenQuoteStyle {
+    /// Only `"..."` quotes delimit strings (CMake, Autoconf, Rust where `'`
+    /// may be an apostrophe or lifetime).
+    DoubleOnly,
+    /// Meson `'...'`, `'''...'''`, and `"..."` string literals.
+    Meson,
+    /// C `"..."` and `'...'` literals (terminated on unescaped newline).
+    CLike,
+}
+
+fn parse_paren_invocations<F>(
+    cleaned: &str,
+    quote_style: ParenQuoteStyle,
+    accept_callee: F,
+) -> Vec<ParsedSpan>
 where
     F: Fn(&str) -> bool,
 {
     let bytes = cleaned.as_bytes();
     let line_starts = compute_line_starts(cleaned);
+    let (matching_close, in_quote) = precompute_parens_and_quotes(cleaned, quote_style);
     let mut spans = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if in_quote[i] {
+            i += cleaned[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
         if is_ident_start(bytes[i]) {
             let ident_start = i;
             i += 1;
-            while i < bytes.len() && is_callee_char(bytes[i]) {
+            while i < bytes.len() && !in_quote[i] && is_callee_char(bytes[i]) {
                 i += 1;
             }
             let callee = &cleaned[ident_start..i];
             let mut ws = i;
-            while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+            while ws < bytes.len() && !in_quote[ws] && matches!(bytes[ws], b' ' | b'\t') {
                 ws += 1;
             }
             if ws < bytes.len()
+                && !in_quote[ws]
                 && bytes[ws] == b'('
                 && accept_callee(callee)
-                && let Some(close_idx) = find_matching_paren(cleaned, ws)
+                && let Some(close_idx) = matching_close[ws]
             {
                 let start_line = byte_offset_to_line(&line_starts, ident_start);
                 let end_line = byte_offset_to_line(&line_starts, close_idx);
@@ -1490,45 +1555,125 @@ where
             }
             continue;
         }
-        i += 1;
+        i += cleaned[i..].chars().next().map_or(1, char::len_utf8);
     }
     spans
 }
 
-fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+/// Precomputes matching `(` → `)` offsets and quoted-byte masks in a single
+/// `O(N)` UTF-8-safe pass so unbalanced parentheses cannot cause quadratic
+/// scans and string literals cannot forge AST call constructs.
+fn precompute_parens_and_quotes(
+    text: &str,
+    style: ParenQuoteStyle,
+) -> (Vec<Option<usize>>, Vec<bool>) {
     let bytes = text.as_bytes();
-    let mut depth: usize = 0;
+    let len = bytes.len();
+    let mut matching = vec![None; len];
+    let mut in_quote = vec![false; len];
+    let mut open_stack: Vec<usize> = Vec::new();
     let mut quote: Option<u8> = None;
-    let mut i = open_idx;
-    while i < bytes.len() {
+    let mut triple_single = false;
+    let mut i = 0;
+
+    while i < len {
         let b = bytes[i];
+        if triple_single {
+            if i + 2 < len && &bytes[i..i + 3] == b"'''" {
+                in_quote[i..i + 3].fill(true);
+                i += 3;
+                triple_single = false;
+                continue;
+            }
+            let step = text[i..].chars().next().map_or(1, char::len_utf8);
+            in_quote[i..i + step].fill(true);
+            i += step;
+            continue;
+        }
         if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+            if b == b'\\' && i + 1 < len {
+                let esc_step = 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                in_quote[i..i + esc_step].fill(true);
+                i += esc_step;
                 continue;
             }
             if b == q {
+                in_quote[i] = true;
                 quote = None;
+                i += 1;
+                continue;
             }
-            i += 1;
+            if style == ParenQuoteStyle::CLike && b == b'\n' {
+                quote = None;
+                i += 1;
+                continue;
+            }
+            let step = text[i..].chars().next().map_or(1, char::len_utf8);
+            in_quote[i..i + step].fill(true);
+            i += step;
             continue;
         }
-        if b == b'"' || b == b'\'' {
+
+        if style == ParenQuoteStyle::Meson && i + 2 < len && &bytes[i..i + 3] == b"'''" {
+            triple_single = true;
+            in_quote[i..i + 3].fill(true);
+            i += 3;
+            continue;
+        }
+        let opens_quote = match style {
+            ParenQuoteStyle::DoubleOnly => b == b'"',
+            ParenQuoteStyle::Meson | ParenQuoteStyle::CLike => b == b'"' || b == b'\'',
+        };
+        if opens_quote {
             quote = Some(b);
+            in_quote[i] = true;
             i += 1;
             continue;
         }
         if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
+            open_stack.push(i);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(open_idx) = open_stack.pop() {
+                matching[open_idx] = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    (matching, in_quote)
+}
+
+/// In-memory fuzz helper exercising all eight `AnchorConstruct` parsers,
+/// verbatim-quote detection, and stem grounding directly on lossy UTF-8 text.
+pub(super) fn fuzz_anchor_verifiers_in_memory(text: &str, raw: &[u8]) {
+    for construct in [
+        AnchorConstruct::CmakeCall,
+        AnchorConstruct::MesonCall,
+        AnchorConstruct::AutoconfMacro,
+        AnchorConstruct::MakeConstruct,
+        AnchorConstruct::CIncludeOrDlopen,
+        AnchorConstruct::CargoTomlEntry,
+        AnchorConstruct::RustConstruct,
+        AnchorConstruct::DocSectionItem,
+    ] {
+        if let Ok(spans) = extract_constructs(text, construct) {
+            for span in spans {
+                assert!(span.start_line >= 1);
+                assert!(span.end_line >= span.start_line);
             }
         }
-        i += 1;
     }
-    None
+    let mid = raw.len() / 2;
+    let lhs = String::from_utf8_lossy(&raw[..mid]);
+    let rhs = String::from_utf8_lossy(&raw[mid..]);
+    let _ = contains_verbatim_source_quote(&lhs, &rhs);
+    let _ = contains_verbatim_source_quote(text, text);
+    let _ = requirement_matches_construct_text(&lhs, &rhs);
 }
 
 fn is_ident_start(b: u8) -> bool {

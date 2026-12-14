@@ -6,7 +6,7 @@ Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spe
 
 All paths are relative to the workspace root (the directory containing `Cargo.toml`, `rapt/`, and `robigus/`). The robigus crate lives in `robigus/`.
 
-Review baseline: local and remote CI gates (`build-and-test` including `cargo fmt`, `cargo clippy -D warnings`, fuzz-target fmt/clippy, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo test --all-targets --all-features`, `cargo test --doc`, and `cargo audit`; `msrv` on Rust 1.97.1; `cargo deny check`; and the required `ubuntu-26.04` `sandbox` job running unprivileged `ROB_REQUIRE_BWRAP=1` + `ROB_REQUIRE_NATIVE=1` across `sandbox`, `cargo_analyzer`, `cpp_analyzer`, `subagent`, `validation`, and `integration`, plus `systemd-run -p Delegate=yes ROB_REQUIRE_CGROUP_V2=1`) have passed on PR and push to `main` (GitHub Actions run `48859231151`). In `tests/sandbox.rs`, the three ignored entries are subprocess helpers invoked by other tests, and `ROB_NETWORK_TESTS=1` covers the live proxy/registry smoke tests. Nightly fuzzing (`fuzz.yml`) passed after M1 and runs on schedule across `parse_arbitrary`, `canonical_round_trip`, `dpkg_comparator`, and `cpp_scanners`.
+Review baseline: local and remote PR/push CI gates (`build-and-test` including `cargo fmt`, `cargo clippy -D warnings`, fuzz-target fmt/clippy, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo test --all-targets --all-features`, `cargo test --doc`, and `cargo audit`; `msrv` on Rust 1.97.1; `cargo deny check`; and the required `ubuntu-26.04` `sandbox` job running unprivileged `ROB_REQUIRE_BWRAP=1` + `ROB_REQUIRE_NATIVE=1` across `sandbox`, `cargo_analyzer`, `cpp_analyzer`, `subagent`, `validation`, and `integration`, plus `systemd-run -p Delegate=yes ROB_REQUIRE_CGROUP_V2=1`) passed on `main` (GitHub Actions run `48859231151`). In `tests/sandbox.rs`, the three ignored entries are subprocess helpers invoked by other tests, and `ROB_NETWORK_TESTS=1` covers the live proxy/registry smoke tests. A `fuzz.yml` crash in `cpp_scanners` (`subagent/anchors.rs` backslash + multi-byte UTF-8 escape char-boundary panic) was reproduced, fixed across all four comment/quote strippers with $O(N)$ paren/quote precomputation and `proptest` coverage, and awaits re-verification in `fuzz.yml`.
 
 ---
 
@@ -721,7 +721,7 @@ Tests: fixture with a known divergence between methods.
 | Unit tests | WP-1.2, WP-1.3, WP-1.4, WP-3.1–3.7 |
 | Fixtures | WP-1.6, WP-2.4, WP-3.1, WP-3.4 (`cpp_observe_lib`), WP-3.7 (`validation_divergence`) |
 | Snapshot tests (insta, redacted) | WP-2.2, WP-2.4, WP-3.1 |
-| Property tests (proptest) | WP-1.2 (dpkg), WP-1.3 (predicates), WP-3.1 (`cpp` parsers) |
+| Property tests (proptest) | WP-1.2 (dpkg), WP-1.3 (predicates), WP-3.1 (`cpp` parsers), WP-3.6 (`subagent` anchor scanners) |
 | Fuzzing (cargo-fuzz, nightly) | WP-1.3, WP-3.1 — predicate, dpkg comparator, and `cpp_scanners` targets configured (`fuzz.yml` nightly; fmt/clippy gated on PR/push) |
 | Differential dpkg vs `dpkg --compare-versions` | WP-1.2 — implemented; skips with reason if dpkg unavailable |
 | Store: migrations, round-trip, idempotent upsert | WP-1.4 |
@@ -799,7 +799,7 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 - [x] Sandbox: fail-closed verified (exit 4 with diagnostics); bwrap and native backends pass the sandbox suite on a required capable runner; the allowlist proxy blocks non-allowlisted hosts. (Verified on `ubuntu-26.04` in CI with `ROB_REQUIRE_BWRAP=1`, `ROB_REQUIRE_NATIVE=1`, and `systemd-run -p Delegate=yes ROB_REQUIRE_CGROUP_V2=1`.)
 - [x] Offline mode produces declared-but-unresolved graphs with `network_mode = "offline"`.
 - [x] LLM sub-agents: opt-in only, anchor-verified, capped at L3, injection-resistant (tested).
-- [x] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.97.1; nightly fuzz running. (Verified across M1–M3 in GitHub Actions run `48859231151`.)
+- [ ] CI green on PR and push: fmt, clippy `-D warnings`, doc, test, audit, deny, MSRV 1.97.1; nightly fuzz running. (PR/push CI verified in run `48859231151`; `fuzz.yml` re-run pending after the `cpp_scanners` / `anchors.rs` UTF-8 escape fix.)
 - [x] `robigus/Cargo.toml` carries full §18 metadata; `robigus/SECURITY.md` exists with its own reporting path (spec §17).
 - [x] Differential and fuzz tests cover dpkg comparison; accepted-input and `Eq`/`Hash` fixes are implemented and verified in CI and nightly fuzz runs.
 - [x] rustdoc complete for the current public API (enforced by `missing_docs`); README quickstart. Extended through M2 and M3 (`analyze`, `--sandbox native`, `--observe-build`, `[subagent]`, `--validate`).

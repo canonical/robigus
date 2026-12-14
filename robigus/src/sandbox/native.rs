@@ -411,23 +411,59 @@ impl CgroupManager {
                 if desired.iter().any(|c| !enabled.contains(c)) {
                     let host_leaf = parent_dir.join(self_leaf_name);
                     if std::fs::create_dir_all(&host_leaf).is_ok() {
-                        let procs_list = std::fs::read_to_string(parent_dir.join("cgroup.procs"))
-                            .unwrap_or_default();
-                        for pid_str in procs_list.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                        // A sibling thread or parent wrapper in the same scope
+                        // may fork or exit a transient child in `parent_dir`
+                        // between reading `cgroup.procs` and enabling
+                        // `cgroup.subtree_control`, causing the kernel's
+                        // no-internal-processes check to return `EBUSY`.
+                        // Re-drain `cgroup.procs` and retry only on `EBUSY`.
+                        for attempt in 0..50 {
+                            let procs_list =
+                                std::fs::read_to_string(parent_dir.join("cgroup.procs"))
+                                    .unwrap_or_default();
+                            for pid_str in
+                                procs_list.lines().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let _ = write_existing_cgroup_file(
+                                    &host_leaf.join("cgroup.procs"),
+                                    &format!("{pid_str}\n"),
+                                );
+                            }
                             let _ = write_existing_cgroup_file(
                                 &host_leaf.join("cgroup.procs"),
-                                &format!("{pid_str}\n"),
+                                &format!("{}\n", std::process::id()),
                             );
-                        }
-                        let _ = write_existing_cgroup_file(
-                            &host_leaf.join("cgroup.procs"),
-                            &format!("{}\n", std::process::id()),
-                        );
-                        for ctrl in &desired {
-                            let _ = write_existing_cgroup_file(
-                                &parent_dir.join("cgroup.subtree_control"),
-                                &format!("+{ctrl}\n"),
-                            );
+
+                            let sub_now =
+                                std::fs::read_to_string(parent_dir.join("cgroup.subtree_control"))
+                                    .unwrap_or_default();
+                            let enabled_now: Vec<&str> = sub_now.split_whitespace().collect();
+                            if desired.iter().all(|c| enabled_now.contains(c)) {
+                                break;
+                            }
+
+                            let mut saw_ebusy = false;
+                            for ctrl in &desired {
+                                if !enabled_now.contains(ctrl)
+                                    && let Err(err) = write_existing_cgroup_file(
+                                        &parent_dir.join("cgroup.subtree_control"),
+                                        &format!("+{ctrl}\n"),
+                                    )
+                                {
+                                    #[cfg(unix)]
+                                    if err.raw_os_error() == Some(libc::EBUSY) {
+                                        saw_ebusy = true;
+                                    }
+                                    #[cfg(not(unix))]
+                                    let _ = err;
+                                }
+                            }
+                            if !saw_ebusy {
+                                break;
+                            }
+                            if attempt + 1 < 50 {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                         }
                     }
                 }
@@ -640,10 +676,13 @@ pub(super) struct NativeSandbox {
 /// Probes whether the native Linux sandbox backend can be established with the
 /// complete §10.2 policy (unprivileged user, namespaces, OverlayFS, Landlock,
 /// seccomp, and descriptor sanitation).
-pub(super) async fn probe_native(limits: ResourceLimits) -> Result<NativeSandbox, String> {
+pub(super) async fn probe_native(
+    limits: ResourceLimits,
+    predetected_cgroups: Option<CgroupManager>,
+) -> Result<NativeSandbox, String> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = limits;
+        let _ = (limits, predetected_cgroups);
         return Err("native sandboxing requires Linux".into());
     }
 
@@ -709,7 +748,7 @@ pub(super) async fn probe_native(limits: ResourceLimits) -> Result<NativeSandbox
                 check_supervisor_completion("native sandbox", &report, output.status)
                     .map_err(|cause| format!("native probe status failed: {cause}"))?;
                 Ok(NativeSandbox {
-                    cgroups: CgroupManager::detect(limits),
+                    cgroups: predetected_cgroups.unwrap_or_else(|| CgroupManager::detect(limits)),
                 })
             }
             Ok(Ok(output)) => {

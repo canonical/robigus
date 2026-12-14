@@ -2433,6 +2433,176 @@ mod native {
         .await;
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cgroup_v2_delegation_concurrent_establish_with_userns_race() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::Stdio;
+
+        let test = "native::cgroup_v2_delegation_concurrent_establish_with_userns_race";
+
+        if std::env::var_os("ROB_CGROUP_RACE_CHILD").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            // Wait until the parent test has enrolled our PID into the fresh
+            // delegated `robigus-race-scope-*` cgroup (where `subtree_control`
+            // is initially empty).
+            let mut gate = [0u8; 1];
+            let _ = std::io::stdin().read(&mut gate);
+
+            // Spawn two transient user-namespace children inside `race_scope`
+            // that call `unshare(CLONE_NEWUSER)` and hold `race_scope/cgroup.procs`
+            // non-empty for ~40ms — reproducing the exact `probe_bwrap` /
+            // `probe_native` startup race that previously caused `EBUSY` on
+            // `cgroup.subtree_control`.
+            let mut helpers = Vec::new();
+            for _ in 0..2 {
+                let mut child = std::process::Command::new("/usr/bin/python3")
+                    .args([
+                        "-I",
+                        "-S",
+                        "-c",
+                        "import ctypes, sys, time; ctypes.CDLL(None).unshare(0x10000000); sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(0.04)",
+                    ])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn userns race helper");
+                let stdout = child.stdout.take().expect("helper stdout");
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("read helper ready");
+                assert_eq!(line.trim(), "READY");
+                helpers.push(child);
+            }
+
+            let has_bwrap = Path::new("/usr/bin/bwrap").is_file();
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+            let mut tasks = Vec::new();
+            for idx in 0..6usize {
+                let b = std::sync::Arc::clone(&barrier);
+                let pref = match idx % 3 {
+                    0 => SandboxPreference::Native,
+                    1 if has_bwrap => SandboxPreference::Bwrap,
+                    _ => SandboxPreference::Auto,
+                };
+                tasks.push(tokio::spawn(async move {
+                    b.wait().await;
+                    let sb = establish_sandbox_with_limits(pref, ResourceLimits::default())
+                        .await
+                        .expect("concurrent establish in delegated cgroup");
+                    let st = sb.resource_limits_status().expect("resource_limits_status");
+                    assert_eq!(
+                        st.mode,
+                        ResourceLimitsMode::CgroupV2,
+                        "concurrent task {idx} ({pref:?}) unexpectedly degraded: {}",
+                        st.detail
+                    );
+                    assert!(!st.cgroup_degraded);
+                }));
+            }
+            for task in tasks {
+                task.await.expect("concurrent establish task panicked");
+            }
+            for mut helper in helpers {
+                let _ = helper.wait();
+            }
+            println!("ROB_CGROUP_RACE_CHILD_OK");
+            return;
+        }
+
+        let sandbox = match establish_sandbox_with_limits(
+            SandboxPreference::Native,
+            ResourceLimits::default(),
+        )
+        .await
+        {
+            Ok(sb) => sb,
+            Err(error) => {
+                skip_for(
+                    SandboxPreference::Native,
+                    test,
+                    &format!("{error}; attempts: {:?}", error.attempts),
+                );
+                return;
+            }
+        };
+        let rl_status = sandbox
+            .resource_limits_status()
+            .expect("resource_limits_status");
+        if rl_status.mode != ResourceLimitsMode::CgroupV2 {
+            assert!(
+                std::env::var_os("ROB_REQUIRE_CGROUP_V2").as_deref()
+                    != Some(std::ffi::OsStr::new("1")),
+                "{test}: ROB_REQUIRE_CGROUP_V2=1 set, but cgroup v2 was degraded: {}",
+                rl_status.detail
+            );
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED {test}: cgroup v2 not delegated ({})",
+                rl_status.detail
+            );
+            return;
+        }
+        if !Path::new("/usr/bin/python3").is_file() {
+            skip_for(
+                SandboxPreference::Native,
+                test,
+                "/usr/bin/python3 is required",
+            );
+            return;
+        }
+
+        let self_cg = std::fs::read_to_string("/proc/self/cgroup").expect("read /proc/self/cgroup");
+        let rel = self_cg
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .expect("0:: entry in /proc/self/cgroup")
+            .trim();
+        let raw_cg_dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+        let parent_cg_dir =
+            if raw_cg_dir.file_name().and_then(|n| n.to_str()) == Some("robigus-supervisor") {
+                raw_cg_dir.parent().unwrap().to_path_buf()
+            } else {
+                raw_cg_dir
+            };
+
+        let race_scope = parent_cg_dir.join(format!("robigus-race-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir(race_scope.join("robigus-supervisor"));
+        let _ = std::fs::remove_dir(&race_scope);
+        std::fs::create_dir(&race_scope).expect("create fresh delegated sub-cgroup");
+
+        let current_exe = std::env::current_exe().expect("current test binary");
+        let mut child = std::process::Command::new(current_exe)
+            .args([
+                "--exact",
+                "native::cgroup_v2_delegation_concurrent_establish_with_userns_race",
+                "--nocapture",
+            ])
+            .env("ROB_CGROUP_RACE_CHILD", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cgroup race child");
+
+        std::fs::write(race_scope.join("cgroup.procs"), format!("{}\n", child.id()))
+            .expect("enroll race child into fresh sub-cgroup");
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"G");
+        }
+        let output = child.wait_with_output().expect("wait cgroup race child");
+        let _ = std::fs::remove_dir(race_scope.join("robigus-supervisor"));
+        let _ = std::fs::remove_dir(&race_scope);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("ROB_CGROUP_RACE_CHILD_OK"),
+            "cgroup v2 concurrent establish race failed ({:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+    }
+
     #[tokio::test]
     async fn scratch_source_mount_supports_writes_exceeding_16_mib() {
         let test = "native::scratch_source_mount_supports_writes_exceeding_16_mib";
