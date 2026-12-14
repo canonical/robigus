@@ -1415,11 +1415,12 @@ pub fn fuzz_subagent_verifiers(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     let _ = scrub_prompt_text(&text);
     let _ = parse_llm_response_payload(&text);
+    anchors::fuzz_anchor_verifiers_in_memory(&text, data);
 
     let Ok(dir) = tempfile::tempdir() else {
         return;
     };
-    for (name, construct) in [
+    let table = [
         ("CMakeLists.txt", AnchorConstruct::CmakeCall),
         ("meson.build", AnchorConstruct::MesonCall),
         ("configure.ac", AnchorConstruct::AutoconfMacro),
@@ -1428,30 +1429,34 @@ pub fn fuzz_subagent_verifiers(data: &[u8]) {
         ("Cargo.toml", AnchorConstruct::CargoTomlEntry),
         ("build.rs", AnchorConstruct::RustConstruct),
         ("README.md", AnchorConstruct::DocSectionItem),
-    ] {
-        let _ = std::fs::write(dir.path().join(name), data);
-        let claim = SubagentClaim {
-            requirement_kind: RequirementKind::Generic,
-            requirement_name: "zlib".into(),
-            version_req: Some(">= 1.0".into()),
-            dependency_kinds: vec![DependencyKind::Build],
-            confidence: Some(70),
-            path: PathBuf::from(name),
-            start_line: 1,
-            end_line: 2,
-            construct,
-            identifiers: vec!["zlib".into()],
-            summary: "Summarizes dependency.".into(),
-        };
-        let _ = verify_claim_anchor(dir.path(), &claim, 65_536);
-        let _ = check_no_code_reproduction(
-            dir.path(),
-            &SubagentResponse {
-                claims: vec![claim],
-            },
-            65_536,
-        );
-    }
+    ];
+    let pick = usize::from(data.first().copied().unwrap_or(0)) % table.len();
+    let (name, construct) = table[pick];
+    let _ = std::fs::write(dir.path().join(name), text.as_bytes());
+    let claim = SubagentClaim {
+        requirement_kind: RequirementKind::Generic,
+        requirement_name: "zlib".into(),
+        version_req: Some(">= 1.0".into()),
+        dependency_kinds: vec![DependencyKind::Build],
+        confidence: Some(70),
+        path: PathBuf::from(name),
+        start_line: 1,
+        end_line: 1,
+        construct,
+        identifiers: vec!["zlib".into()],
+        summary: "Summarizes dependency.".into(),
+    };
+    let _ = verify_claim_anchor(dir.path(), &claim, 65_536);
+    let _ = check_no_code_reproduction(
+        dir.path(),
+        &SubagentResponse {
+            claims: vec![claim.clone()],
+        },
+        65_536,
+    );
+    // Also exercise raw (potentially invalid UTF-8) file reads through `openat(O_NOFOLLOW)`.
+    let _ = std::fs::write(dir.path().join(name), data);
+    let _ = verify_claim_anchor(dir.path(), &claim, 65_536);
 }
 
 async fn read_capped_utf8(path: &Path, limit: usize) -> String {
@@ -2085,5 +2090,241 @@ mod tests {
         assert!(!clean.contains("my-llm-key"));
         assert!(!clean.contains("AAAAE2VjZHNh"));
         assert!(clean.contains("keep = normal_text"));
+    }
+
+    #[test]
+    fn regression_fuzz_crash_escaped_multibyte_utf8_and_quoted_call_masking() {
+        // Exact libFuzzer crash artifact `crash-3fbe285261e371958551adcaccf31df1859353a9`:
+        // single quote followed by `\` + 3-byte UTF-8 `\u{ffff}` (`[239, 191, 191]`).
+        let crash_bytes: [u8; 13] = [39, 9, 120, 48, 10, 10, 10, 40, 47, 92, 239, 191, 191];
+        crate::analyzers::fuzz_cpp_parsers(&crash_bytes);
+        fuzz_subagent_verifiers(&crash_bytes);
+
+        // Exercise backslash + 2/3/4-byte UTF-8 sequences inside single, double,
+        // triple, and raw quotes across every construct grammar, plus quoted-call
+        // masking, Rust `'"'` char literals, and Autoconf apostrophes (`can't`).
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("CMakeLists.txt"),
+            "set(MSG \"\\©\\\u{ffff}\\🦀 find_package(OpenSSL REQUIRED)\")\nfind_package(ZLIB REQUIRED)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("meson.build"),
+            "msg = '\\©\\\u{ffff}\\🦀 dependency(\\'openssl\\')'\ndependency('zlib')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("configure.ac"),
+            "PKG_CHECK_MODULES([ZLIB], [zlib], [], [AC_MSG_ERROR([can't find \\©\\\u{ffff}\\🦀 zlib])])\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("Makefile"),
+            "LDLIBS = \"\\©\\#\\\u{ffff}\" -lz # trailing comment\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("sample.c"),
+            "const char *s = \"\\©\\\u{ffff}\\🦀\\\n\";\nchar c = '\\\u{ffff}';\n#include <zlib.h>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("build.rs"),
+            "fn main() {\n    let q = '\"';\n    let esc = '\\\"';\n    let msg = \"\\©\\\u{ffff}\\🦀 pkg_config::probe_library(\\\"openssl\\\")\";\n    let _ = (q, esc, msg);\n    println!(\"cargo:rustc-link-lib=z\");\n}\n",
+        )
+        .unwrap();
+
+        // Quoted `find_package(OpenSSL REQUIRED)` on line 1 of CMakeLists.txt MUST be rejected,
+        // while live `find_package(ZLIB REQUIRED)` on line 2 succeeds.
+        let cmake_quoted = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "openssl".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("CMakeLists.txt"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::CmakeCall,
+            identifiers: vec!["find_package".into(), "OpenSSL".into()],
+            summary: "Quoted fake call.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &cmake_quoted, 65_536).is_err());
+        let cmake_live = SubagentClaim {
+            requirement_name: "zlib".into(),
+            start_line: 2,
+            end_line: 2,
+            identifiers: vec!["find_package".into(), "ZLIB".into()],
+            ..cmake_quoted
+        };
+        assert!(verify_claim_anchor(tmp.path(), &cmake_live, 65_536).is_ok());
+
+        // Quoted `dependency('openssl')` on line 1 of meson.build MUST be rejected,
+        // while live `dependency('zlib')` on line 2 succeeds.
+        let meson_quoted = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "openssl".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("meson.build"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::MesonCall,
+            identifiers: vec!["dependency".into(), "openssl".into()],
+            summary: "Quoted fake meson call.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &meson_quoted, 65_536).is_err());
+        let meson_live = SubagentClaim {
+            requirement_name: "zlib".into(),
+            start_line: 2,
+            end_line: 2,
+            identifiers: vec!["dependency".into(), "zlib".into()],
+            ..meson_quoted
+        };
+        assert!(verify_claim_anchor(tmp.path(), &meson_live, 65_536).is_ok());
+
+        // Autoconf `PKG_CHECK_MODULES` containing an unmatched apostrophe in `[can't find ...]` succeeds.
+        let ac_live = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "zlib".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("configure.ac"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::AutoconfMacro,
+            identifiers: vec!["PKG_CHECK_MODULES".into(), "zlib".into()],
+            summary: "Autoconf checks zlib.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &ac_live, 65_536).is_ok());
+
+        // Makefile with `\#` and escaped multi-byte UTF-8 inside quotes preserves `-lz`.
+        let make_live = SubagentClaim {
+            requirement_kind: RequirementKind::Soname,
+            requirement_name: "z".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Normal],
+            confidence: Some(70),
+            path: PathBuf::from("Makefile"),
+            start_line: 1,
+            end_line: 1,
+            construct: AnchorConstruct::MakeConstruct,
+            identifiers: vec!["LDLIBS".into(), "-lz".into()],
+            summary: "Makefile links libz.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &make_live, 65_536).is_ok());
+
+        // C file with backslash-newline + escaped multi-byte UTF-8 preserves exact line numbers (`#include <zlib.h>` on line 4).
+        let c_live = SubagentClaim {
+            requirement_kind: RequirementKind::Header,
+            requirement_name: "zlib.h".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("sample.c"),
+            start_line: 4,
+            end_line: 4,
+            construct: AnchorConstruct::CIncludeOrDlopen,
+            identifiers: vec!["include".into(), "zlib.h".into()],
+            summary: "Includes zlib.h.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &c_live, 65_536).is_ok());
+
+        // Rust `build.rs` with `'"'` / `'\"'` char literals and quoted fake call rejects line 4 and accepts line 6.
+        let rust_quoted = SubagentClaim {
+            requirement_kind: RequirementKind::PkgConfig,
+            requirement_name: "openssl".into(),
+            version_req: None,
+            dependency_kinds: vec![DependencyKind::Build],
+            confidence: Some(70),
+            path: PathBuf::from("build.rs"),
+            start_line: 4,
+            end_line: 4,
+            construct: AnchorConstruct::RustConstruct,
+            identifiers: vec!["probe_library".into(), "openssl".into()],
+            summary: "Quoted fake probe_library.".into(),
+        };
+        assert!(verify_claim_anchor(tmp.path(), &rust_quoted, 65_536).is_err());
+        let rust_live = SubagentClaim {
+            requirement_kind: RequirementKind::Soname,
+            requirement_name: "z".into(),
+            start_line: 6,
+            end_line: 6,
+            identifiers: vec!["println".into(), "rustc-link-lib=z".into()],
+            summary: "Emits rustc-link-lib=z.".into(),
+            ..rust_quoted
+        };
+        assert!(verify_claim_anchor(tmp.path(), &rust_live, 65_536).is_ok());
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        const ADVERSARIAL_TOKENS: &[&str] = &[
+            "'",
+            "\"",
+            "'''",
+            "r#\"",
+            "\"#",
+            "\\",
+            "\\\\",
+            "\\\"",
+            "\\'",
+            "\\\n",
+            "\u{00a9}",
+            "\u{ffff}",
+            "\u{1f980}",
+            "\\\u{00a9}",
+            "\\\u{ffff}",
+            "\\\u{1f980}",
+            "#",
+            "#[[",
+            "]]",
+            "//",
+            "/*",
+            "*/",
+            "<!--",
+            "-->",
+            "dnl ",
+            "(",
+            ")",
+            "[",
+            "]",
+            "\n",
+            "\r\n",
+            "\t",
+            "find_package(zlib)",
+            "dependency('zlib')",
+            "PKG_CHECK_MODULES([Z], [zlib])",
+            "dlopen(\"libz.so.1\", 1)",
+            "#include <zlib.h>",
+            "println!(\"cargo:rustc-link-lib=z\")",
+            "## Build Dependencies\n- zlib\n",
+        ];
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+
+            #[test]
+            fn anchor_and_cpp_scanners_never_panic_on_adversarial_quotes_escapes_and_unicode(
+                indices in proptest::collection::vec(0usize..ADVERSARIAL_TOKENS.len(), 0..64),
+                raw_bytes in proptest::collection::vec(any::<u8>(), 0..256),
+            ) {
+                let mut synthesized = String::new();
+                for idx in indices {
+                    synthesized.push_str(ADVERSARIAL_TOKENS[idx]);
+                }
+                anchors::fuzz_anchor_verifiers_in_memory(&synthesized, synthesized.as_bytes());
+                crate::analyzers::fuzz_cpp_parsers(synthesized.as_bytes());
+
+                let lossy = String::from_utf8_lossy(&raw_bytes);
+                anchors::fuzz_anchor_verifiers_in_memory(&lossy, &raw_bytes);
+                crate::analyzers::fuzz_cpp_parsers(&raw_bytes);
+            }
+        }
     }
 }
