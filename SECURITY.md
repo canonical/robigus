@@ -6,7 +6,8 @@ This policy covers every crate in this repository (`robigus` and `rapt`).
 
 | Version | Supported |
 |---|---|
-| `main` (unreleased) | ✅ |
+| `main` | ✅ |
+| `0.1.x` | ✅ |
 
 ## Reporting a Vulnerability
 

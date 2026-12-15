@@ -12,6 +12,13 @@ Written in pure async Rust, `rapt` performs network requests directly against th
 - **Ubuntu Metadata**: Series, pockets, components, architectures, and archive locations come from the [`ubuntu-info-rust`](https://crates.io/crates/ubuntu-info-rust) crate, which is the source of truth for Ubuntu distribution information.
 - **Archive Mirrors**: Uses the archive locations from `ubuntu-info-rust`: `http://archive.ubuntu.com/ubuntu` for `amd64`, `amd64v3`, and `i386`; `http://security.ubuntu.com/ubuntu` for the security pocket on those architectures; and `http://ports.ubuntu.com/ubuntu-ports` for `arm64`, `armhf`, `ppc64el`, `s390x`, and `riscv64`.
 
+## Upgrading: cache directory hardening
+
+- `CacheManager::cache_file_path` now returns `Result<PathBuf>` and rejects anything that is not a valid series code name (`rapt::types::is_valid_codename`: an ASCII lowercase letter followed by lowercase letters or digits), so a series name can never escape the cache directory. `load_cache` and `save_cache` apply the same check.
+- The cache directory is resolved by `rapt::default_cache_dir()` (`$RAPT_CACHE_DIR`, then `$XDG_CACHE_HOME/rapt`, then `$HOME/.cache/rapt`). Empty values, and relative `XDG_CACHE_HOME` or `HOME` values, are ignored. The old fallback to the shared, world-writable `/tmp/rapt-cache` is removed: use `CacheManager::try_default()`, which returns `RaptError::CacheDirUnavailable` instead. The CLI exits 1 with that error.
+- Cache directories that rapt creates have mode `0700`, and cache files are written atomically (temporary file plus `rename`), so a symlink planted at the destination is replaced rather than followed.
+- `load_cache` rejects a cache file whose recorded series differs from the requested one.
+
 ## Upgrading: chrono replaced by jiff
 
 `rapt` no longer depends on `chrono`, which is unmaintained ([RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543)). `SeriesCache::updated_at` is now a [`jiff::Timestamp`](https://docs.rs/jiff/latest/jiff/struct.Timestamp.html) instead of `chrono::DateTime<chrono::Utc>`. This is a breaking change for Rust code that reads or sets that field:

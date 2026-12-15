@@ -1,6 +1,6 @@
 # robigus — Phase 1 Implementation Plan
 
-Status: **Phase 1 (Milestones M1–M3) complete — pending `v0.1.0` tag** — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is complete**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) pass all local and CI gates. **M3 is complete**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), WP-3.4 (sandboxed build observation with `goblin` ELF `DT_NEEDED` parsing and `pkg-config` wrapper shimming), WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits), WP-3.6 (sandboxed opt-in LLM sub-agents with AST/construct anchor verification and L3 confidence cap), and WP-3.7 (cross-method validation strategy) meet their acceptance criteria and pass all local and remote CI gates.
+Status: **Phase 1 (Milestones M1–M3) complete — released as `v0.1.0`** (tag on commit `7b242e4`) — **M1 is complete**: every M1 work package meets its acceptance criteria, and the merge to `main`, push CI, and the nightly fuzz run have all passed. **M2 is complete**: WP-2.1 (allowlist proxy), WP-2.6 (registry source input and authentication), WP-2.2 (Cargo analyzer), WP-2.3 (expansion engine, `analyze`, and `print --why`), WP-2.4 (fixtures and redacted `insta` snapshots), and WP-2.5 (`analyze` end-to-end integration) pass all local and CI gates. **M3 is complete**: WP-3.1 (`cpp` build-system strategies), WP-3.2 (`#include <...>` header scanning), WP-3.3 (sandboxed `pkg-config` resolution), WP-3.4 (sandboxed build observation with `goblin` ELF `DT_NEEDED` parsing and `pkg-config` wrapper shimming), WP-3.5 (native Linux sandbox backend and cgroup v2 / `rlimit` resource limits), WP-3.6 (sandboxed opt-in LLM sub-agents with AST/construct anchor verification and L3 confidence cap), and WP-3.7 (cross-method validation strategy) meet their acceptance criteria and pass all local and remote CI gates.
 Scope: v1 = Milestones M1–M3 (dependency graph analysis only)
 Normative reference: [`../AGENTS.md`](../AGENTS.md) — if this plan and the spec disagree, the spec wins.
 
@@ -122,9 +122,9 @@ Goal (spec §21): predicate AST and parser (including `cfg` atoms), model extens
 
 Tasks:
 
-- [x] `robigus/Cargo.toml`: add `description`, `license = "GPL-3.0-only"`, `repository`, `keywords`, `categories`, `rust-version = "1.93.1"`.
+- [x] `robigus/Cargo.toml`: add `description`, `license = "GPL-3.0-only"`, `repository`, `keywords`, `categories`, `rust-version = "1.93.1"`. (Historical: the licence later became `GPL-3.0-or-later`, recorded in Phase 2 WP-4.0 and spec §22 decision 45.)
 - [x] Workspace `Cargo.toml`: add shared deps — `petgraph`, `rusqlite` (bundled), `rusqlite_migration`, `tracing`, `tracing-subscriber`, `miette`, `sha2`, `tar`, `zstd`, `walkdir`, `ignore`, `toml`, `gix`, `cargo_metadata`, `toml_edit`; dev-deps `insta`, `proptest`, `wiremock`. (`reqwest`, `clap`, `flate2`, `xz2`, `regex`, `serde*`, `thiserror`, `tokio`, `ubuntu-info-rust` already exist. `chrono` was later replaced by `jiff` after RUSTSEC-2026-0543 reported it unmaintained.)
-- [x] Add `deny.toml` and a `cargo deny` CI job (licenses must accept GPL-3.0-only family; advisories on).
+- [x] Add `deny.toml` and a `cargo deny` CI job (licenses must accept the GPL-3.0 family; advisories on. Phase 2 WP-4.0 narrowed this to `GPL-3.0-or-later`.).
 - [x] Repository-level `SECURITY.md` covers the workspace; `robigus/SECURITY.md` gives robigus its own reporting path and sandbox scope (spec §17 updated accordingly).
 - [x] CI: MSRV job pinned to 1.93.1, build/test triggers for pushes to `main` and PRs targeting `main`, a separate doctest step, a required unprivileged sandbox job, and a scheduled/manual nightly fuzz workflow (predicate and dpkg targets; the stale missing-target success fallback is removed).
 - [x] Baseline: `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo doc --locked --no-deps --all-features` clean.
@@ -803,7 +803,7 @@ Proposed slicing only, not a record of actual PRs or merge state; each eventual 
 - [x] `robigus/Cargo.toml` carries full §18 metadata; `robigus/SECURITY.md` exists with its own reporting path (spec §17).
 - [x] Differential and fuzz tests cover dpkg comparison; accepted-input and `Eq`/`Hash` fixes are implemented and verified in CI and nightly fuzz runs.
 - [x] rustdoc complete for the current public API (enforced by `missing_docs`); README quickstart. Extended through M2 and M3 (`analyze`, `--sandbox native`, `--observe-build`, `[subagent]`, `--validate`).
-- [ ] Tag `v0.1.0`.
+- [x] Tag `v0.1.0` (commit `7b242e4`, "Phase 1 Complete").
 
 ## 12. Explicit non-goals during Phase 1
 

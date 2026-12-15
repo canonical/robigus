@@ -146,7 +146,7 @@ Network access is offline unless a command opts in to the allowlist. Then the sa
 
 ## rapt
 
-rapt queries the Ubuntu archive directly over HTTP. It never installs or removes packages and never reads or changes the host's apt configuration or package cache. Index data is cached per series under `$RAPT_CACHE_DIR`, `$XDG_CACHE_HOME/rapt`, or `~/.cache/rapt`, and is refreshed when it is more than an hour old or when you run `update`.
+rapt queries the Ubuntu archive directly over HTTP. It never installs or removes packages and never reads or changes the host's apt configuration or package cache. Index data is cached per series under `$RAPT_CACHE_DIR`, `$XDG_CACHE_HOME/rapt`, or `~/.cache/rapt` (empty or relative values are ignored, and rapt fails rather than fall back to a shared directory such as `/tmp`), and is refreshed when it is more than an hour old or when you run `update`.
 
 ```bash
 cargo build --release -p rapt
@@ -171,7 +171,7 @@ async fn main() -> rapt::Result<()> {
     let filter = QueryFilter::builder("resolute").build()?;
 
     // Reuse the per-series cache if it is fresh; otherwise fetch the indices.
-    let cache_manager = CacheManager::default();
+    let cache_manager = CacheManager::try_default()?;
     let cache = match cache_manager.load_cache(filter.series())? {
         Some(cache) if cache.is_fresh() => cache,
         _ => {
@@ -219,4 +219,4 @@ Report vulnerabilities privately through [GitHub Private Vulnerability Reporting
 
 ## License
 
-GPL-3.0-only. See [`LICENSE`](LICENSE).
+GPL-3.0-or-later. See [`LICENSE`](LICENSE).
