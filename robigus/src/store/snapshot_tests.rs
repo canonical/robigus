@@ -604,6 +604,47 @@ async fn lossy_constraints_reject_node_and_edge_writes_atomically() {
 }
 
 #[tokio::test]
+async fn apt_sourced_packages_are_refused_and_never_stored() {
+    // Plan §6.12 / spec §12.12: `SourceKind::Apt` embeds a full
+    // `SeriesInfo` (via `Suite`) whose serialized form changes with
+    // `ubuntu-info-rust` data refreshes, so the store must keep refusing it
+    // rather than persist something that may not load back. Phase 2 never
+    // writes Ubuntu nodes (decision 35).
+    use ubuntu_info_rust::{Architecture, Component, Pocket, SeriesInfo, Suite};
+    let (store, _dir) = test_store().await;
+    store.write_metadata(&metadata()).await.unwrap();
+    let id = PackageId {
+        name: "zlib1g-dev".into(),
+        version: PackageVersion::Debian("1:1.3.dfsg-3.1ubuntu2".parse().unwrap()),
+        ecosystem: Ecosystem::Ubuntu,
+        source_id: SourceId {
+            kind: SourceKind::Apt {
+                mirror_url: Url::parse("http://archive.ubuntu.com/ubuntu").unwrap(),
+                suite: Suite::new(
+                    SeriesInfo::from_short_name("noble").unwrap(),
+                    Pocket::Updates,
+                ),
+                components: BTreeSet::from([Component::Main]),
+                arch: Architecture::Amd64,
+            },
+            precise: None,
+        },
+    };
+    assert!(matches!(
+        store.upsert_node(&Node::new(id.clone())).await,
+        Err(StoreError::Unrepresentable(_))
+    ));
+    let from = path_package("consumer");
+    store.upsert_node(&Node::new(from.clone())).await.unwrap();
+    let mut edge = constraint_edge(&from, "zlib", None);
+    edge.to = Some(id);
+    assert!(store.upsert_edges(&from, &[edge]).await.is_err());
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.graph.node_count(), 1);
+    assert_eq!(loaded.graph.edge_count(), 0);
+}
+
+#[tokio::test]
 async fn optional_paths_preserve_utf8_and_reject_empty_atomically() {
     let (store, _dir) = test_store().await;
     store.write_metadata(&metadata()).await.unwrap();

@@ -22,6 +22,10 @@ This directory contains integration tests, canonical project fixtures (`fixtures
 | `cpp_observe_lib/` | Autotools + Make C shared-library/executable project (`libobs_calc.so.1` + `obs_runner`) for sandboxed `--observe-build` (`DT_NEEDED`, `DT_SONAME` in-tree suppression, and `pkg-config` wrapper shimming). |
 | `validation_divergence/` | Cargo cross-validation fixture (`.cargo/config.toml` `paths` override + `[target.'cfg(target_has_atomic = "64")'.dependencies]`) exercising both `cargo metadata` vs. `toml_edit` and `cargo metadata --filter-platform` vs. unfiltered `Evaluator` disagreement detection (WP-3.7). |
 
+## Specification Consistency (`tests/spec_consistency.rs`)
+
+`robigus/AGENTS.md` §12 takes precedence over `plans/phase_2_plan.md`, so an omission when condensing the plan into the spec silently changes binding behaviour. `spec_consistency.rs` reads the spec, the Phase 2 plan, `rapt/AGENTS.md`, and the licence files and fails when a decision recorded in the WP-4.0 review is dropped or contradicted, a `§` cross-reference in the spec has no matching heading, the recorded decisions are not numbered 1–N consecutively, or `GPL-3.0-only` reappears. When you change one of these decisions on purpose, update the spec, the plan, and the matching assertion together.
+
 ## Redaction Rules (`tests/common/mod.rs`)
 
 All snapshots MUST be deterministic across local workstations and CI runners:

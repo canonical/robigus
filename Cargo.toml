@@ -25,7 +25,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-ubuntu-info-rust = { version = "0.3", features = ["serde"] }
+ubuntu-info-rust = { version = "0.5", features = ["serde"] }
 xz2 = "0.1"
 
 # Shared dependencies (Phase 1) — declared once here; work packages wire them

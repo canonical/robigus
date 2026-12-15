@@ -16,10 +16,12 @@ robigus is written in pure async Rust. It accepts a target software project as a
 | Phase | Goal | Primary dependencies |
 |---|---|---|
 | 1. Dependency graph analysis (v1) | Discover the TSP's languages, build/test systems, targets, and complete transitive dependency graph; persist it to SQLite. | `cargo_metadata`, `toml_edit`, `gix`, `petgraph`, `rusqlite` |
-| 2. Ubuntu archive mapping | Determine which dependencies (or acceptable version adjustments) exist in the Ubuntu archive. | `rapt`, `ubuntu-info-rust`, Contents indices |
-| 3. Packaging plan | Classify dependencies as archive-satisfiable or needing packaging, and generate packaging templates for the latter. | `rapt`, `ubucargo` |
+| 2. Ubuntu archive mapping | Map every requirement onto a chosen Ubuntu series per architecture: classification (`Satisfied`, `SatisfiedWithVersionAdjustment`, `Missing`, `Unmapped`), selected archive packages, the derived Debian relationship data, and co-installability of the selections; persist the results (§12). | `rapt` (verified acquisition, structured queries, Contents indices), `dpkg-tool`, `ubuntu-info-rust`, `pubgrub` |
+| 3. Packaging plan | Render packaging templates for the dependencies Phase 2 classified `Missing`, from Phase 2's relationship data, and order the packaging work (§13). | `rapt`, `ubucargo` |
 
-**v1 comprises Milestones M1–M3 only** (§21): target software project analysis, dependency graph discovery and expansion, and persistence of the full dependency graph. Ubuntu archive mapping (M4) and the packaging plan (M5) are Phase 2/3 work and are **not** part of the first release. Phases 2 and 3 are specified here so that Phase 1's data model and APIs do not preclude them. `ubucargo` is not yet a workspace member; it will be added when Phase 3 begins.
+**v1 comprises Milestones M1–M3 only** (§21): target software project analysis, dependency graph discovery and expansion, and persistence of the full dependency graph. v1 was released as `v0.1.0`. Ubuntu archive mapping (M4) and the packaging plan (M5) are Phase 2/3 work and are **not** part of the first release.
+
+The Phase 2/3 boundary (decision 43): Phase 2 **computes** the Debian relationship data — the field (`Build-Depends` or `Depends`), `[arch]` restrictions, build-profile restrictions such as `<!nocheck>`, `:native`/`:any` qualifiers, and `${shlibs:Depends}` coverage. Phase 3 **renders** it into templates and orders the packaging. `ubucargo` is not yet a workspace member; it will be added when Phase 3 begins.
 
 ### 1.2 Non-goals for v1
 
@@ -277,7 +279,9 @@ flowchart TD
 - **Analyzers** (`analyzers`): per-ecosystem discovery of direct dependencies and artifacts.
 - **Expansion** (`expand`): recursive work queue over nodes, deduplication, cycle detection (SCC), analysis-plan selection, per-node status tracking, and resumability.
 - **Store** (`store`): SQLite persistence, schema migration, integrity checking, export.
-- **Mapping** (`mapping`, Phase 2): Ubuntu archive lookup and dependency-to-package mapping.
+- **Mapping** (`mapping`, Phase 2, §12): mapping runs over a persisted graph. Submodules: `run` (run lifecycle and resume), `applicability` (per-architecture residual predicates), `rules/` (`crate_rules`, `system`, `generic`, `overrides`, `implicit`, and the `curated.toml` data table), `classify`, `relationship` (Debian relationship derivation), `catalog` (in-memory archive catalog), `solver` (co-installability), and `report`.
+- **Debian types** (`dpkg-tool` workspace crate, imported as `dpkg_tool`; Phase 2): dpkg version comparison (`DpkgVersion`, moved from `robigus/src/dpkg.rs`) and the Debian relationship grammar (§12.10), shared by `rapt` and `robigus`. `robigus::dpkg` re-exports it, so the public path is unchanged.
+- **Archive access** (`rapt` workspace crate; Phase 2): verified archive acquisition, the content-addressed index cache, `Packages`/`Sources` parsing, structured queries, and `Contents` indices (§12.2–§12.4). `rapt` never depends on `robigus`; robigus policy (network allowlist, DNS checks) is injected through `rapt` APIs.
 - **Plan** (`plan`, Phase 3): packaging classification and template generation.
 
 ### 6.2 Async model
@@ -296,6 +300,7 @@ flowchart TD
 | HTTP | `reqwest` | 1 |
 | Git | `gix` | 1 |
 | Archive extraction | `tar`, `flate2`, `xz2`, `zstd` | 1 |
+| Derived index compression (rapt `Contents`) | `zstd` | 2 |
 | Checksums | `sha2` | 1 |
 | Rust metadata | `cargo_metadata`, `toml_edit` | 1 |
 | Graph algorithms | `petgraph` | 1 |
@@ -309,8 +314,11 @@ flowchart TD
 | ELF inspection | `goblin` | 1 |
 | Sandbox | `landlock`, `nix`, `seccompiler`, `bubblewrap` (external) | 1 |
 | Build-file parsing | `regex`, `tree-sitter` (later) | 1–2 |
-| Ubuntu archive | `rapt`, `ubuntu-info-rust` | 2 |
-| Constraint solving | `pubgrub` or `resolvo` | 2–3 |
+| Ubuntu archive | `rapt`, `ubuntu-info-rust` (0.5 or later) | 2 |
+| Debian versions and relationships | `dpkg-tool` (workspace crate) | 2 |
+| Archive signature verification | `sequoia-openpgp` (LGPL-2.0-or-later) | 2 |
+| Release date parsing (RFC 2822) | `jiff` | 2 |
+| Constraint solving | `pubgrub` (MPL-2.0); `resolvo` (BSD-3-Clause) is the fallback, only with approval (decision 36) | 2 |
 | Packaging templates | `ubucargo` | 3 |
 | Testing | `insta`, `proptest`, `cargo-fuzz`, `wiremock`, `assert_cmd`, `predicates`, `tempfile` | 1 |
 
@@ -480,8 +488,8 @@ Phase 1 is a **graph expansion** problem, not a global version-solving problem.
 - Concrete versions come from ecosystem-native resolution: `cargo metadata` and `Cargo.lock` for Rust; declared requirements for system dependencies.
 - For Cargo nodes, robigus MUST delegate resolution and **feature unification** to cargo itself (resolver v2, via `cargo metadata`) and record the unified result. robigus MUST NOT re-implement Cargo's resolver or feature-unification semantics. Offline fallback edges are declared-but-unresolved.
 - **Feature provenance**: because edges carry predicates with package-qualified feature atoms (§4.1), robigus MUST be able to answer "which root feature activations cause this node/requirement to be present" by walking reverse edges and evaluating predicates. The CLI exposes this as `print --why` (§14).
-- The existing `solver.rs` traits (`DependencyProvider`, `ConflictPolicy`) remain the Phase 2 provider seam, but `ModularSolver` MUST be reframed as a graph expander or deleted. The current greedy work-queue sketch is not a resolver: it never populates `ResolvedNode.dependencies`, performs no backtracking, and does not unify features. It MUST NOT ship in v1 in its current form. If `ConflictPolicy` is retained for Phase 2, fix its pre-1.0 handling: keying Rust side-by-side domains by major version alone wrongly merges `0.1` and `0.2`, which Cargo treats as incompatible; key pre-1.0 by `major.minor`.
-- Phase 2/3 MAY use a CDCL solver (`pubgrub` or `resolvo`) to select Ubuntu packages and acceptable version adjustments, with human-readable conflict explanations.
+- Phase 2 replaces the async `solver::DependencyProvider` sketch (the Phase 1 provider seam) with the synchronous, in-memory `mapping::catalog::ArchiveCatalog` (§12.11); `DependencyProvider` is removed. `ConflictPolicy` and `SemverCompatKey` are kept and used by the crate mapping rules; `SemverCompatKey` keys pre-1.0 versions by `major.minor` (and `0.0.x` by patch), because Cargo treats `0.1` and `0.2` as incompatible. Phase 1 deleted the greedy `ModularSolver` sketch, which was not a resolver.
+- Phase 2 uses a CDCL solver (`pubgrub`, decision 36) to check that the selected archive packages are co-installable, with human-readable conflict explanations (§12.11). Classifications (§12.5) never depend on the solver.
 
 ## 10. Sandboxed Analysis
 
@@ -680,24 +688,279 @@ Schema conventions:
 - JSON export MUST be lossless with respect to the graph model (everything needed to reconstruct the `Analysis`); DOT export is a lossy visualization. A lossless `import` is future work.
 - Losslessness applies to the model values the schema can represent. The store rejects (`StoreError::Unrepresentable`) — rather than silently altering — non-UTF-8 or empty optional paths, empty provide versions, version constraints whose stored text would not parse back identically, and JSON values (metadata options, predicates) nested beyond the default `serde_json` decoder limit. `Some(VersionConstraint::Any)` is stored as the sentinel `@any`, distinct from `''` (absent). Everything the store accepts round-trips exactly through JSON export and `AnalysisSnapshot::to_analysis`.
 
+### 11.4 Schema v2 (`user_version = 2`): archive mapping
+
+Schema v1 was released with `v0.1.0`, so per decision 22 Phase 2 adds **migration 2**, which creates new tables and leaves every v1 table unchanged. `Store::open` migrates v1 databases automatically; an older `tsp-analyzer` opening a v2 database exits 3 (`SchemaTooNew`).
+
+```sql
+-- v2 (migration 2): Ubuntu archive mapping (§12). Phase 1 tables unchanged.
+CREATE TABLE mapping_run (
+    id               INTEGER PRIMARY KEY,
+    series           TEXT NOT NULL,             -- codename, e.g. 'noble'
+    pockets          TEXT NOT NULL,             -- JSON sorted array
+    components       TEXT NOT NULL,             -- JSON sorted array
+    architectures    TEXT NOT NULL,             -- JSON sorted array of mapped arches
+    primary_arch     TEXT NOT NULL,
+    contents_mode    TEXT NOT NULL CHECK (contents_mode IN ('primary', 'all')),
+    target_component TEXT NOT NULL DEFAULT 'universe'
+                     CHECK (target_component IN ('main', 'restricted', 'universe', 'multiverse')),
+    archive_source   TEXT NOT NULL,             -- JSON: mirror bases or snapshot id (never credentials)
+    archive_digest   TEXT NOT NULL,             -- SHA-256 over the run's sorted mapping_index rows
+    graph_digest     TEXT NOT NULL,             -- SHA-256 over the canonical graph at run start
+    options          TEXT NOT NULL DEFAULT '{}',-- JSON MappingOptions incl. overrides digest, limits
+    status           TEXT NOT NULL CHECK (status IN ('Started', 'Complete', 'Incomplete', 'Error')),
+    error            TEXT,
+    tool_versions    TEXT NOT NULL,             -- JSON {"robigus": .., "rapt": ..}
+    started_at       TEXT NOT NULL,
+    finished_at      TEXT
+);
+CREATE INDEX idx_mapping_run_key ON mapping_run (series, architectures, archive_digest, graph_digest);
+
+CREATE TABLE mapping_index (                    -- archive provenance (§12.2)
+    id           INTEGER PRIMARY KEY,
+    run_id       INTEGER NOT NULL REFERENCES mapping_run(id) ON DELETE CASCADE,
+    archive_role TEXT NOT NULL CHECK (archive_role IN ('primary', 'ports', 'security')),
+    kind         TEXT NOT NULL CHECK (kind IN ('in_release', 'packages', 'sources', 'contents')),
+    suite        TEXT NOT NULL,
+    component    TEXT NOT NULL DEFAULT '',
+    arch         TEXT NOT NULL DEFAULT '',
+    url          TEXT NOT NULL,
+    sha256       TEXT NOT NULL,
+    size         INTEGER NOT NULL CHECK (size >= 0),
+    release_date TEXT NOT NULL,
+    valid_until  TEXT,
+    signer       TEXT NOT NULL DEFAULT ''       -- primary-key fingerprint (in_release rows)
+);
+CREATE UNIQUE INDEX idx_mapping_index_unique
+    ON mapping_index (run_id, archive_role, kind, suite, component, arch);
+
+CREATE TABLE edge_applicability (               -- §12.9; one row per (run, edge)
+    id                INTEGER PRIMARY KEY,
+    run_id            INTEGER NOT NULL REFERENCES mapping_run(id) ON DELETE CASCADE,
+    edge_id           INTEGER NOT NULL REFERENCES dependency_edge(id) ON DELETE CASCADE,
+    applicable_arches TEXT NOT NULL,            -- JSON sorted subset of mapping_run.architectures
+    in_project        INTEGER NOT NULL DEFAULT 0 CHECK (in_project IN (0, 1)),
+    needed            INTEGER NOT NULL DEFAULT 0 CHECK (needed IN (0, 1)),
+    relationships     TEXT NOT NULL DEFAULT '[]' -- JSON Vec<DebRelationship>, one per Debian field (§12.10)
+);
+CREATE UNIQUE INDEX idx_applicability_unique ON edge_applicability (run_id, edge_id);
+CREATE INDEX idx_applicability_edge ON edge_applicability (edge_id);
+
+CREATE TABLE requirement_mapping (              -- one row per (run, edge, applicable arch)
+    id             INTEGER PRIMARY KEY,
+    run_id         INTEGER NOT NULL REFERENCES mapping_run(id) ON DELETE CASCADE,
+    edge_id        INTEGER NOT NULL REFERENCES dependency_edge(id) ON DELETE CASCADE,
+    arch           TEXT NOT NULL,
+    residual       TEXT NOT NULL DEFAULT 'true',-- canonical residual Predicate for this arch (§12.9)
+    classification TEXT NOT NULL CHECK (classification IN
+                       ('satisfied', 'satisfied_with_version_adjustment', 'missing', 'unmapped')),
+    selections     TEXT NOT NULL DEFAULT '[]',  -- JSON Vec<ArchiveSelection> (§12.7)
+    adjustment     TEXT,                        -- JSON VersionAdjustment
+    alternatives   TEXT NOT NULL DEFAULT '[]',  -- JSON ranked ArchiveCandidate list
+    annotations    TEXT NOT NULL DEFAULT '[]',  -- JSON sorted set of MappingAnnotation
+    confidence     INTEGER NOT NULL CHECK (confidence BETWEEN 0 AND 100),
+    evidence       TEXT NOT NULL,               -- JSON array of MappingEvidence
+    reason         TEXT
+);
+CREATE UNIQUE INDEX idx_mapping_unique ON requirement_mapping (run_id, edge_id, arch);
+CREATE INDEX idx_mapping_class ON requirement_mapping (run_id, classification);
+CREATE INDEX idx_mapping_edge ON requirement_mapping (edge_id);
+
+CREATE TABLE solver_result (                    -- §12.11
+    id              INTEGER PRIMARY KEY,
+    run_id          INTEGER NOT NULL REFERENCES mapping_run(id) ON DELETE CASCADE,
+    root_package_id INTEGER NOT NULL REFERENCES package(id) ON DELETE CASCADE,
+    arch            TEXT NOT NULL,
+    scope           TEXT NOT NULL CHECK (scope IN ('build', 'build_nocheck', 'runtime')),
+    status          TEXT NOT NULL CHECK (status IN ('solved', 'unsatisfiable', 'limit_exceeded', 'skipped')),
+    selection       TEXT NOT NULL DEFAULT '[]', -- JSON [{package, version, arch}]
+    explanation     TEXT,                       -- JSON derivation tree + rendered text
+    stats           TEXT NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX idx_solver_unique ON solver_result (run_id, root_package_id, arch, scope);
+CREATE INDEX idx_solver_root ON solver_result (root_package_id);
+```
+
+- Per-architecture facts (residual, selections, classification) live on `requirement_mapping`; the merged Debian relationships live on `edge_applicability`, which has exactly one row per edge per run, so an edge applicable only to non-primary architectures still has its relationship.
+- Foreign-key columns are indexed so `ON DELETE CASCADE` does not scan whole tables. The §11.2 conventions apply: JSON columns are validated on load (a parse failure is an integrity failure), and absent unique-index text columns are `''`.
+- **Integrity.** `check` additionally verifies, per run: JSON validity; the classification and annotation enums; the §12.8 confidence caps; every row's `arch` is one of its run's architectures; `in_project` edges have no mapping rows; selection presence per classification (§12.7); every stored relationship parses with `dpkg-tool` and there is at most one per Debian field; `Unmapped` rows carry a reason; and L4 rows have two index-backed methods or an override. Stale runs and `Started` runs are informational findings.
+- **Export.** `AnalysisSnapshot` gains `mapping_runs` with `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, so snapshots of unmapped analyses serialize exactly as in v1 and v1 JSON still loads; there is no format-version field. `tsp-analyzer export --format json` includes every run; `tsp-mapper export` writes one.
+
 ## 12. Ubuntu Archive Mapping (Phase 2)
 
-Phase 2 uses `rapt` to determine which dependencies can be satisfied from the Ubuntu archive.
+Phase 2 maps every requirement in a persisted Phase 1 graph onto a chosen Ubuntu series, per architecture, and records the result as a **mapping run** in the same database (schema v2, §11.4). For each requirement and architecture it records a classification, the selected archive packages, ranked alternatives, a version adjustment where relevant, a confidence score with evidence, and annotations. Per edge it derives the Debian relationship data that Phase 3 renders, and per TSP root it checks that the selections are co-installable. It is delivered by `tsp-mapper` (§14.1) and `robigus::mapping` (§15.1). The implementation plan is [`plans/phase_2_plan.md`](plans/phase_2_plan.md); where it and this section disagree, this section wins.
 
-- Query package existence, versions, provides, and dependencies through `rapt`'s `ArchiveClient` and `RaptQuery`.
-- `rapt` will be extended — in the `rapt` crate — with structured query APIs (its current `showpkg`/`depends` return human-readable strings) and with `Contents-<arch>.gz` index support for file-path-to-package mapping. These `rapt` features are not needed for Phase 1.
-- Mapping rules (per the Debian Rust packaging policy, https://wiki.debian.org/Teams/RustPackaging/Policy):
-  - Rust crates map to source package `rust-<crate>` with binary packages `librust-<crate>-dev` and feature variants `librust-<crate>+<feature>-dev`. The crate version is carried in the package **version**, not the package name.
-  - pkg-config modules to `-dev` packages via `.pc` paths.
-  - Headers to `-dev` packages via Contents.
-  - Sonames to runtime library packages via Contents.
-  - Python distributions to `python3-*` (future).
-- Classify each requirement as `Satisfied`, `SatisfiedWithVersionAdjustment`, `Missing`, or `Unmapped`.
-- Use a CDCL solver (`pubgrub` or `resolvo`) when version adjustments or alternatives must be chosen.
+### 12.1 Ground rules
+
+- **Fail closed on archive trust** (§12.2). An index whose `InRelease` signature or SHA-256 does not verify is never parsed. If required archive data is unavailable or unverifiable, `tsp-mapper` exits 6 and reports every index and mirror it tried.
+- **Archive content is data, never code.** Phase 2 executes nothing from the archive or the TSP and needs no sandbox. Every archive parser is size-capped, fuzzed, and MUST NOT panic on malformed input.
+- **The Phase 1 graph is read-only.** Mapping rows reference nodes and edges; they never add Ubuntu nodes, fill an edge's `to`, or rewrite anything else (decision 35).
+- **Determinism.** The same graph digest, archive digest, and options MUST produce byte-identical mapping rows. Every tie-break is a documented total order (§12.7).
+- **No host apt state.** Nothing reads or writes `/etc/apt`, `/var/lib/apt`, or the host package database. A host keyring file is read only when configured explicitly.
+- **`rapt` stays standalone**: a library and CLI that never depends on `robigus`. robigus policy is injected through `rapt` APIs, and `rapt` library code logs with `tracing`, never `println!`/`eprintln!`.
+
+### 12.2 Archive trust and acquisition (`rapt`)
+
+Mirrors, transport (archive mirrors are `http://` by default, as in apt), and redirect targets are untrusted. The local cache is untrusted for integrity: corrupt, truncated, stale, or tampered files must never be parsed as verified data (§12.3 defines what the cache does and does not protect against). The trust anchor is the Ubuntu archive signing keyring.
+
+**Input validation.** Every value that becomes part of a URL or a cache path is validated **before** it is used:
+
+- A series code name, whether given by the user, read from an analysis database, or taken from a signed `Codename`, MUST be 1–32 bytes: an ASCII lowercase letter followed by ASCII lowercase letters or digits (`rapt::types::is_valid_codename`). Suites are a valid code name plus an optional `-<pocket>` from `ubuntu-info-rust`'s pocket set. Anything else is a usage error (exit 2), never a request.
+- A SHA-256 digest MUST be exactly 64 lowercase hexadecimal characters.
+- An index path taken from the signed `SHA256` table MUST be relative, consist of non-empty `/`-separated segments of `[A-Za-z0-9._+-]`, contain no `.` or `..` segment, and name an index kind rapt requests (`Packages`, `Sources`, `Contents-<arch>`, with an optional `.xz`/`.gz` suffix); other entries are ignored.
+- Architecture and component names come only from `ubuntu-info-rust`'s enums.
+
+Per suite (for example `noble-updates`), on each archive that serves it (`primary`, `ports`, `security`):
+
+1. Fetch `dists/<suite>/InRelease` (size-capped, default 16 MiB). rapt never fetches the `dists/devel` alias (§12.12).
+2. Verify it in-process with `sequoia-openpgp` under `StandardPolicy`: at least one valid signature from a key in the configured keyring. The primary-key fingerprints of **every** valid signature are recorded, uppercase hexadecimal, sorted and comma-joined, so provenance is deterministic when the archive is signed by more than one key.
+   - **Only verified bytes are parsed.** The Release parser consumes the verifier's plaintext output, never the raw HTTP body. More than one signed message, or non-whitespace text before or after the signed block, is rejected.
+   - Normal mode verifies as of now. Snapshot mode verifies as of the snapshot timestamp: a key that expired or was rotated out after that time still verifies; a key revoked as compromised (or with an unspecified reason) never does.
+   - Detached `Release` + `Release.gpg` is not supported.
+3. Parse the signed fields (`Origin`, `Suite`, `Codename`, `Date`, `Valid-Until`, `Architectures`, `Components`, `Acquire-By-Hash`, `SHA256`). `Date` and `Valid-Until` are RFC 2822 dates; an unparseable date is a verification error. `Codename` and `Suite` MUST equal the requested series and suite; an expired `Valid-Until` fails (except in snapshot mode, or offline with `--allow-expired-release`); a `Date` older than the cached `InRelease` for the same mirror and suite is a rollback and fails.
+4. An index the signed Release does not list is **not published**, which is not an error (for example an architecture not built for a pocket).
+5. Download indices by hash (`by-hash/SHA256/<digest>`) when `Acquire-By-Hash: yes`, otherwise by name. Downloads are capped (default 512 MiB compressed). Size and SHA-256 are verified **before** decompression; decompression is capped in bytes (default 2 GiB) and ratio (default 200:1). Preference: `.xz`, then `.gz`, then uncompressed. Connect and request timeouts are configurable.
+
+Further requirements:
+
+- **Keyring.** The default is an embedded copy of Ubuntu's archive keyring, checked against the host's `ubuntu-archive-keyring.gpg` on the Ubuntu CI runner to detect rotation. `[archive] keyring` (rapt `--keyring`) replaces it; the path MUST be absolute in configuration, and the file is opened without blocking, MUST be a regular file, and is size-capped (default 1 MiB). Expired or revoked keys are rejected by policy.
+- **Mirrors and snapshots.** `primary`, `ports`, and `security` base URLs default from `ubuntu-info-rust`; `-security` on primary architectures uses `security`, and ports architectures use `ports` for every pocket. A `snapshot.ubuntu.com` timestamp rewrites the bases. `primary` may also be given as a two-letter ISO 3166-1 alpha-2 country code (`fi` → `http://fi.archive.ubuntu.com/ubuntu`); the code is validated against the ISO table, never passed unchecked to `Archive::country`. Mirror URLs MUST be `http` or `https` and MUST NOT carry userinfo (credentials), a query, or a fragment, so URLs recorded in provenance and diagnostics cannot leak secrets.
+- **Network policy.** Host-side archive downloads follow robigus's `[network]` allowlist (§10.2) and public-unicast DNS policy, through a caller-supplied `reqwest::Client` and a URL-check callback applied to every request and redirect hop. Each mirror configured explicitly in `[archive]` (up to one each for `primary`, `ports`, and `security`) is exempt for its exact `(scheme, host, port)` origin. At most 5 redirects, no `https`→`http` downgrade, bounded retries on transient errors only. Plain `http` is accepted only for archive mirrors, because signatures are mandatory.
+- **Provenance.** Each acquired index yields an `IndexRef { archive_role, kind, suite, component, arch, url, sha256, size, release_date, valid_until, signer }`, persisted with the run (§11.4). `archive_role` is needed because one suite has a distinct `InRelease` per archive.
+- **Architecture variants.** `amd64v3` is a variant of `amd64`, not a port: its effective package set is `binary-amd64` overlaid with `binary-amd64v3` (the variant stanza wins at an equal or higher version), and it is acquired only when the signed Release lists it.
+
+### 12.3 Archive index cache (`rapt` cache v2)
+
+- Content-addressed: `<cache>/v2/<mirror-id>/` holds the verified `InRelease` (with fetch metadata), raw indices under `by-hash/sha256/<aa>/<digest>`, and derived indices (`derived/contents/<digest>.idx.zst`). A query loads exactly the shards its filter needs.
+- `<mirror-id>` is the first 32 lowercase hex characters (128 bits) of the SHA-256 of the **normalized effective base URL**: after any snapshot rewrite (so a snapshot's primary and ports archives get distinct ids), with the scheme and host lowercased, a default port removed, and trailing slashes removed. Spelling variants of one mirror therefore share one id, and anti-rollback state cannot be bypassed by respelling a URL.
+- **What the cache protects against.** The verified `InRelease` and every raw shard are re-verified (signature, SHA-256) on every load, so corruption, truncation, and tampering are detected and fail closed. Derived indices are not listed in any `InRelease`; they are rebuilt from a verified raw shard and carry a header with the source digest, filter version, triplet, and a SHA-256 of their own body, which is checked on load (mismatch → rebuild). That check detects corruption but is not an authentication: a process that can write to the user's cache can also replace robigus itself, so same-user tampering with derived indices is out of scope. To keep the cache private, rapt creates cache directories with mode `0700`, never follows symlinks inside the cache, and does not reuse derived indices when the cache root is not owned by the current user or is group- or world-writable (it rebuilds them in memory instead). Decompressing a derived index is capped like any index.
+- The cache root has no fallback to a shared directory such as `/tmp`; if none of the sources below gives a usable directory, rapt fails (`RaptError::CacheDirUnavailable`).
+- `InRelease` is reused for `release_ttl` (default 1 h); after that it is re-fetched and unchanged shards are reused. `rapt update` forces a refresh.
+- Offline mode reads only the cache and re-verifies the cached `InRelease` signature and every shard's SHA-256 on load. A stale `InRelease` is allowed and annotated `archive_stale`; a cache miss fails closed (exit 6).
+- Writes are lock-free and atomic (unique temporary file plus `rename`, as decision 27). Old v1 `<series>.json` caches are ignored, never deleted by normal writes; `rapt cache prune` removes only genuine v1 cache files and shards that no cached `InRelease` references and that are unused for 30 days.
+- `rapt` and `tsp-mapper` share one cache root, resolved by the public `rapt::cache::default_cache_dir()`: `[archive] cache` (or `rapt --cache`), then `$RAPT_CACHE_DIR`, then `$XDG_CACHE_HOME/rapt`, then `$HOME/.cache/rapt`. Empty values, and relative `XDG_CACHE_HOME` or `HOME` values, are ignored. `tsp-mapper --cache` remains the **source** cache, as in `tsp-analyzer`.
+
+### 12.4 Contents indices and mapped architectures
+
+- File-to-package resolution (headers, `.pc` files, libraries, tools, CMake configs) uses the **primary architecture's** `Contents-<arch>` (decision 38). Other architectures check the selected packages with `Packages` only, annotated `cross_arch_inferred`. `contents = "all"` opts in to per-architecture `Contents`.
+- `Contents` is stream-parsed from the verified file (line-length cap 64 KiB, entry cap; each line is split at its **last** whitespace run, because paths may contain spaces, and the location list must parse as `[component/]section/package` entries, otherwise the line is skipped), filtered to mapping-relevant paths (include, library, `pkgconfig`, binary, and CMake directories, using a per-architecture multiarch-triplet table), and cached as a sorted, de-duplicated, zstd-compressed derived index keyed by the source digest, filter version, and triplet. It supports exact, suffix, and glob lookups.
+- **Published architectures.** An architecture is published by a series when the signed `Architectures` field of the release-pocket `InRelease` on the archive that hosts it (`Architecture::archive()`: `primary` for `amd64`, `amd64v3`, `i386`; `ports` otherwise) lists it. The series' published set is the **union** over those archives: `archive.ubuntu.com` lists only the primary architectures and `ports.ubuntu.com` only the ports architectures.
+- **Which architectures a run maps.** By default, the analysis configuration's architectures intersected with the series' published architectures; dropped architectures are a diagnostic, not an incomplete run (for example `amd64v3` on `noble`). An architecture requested explicitly that the series does not publish is an error (exit 5). The primary architecture is `amd64` when mapped, otherwise the first mapped architecture.
+
+### 12.5 Classification
+
+Each requirement is classified per edge × applicable architecture (§12.9):
+
+| Class | Meaning |
+|---|---|
+| `Satisfied` | A mapping rule applies, and an archive package in the run's pockets and components satisfies the requirement, including its version and every needed feature variant. |
+| `SatisfiedWithVersionAdjustment` | A provider exists only if a declared version constraint is relaxed. Always flagged for human review. |
+| `Missing` | A rule applies and the verified indices contain no acceptable provider. |
+| `Unmapped` | No rule applies, the match is too ambiguous to rank, or a version cannot be converted. A reason is recorded; an override can resolve it. |
+
+Crates that belong to the project — roots, workspace members, and path sources inside the analysis root — are **not mapped** (decision 37): their edges get an applicability row with `in_project = 1` and no mapping rows.
+
+### 12.6 Rust crate rules
+
+Follow the Debian Rust packaging policy (https://wiki.debian.org/Teams/RustPackaging/Policy) and debcargo conventions:
+
+- **Name.** The resolved target's package name (never a `rename` alias), else `requirement.name`, normalized lowercase with `_` → `-`.
+- **Candidates.** `librust-<crate>-dev` from source `rust-<crate>`; `librust-<crate>-<compat>-dev` from semver-suffixed sources `rust-<crate>-<compat>` (for example `rust-nom-7`); and packages that `Provide` either name, honouring versioned `Provides`. A candidate is **corroborated** when its binary stanza's `Source` field is `rust-<crate>` or `rust-<crate>-<compat>` and a matching `Sources` stanza exists at that source version (L4 when the version also agrees, §12.8). A candidate whose `Source` names any other package is rejected. A candidate with no corroborating `Sources` stanza (for example `Sources` unavailable for its pocket) is kept, but its evidence is `NamingConvention` only (≤ 59). The crate version is carried in the package **version** (decision 12); compat-suffixed names occur only for semver-suffixed sources and debcargo's versioned virtual packages.
+- **Version.** Debian versions convert to SemVer by dropping the epoch, revision, and repack suffixes (`+dfsg`, `+ds`, `+repack`) and mapping `~` pre-releases; a failed conversion makes the candidate `Unmapped`.
+- **Classification** is against the **declared** `Cargo.toml` requirement; the `Cargo.lock` version is ignored (decision 37). The requirement and its compat key are:
+  - **Declared requirement present:** used as is. For several comparators, the lower bound is the largest `>=`, `>`, `^`, `~`, or `=` bound (upper bounds only narrow the range), and the compat key is that lower bound's `SemverCompatKey`.
+  - **Missing requirement (`version_req: None`)**, as for git or path dependencies without a `version` field and unmatched resolve edges: treated as `*`, which has no compat key of its own. When the edge's target is resolved to SemVer version `v`, the compat key is `SemverCompatKey::of(v)` and a candidate matches only if it shares that key, so a dependency resolved to `syn 2.x` is never `Satisfied` by `syn 1.x`. When the target is unresolved, any archive version matches and the row is annotated `version_unconstrained`.
+  - `Satisfied` if a candidate matches (highest version wins); else `SatisfiedWithVersionAdjustment` if a candidate shares the compat key (recording `declared`, `archive`, and the relaxed requirement); else `Missing`, noting any newer incompatible range as a Phase 3 hint.
+- **Features.** Each of the target node's `active_features` needs `librust-<crate>+<feature>-dev` (or its compat-named form) at the selected version; a missing directly requested feature makes the row `Missing`. A sub-feature enabled only indirectly that the older archive version lacks is annotated `feature_version_skew` instead. With no resolved target, features are unknown and annotated `features_unverified`. Git and vendored crates are annotated `non_registry_source`.
+
+### 12.7 System requirement rules, overrides, and ranking
+
+| Requirement kind | Lookup |
+|---|---|
+| `PkgConfig` | `.pc` in `usr/lib/<triplet>/pkgconfig/`, `usr/lib/pkgconfig/`, `usr/share/pkgconfig/`; the version constraint is checked against the provider's upstream version (unparseable → `Satisfied` + `version_unverified`; below a minimum → `SatisfiedWithVersionAdjustment`). |
+| `Header` | Exact `usr/include/`, `usr/include/<triplet>/`, and gcc include directories; then an include-subdirectory suffix match (`include_subdir`), preferring a provider already selected by the same node's `PkgConfig` edges. Several other matches give `Unmapped` with the candidates listed; generic basenames (`config.h`, `version.h`) are never guessed. |
+| `Soname`, link stem | The `lib<stem>.so` development symlink → its `-dev` package; falling back to `lib<stem>.a`. |
+| `Soname`, full soname | The library file → runtime package (selection role `runtime`), plus its development package via the `.so` symlink (role `build`), on the same row. |
+| `Tool` | `usr/bin/`, `bin/`, `usr/sbin/`, `sbin/`, then curated tool preferences. |
+| `Generic` | Human overrides; CMake config files (case-insensitive name); the curated table for `Find<Name>` modules and Meson special dependencies; otherwise `Unmapped`. |
+
+- Packages are selected by their **index origin** (`binary-<arch>`), not their `Architecture` field, so `Architecture: all` stanzas count on every architecture.
+- **Human overrides** (`[[mapping.override]]`, §14.1) are checked before every other rule and give `HumanOverride` evidence. An override matches by `kind` and `requirement`, optionally restricted to `arches`; `packages` are required together (`a, b`), and each entry may list alternatives (`["a", "b"]` inside the list means `a | b`). An optional `classification` forces the class when the packages exist. Named packages MUST still exist in the verified indices, else the row is `Missing` with `override_unsatisfied`. A `reason` is required.
+- **Curated rules** ship as data (`mapping/rules/curated.toml`), each with a provenance comment, and are re-validated against the indices.
+- **Implicit packages.** Per architecture, the closure of `build-essential` over `Depends`/`Pre-Depends`, plus `Essential: yes` packages. A requirement they satisfy stays `Satisfied`, annotated `implicit_build_essential` or `implicit_essential`, and gets no relationship.
+- **Component policy.** `target_component` defaults to `universe`. When it is `main` or `restricted` and the provider is only in `universe`/`multiverse`, the row is annotated `component_promotion_required`; classification is unchanged.
+- **Ranking** (total order): human override; curated rule; exact path in the primary canonical directory (triplet directory first); component `main` > `restricted` > `universe` > `multiverse`; non-transitional (a package is **transitional** when its section is `oldlibs` or its short description contains "transitional", case-insensitively; a selected transitional package is annotated `transitional_selected`); for `Build-Depends` lookups a `-dev` name; shortest name; byte-wise name. Within a package, the highest dpkg version across the enabled pockets wins. The top candidate is selected; the rest are stored as `alternatives`.
+- **Selections.** `ArchiveSelection { role, binary_package, binary_version, source_package, source_version, pocket, component }`, with `role` `build`, `runtime`, or `both`. `Satisfied` and adjusted rows have at least one selection; `Missing` and `Unmapped` rows have none.
+
+### 12.8 Evidence and confidence
+
+Mapping evidence is `MappingEvidence { method, confidence, index: Option<IndexRef>, detail }` with `method` one of `PackagesIndex`, `SourcesIndex`, `ContentsIndex`, `NamingConvention`, `CuratedRule`, `HumanOverride`, `Solver`. It reuses `model::Confidence` and the §5.3 tiers but is separate from Phase 1's `EvidenceMethod`. Caps, enforced by `check`:
+
+- `NamingConvention` alone ≤ 59; `CuratedRule` alone ≤ 75;
+- L4 requires two distinct index-backed methods, or a `HumanOverride`;
+- `Solver` evidence is informational and never raises confidence;
+- `Unmapped` rows ≤ 39 and always carry a reason. (The §5.3 rule that L0 evidence must not be persisted alone applies to Phase 1 graph evidence; an `Unmapped` mapping row records the *absence* of a mapping and may have confidence 0–39.)
+
+The per-situation scores are tabulated in the Phase 2 plan (§6.6).
+
+### 12.9 Per-architecture applicability
+
+- `Evaluator::partial_evaluate(&Predicate, &Configuration, package)` returns a canonical **residual** predicate. Each mapped architecture's configuration is `Configuration::for_arch(arch)` plus the run's series and the analysis configuration's `env` and `platform`.
+- **Evaluated:** `arch`, `platform`, known `cfg` keys, `feature`, `series`, and `env` atoms whose variable is set. **Kept in the residual:** `build-profile` atoms, unset `env` atoms, unknown `cfg` keys (for example `cfg(tokio_unstable)`), and ambiguous qualified features.
+- **Multi-valued `cfg` facts** (`target_has_atomic`, `target_feature`, `panic`) are held in `Configuration::target_cfg_multi` (`#[serde(default)]`), filled from a checked-in per-architecture table of `rustc --print cfg` output that CI diffs against the distribution `rustc`. A `cfg` atom is true when `target_cfg` or `target_cfg_multi` holds the pair. Full evaluation (`Evaluator::evaluate`, and so `tsp-analyzer print` filters) uses it too; this corrects Phase 1 results for such predicates. `amd64v3` has its own `target_feature` set and shares `target_arch = "x86_64"` with `amd64`.
+- **Features bind per node:** unqualified `feature("x")` atoms bind to the `active_features` of the edge's own `from` node; a qualified `feature("pkg/x")` resolves only when exactly one node has that name.
+- An edge's **applicable architectures** are those whose residual is not `false`. A residual containing only build-profile atoms becomes a Debian restriction formula (DNF, capped by `DEFAULT_DNF_TERM_CAP`); any other residual, or exceeding the cap, is annotated `unrepresentable_condition`.
+- **Needed for packaging** is a fixpoint: seed with applicable edges of roots and in-project nodes; a needed, resolved `Crate` edge that is `Missing` or `Unmapped` on any applicable architecture makes its target a package to create, whose applicable edges become needed. Adjusted targets are not expanded.
+
+### 12.10 Debian relationships
+
+**Model** (`dpkg-tool`): `Relation { alternatives: Vec<RelationItem> }` with `RelationItem { package, qualifier (:any | :native | :<arch>), version (op, ver), arches ([a b] or [!c]), profiles (<…> groups, OR of ANDs) }`, parsed by `parse_relations` per Debian Policy §7.1 and §7.5 and the build-profile syntax. `Display` round-trips; mixed positive and negated architecture lists are errors; legacy `<`/`>` operators parse as `<=`/`>=` with a diagnostic; input is length-capped; the parser never panics. `rapt` uses the same model for `Packages`/`Sources`.
+
+**Derivation** (per edge, over its applicable architectures):
+
+- Kind `Normal` or `Build` → `Build-Depends`. Kind `Dev` → `Build-Depends` with `<!nocheck>`, **only** when `kinds == {Dev}`.
+- Kind `Runtime`, `Normal` with a provider node that has a `SharedLibrary` target (§3.1), or a full soname → `Depends` in addition, so one edge can contribute to both fields. Soname-derived `Depends` uses the `runtime` selection and is annotated `shlibs_covered`; `Build-Depends` uses the `build` selection.
+- Implicit providers (§12.7) → no relationship, annotation kept.
+- Build-host tools and libraries take a qualifier from the provider's `Multi-Arch` (`foreign` → none; `allowed` → `:any` when only the tool is needed; otherwise `:native`).
+- Applicable architectures ≠ all mapped architectures → `[a b]` or the shorter `[!c]`, after folding variants into their base (`amd64v3` never appears in a restriction; on disagreement the base wins and the variant is annotated `variant_divergence`). Different packages per architecture → several items with their own restrictions. Profile residuals → `<…>` groups.
+- Crate relations follow debcargo's compatibility ranges: `^1.2.3` → `librust-foo-1-dev (>= 1.2.3-~~)`; `^0.3.1` → `librust-foo-0.3-dev (>= 0.3.1-~~)`; `^0.0.4` → `librust-foo-0.0.4-dev`; `~1.2.3` → `librust-foo-1.2-dev (>= 1.2.3-~~)`; `=1.2.3` → `librust-foo-1.2.3-dev`; a tighter upper bound adds `(<< …-~~)`; `*` → `librust-foo-dev`; each feature is its own relation at the same version.
+- System requirements with a version → `(>= <upstream>~)`, unless a curated rule says otherwise.
+- **Which constraint is rendered depends on the classification** (per edge and architecture):
+  - `Satisfied`: the declared requirement, as above.
+  - `SatisfiedWithVersionAdjustment`: the **relaxed** requirement recorded in the adjustment (for example `foo = "^1.5.0"` with archive `1.4.2` → `librust-foo-1-dev (>= 1.4.2-~~)`), never the declared one, so the relationship is satisfiable by the archive package that was selected. The relationship is annotated with the adjustment for review.
+  - `Missing` crate: the relationship is still derived from the declared requirement (it names the package Phase 3 will create), and is marked `to_be_packaged`. `Missing` system requirements and `Unmapped` rows produce no relation; the edge's `DebRelationship.unrepresentable` lists the requirement so it is never silently dropped.
+
+The result is one `DebRelationship { field, relations, annotations, unrepresentable }` per Debian field the edge contributes to, merged across architectures and stored per edge (§11.4). Every stored relationship MUST parse and round-trip with `dpkg-tool`.
+
+### 12.11 Co-installability solver
+
+- `mapping::catalog::ArchiveCatalog` is a synchronous, in-memory catalog built per architecture from verified indices and restricted to the closure reachable from the roots. It replaces `solver::DependencyProvider` (§9).
+- For each TSP root × architecture × scope, `pubgrub` (decision 36) decides whether the selected relationships are installable together in the run's pockets and, if so, at which versions. The root's requirements per scope are the needed edges' relationships (§12.10) for that architecture:
+  - `build`: every `Build-Depends` relationship with no profile restriction or a restriction satisfied by the empty profile set, plus `build-essential`;
+  - `build_nocheck`: the same, evaluated with the `nocheck` profile active (so `<!nocheck>` relations are dropped);
+  - `runtime`: every `Depends` relationship.
+- **Only archive-backed selections are solved:** `Satisfied` and `SatisfiedWithVersionAdjustment` (using the relaxed constraint) rows. `Missing` and `Unmapped` rows, and relationships marked `to_be_packaged`, are excluded, so a TSP that needs new packages is not reported as uninstallable merely because they do not exist yet; their absence is already recorded by the classification.
+- **Encoding.** Each real package that is the target of some `Conflicts`/`Breaks` gets a synthetic `Absent` version, ordered lowest and chosen first. `Depends: P (R)` requires `P ∈ R`; `Conflicts`/`Breaks: P (R)` require `P ∈ {Absent} ∪ complement(R)`; an unversioned conflict requires `Absent`. Virtual packages are synthetic packages whose versions are their providers (versioned `Provides` honoured; an unversioned `Provides` never satisfies a versioned relation, Debian Policy §7.5); alternatives are synthetic "or" packages; `Pre-Depends` is `Depends`; `Architecture: all` and `Multi-Arch: foreign` packages satisfy any architecture.
+- **Conflicts on virtual names and self-conflicts** (Debian Policy §7.6). `Conflicts: V` on a virtual name `V` is expanded into a conflict against **every other real provider** of `V`, never against the declaring package itself. A package that conflicts with its own name (for example after a rename with `Replaces`) has that self-conflict dropped.
+- Version preference is `Absent` first for conflict-only packages, otherwise highest version, then pocket, then §12.7 ranking. Limits (decisions, packages explored, wall clock) give `limit_exceeded` and an `Incomplete` run.
+- Explanations are stored as a JSON derivation tree plus rendered text that never mentions `Absent`. Requirements in a conflict are annotated `not_coinstallable`; **the solver never changes a classification**. `--no-solve` / `solver = false` records `skipped`.
+
+### 12.12 Mapping runs
+
+- A run's key is `(series, pockets, components, architectures, primary_arch, contents_mode, target_component, archive_source, options-digest)`. `archive_digest` is a SHA-256 over the run's sorted index provenance rows; `graph_digest` is a SHA-256 over the canonical, sorted nodes and edges.
+- `tsp-mapper map` resumes a `Started` run only when the key and both digests match, skipping existing `(edge, arch)` rows; otherwise it creates a new run. Finished runs are immutable history. `check` reports a run as **stale** (informational) when the graph has changed since it ran.
+- Every run records each suite's Release `Date`, signers, and every index's URL and SHA-256 (decision 44), the resolved source and archive cache paths, and the series lifecycle (diagnostic only). The cache paths are machine-local: they are recorded in `mapping_run.options` but excluded from the options digest in the run key.
+- **Lifecycle date.** The lifecycle is evaluated as of the current date in normal mode, and as of the snapshot timestamp in snapshot mode. It is never evaluated at an `InRelease` `Date`: public archives stop publishing a series when it leaves standard support, so its `InRelease` dates freeze and would always report standard support.
+- Series and pockets are persisted as **strings** (codename, suite), never as serialized `SeriesInfo`. Note that `ubuntu-info-rust`'s `Suite` serializes its full `SeriesInfo` and requires its lifecycle dates to match the built-in data on load, so it is not stable across data refreshes; Phase 2 never persists a `Suite` or `SourceKind::Apt` (the store refuses apt-sourced packages, and decision 35 adds no Ubuntu nodes). A codename `ubuntu-info-rust` does not know is accepted when it is a valid code name (§12.2) and the verified `InRelease` `Codename` confirms it; version-number input and lifecycle diagnostics then report "unknown series".
+- **`--series devel`** resolves through `ubuntu-info-rust`'s `devel` alias to a concrete code name before anything is fetched; rapt never requests `dists/devel`. Because the alias reflects the crate's built-in data, the run then requires the series to still be in development on the lifecycle date (above): if `ubuntu-info-rust` says it has been released, the run fails with exit 2 and asks for an explicit code name. A newer development series that the crate does not know can be mapped by naming it explicitly.
+
+### 12.13 Scope
+
+Not in Phase 2: changing `SourceKind::Apt`'s representation (a breaking model change, deferred until a later phase needs Ubuntu nodes); packaging templates, `debian/` generation, and packaging order (Phase 3); downloading or inspecting `.deb` files and `shlibs`/`symbols` analysis; PPAs or non-Ubuntu archives (configured mirrors MUST serve the Ubuntu layout and be signed by a configured keyring); Python, Go, or Node mapping (future: Python distributions to `python3-*`); i386 by default (it can be enabled through configuration, §4.4).
 
 ## 13. Packaging Plan (Phase 3)
 
-For each dependency classified as `Missing`, generate a packaging template with `ubucargo`. `ubucargo` is published on crates.io (`canonical/ubucargo`) under GPL-3.0-or-later, which is compatible with robigus's GPL-3.0-only. It currently ships as a binary crate with no library target; Phase 3 integration MUST either invoke it as a subprocess or add/require a library target.
+For each dependency classified as `Missing` (and needed for packaging, §12.9), generate a packaging template with `ubucargo`, rendering the Debian relationship data computed in Phase 2 (§12.10, decision 43). `ubucargo` is published on crates.io (`canonical/ubucargo`) under GPL-3.0-or-later, the same licence as robigus. It currently ships as a binary crate with no library target; Phase 3 integration MUST either invoke it as a subprocess or add/require a library target.
 
 The plan:
 
@@ -746,6 +1009,80 @@ Entries are validated when the configuration is loaded: index URLs must be `spar
 Global options: `--db <PATH>` (required for commands that read or write a database; the per-command `--db` form is retired), `--format`, `--offline`, `--sandbox <auto|bwrap|native>`, `--jobs`, `--verbose`, `--config <PATH>`, `--cache <PATH>`.
 
 Exit codes: `0` success, `1` analysis failure, `2` usage error, `3` database or schema error (including resume identity mismatch and newer schema version), `4` sandbox unavailable, `5` analysis finished with an incomplete graph (limits or node errors).
+
+With schema v2, `check` also validates the mapping tables (§11.4) and `export --format json` includes every mapping run; `print` is unchanged.
+
+### 14.1 `tsp-mapper` (Phase 2)
+
+`tsp-mapper` is a separate binary (decision 42) that maps a Phase 1 analysis database onto the Ubuntu archive (§12).
+
+```
+tsp-mapper [--db <DB>] [--format text|json|dot] [--offline] [--config <PATH>] [--cache <PATH>] [--jobs N] [--verbose] <COMMAND>
+
+  map      [--series S] [--pocket P…|--not-pocket P…] [--component C…|--not-component C…]
+           [--arch A…|--not-arch A…] [--primary-arch A] [--contents primary|all]
+           [--target-component C] [--snapshot TS] [--mirror KIND=URL…] [--keyring PATH]
+           [--no-solve] [--allow-expired-release]
+  runs                                  list runs (status, key, digests, staleness)
+  print    [--run ID|latest] [--class C…] [--arch A] [--needed] [--relations] [--kind K]
+  explain  <REQUIREMENT|PKG> [--run ID] [--arch A]   candidates, evidence, adjustment, residual, solver derivation
+  export   [--run ID] --format json|dot          mapping overlay (DOT coloured by class)
+  version
+```
+
+- The global options shared with `tsp-analyzer` (`--db`, `--format`, `--offline`, `--config`, `--cache`, `--jobs`, `--verbose`) keep their meaning; `--cache` is the **source** cache, and the archive cache is resolved separately (§12.3). `--jobs` bounds parallel classification.
+- `--mirror KIND=URL` takes `KIND` ∈ {`primary`, `ports`, `security`} and an `http`/`https` URL without credentials, query, or fragment; `primary=<cc>` with a two-letter country code selects that country mirror (§12.2). `--keyring` takes a regular file (§12.2).
+- **Defaults.** `--series` is the analysis configuration's series and is required when that is unset (exit 2). It is resolved with `ubuntu-info-rust` (codename, full name, or version) or confirmed by the verified `InRelease` (§12.12). Architectures follow §12.4. Pockets: release, updates, security. Components: all four.
+- `--db` MUST hold a Phase 1 analysis (exit 3 otherwise). A graph with non-`Complete` nodes still maps, but the run is `Incomplete` (exit 5).
+- **Exit codes:** `0` success; `1` mapping failure; `2` usage error (including invalid configuration and an unresolvable series); `3` database or schema error (missing analysis, newer schema, an unknown `--run` ID, or mapping tables that fail integrity checks); `5` incomplete (limits, an explicitly requested architecture the series does not publish, solver limits, an incomplete graph); **`6`** archive data unavailable or failing verification, including an offline cache miss. Exit 6 is the archive-trust counterpart of exit 4 and lists every index and mirror tried.
+- **Configuration** is read from the same `--config` TOML as `tsp-analyzer` and validated at load (exit 2); unknown fields are errors. `[network]` (§10.2) also governs host-side archive downloads. Key and unit conventions follow the existing file: keys in `[limits.*]` tables are `snake_case` and durations there are positive integer **seconds**, like every Phase 1 `[limits.*]` table; other new tables use `kebab-case` keys, like `[configuration]` and `[registries]`, and their durations are also positive integer seconds. Paths MUST be absolute.
+
+```toml
+[archive]
+primary  = "http://archive.ubuntu.com/ubuntu"      # defaults from ubuntu-info-rust; InRelease signatures are mandatory
+ports    = "http://ports.ubuntu.com/ubuntu-ports"
+security = "http://security.ubuntu.com/ubuntu"
+# snapshot = "20261201T000000Z"                    # snapshot.ubuntu.com; skips Valid-Until expiry
+# keyring  = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"  # default: embedded Ubuntu archive keys
+# cache    = "/path"                               # archive cache (§12.3)
+release-ttl = 3600                                 # seconds
+contents    = "primary"                            # "primary" | "all"
+
+[mapping]
+# series = "noble"                                 # default: analysis configuration series
+pockets          = ["release", "updates", "security"]
+components       = ["main", "restricted", "universe", "multiverse"]
+# arches         = ["amd64", "arm64"]              # default: analysis configuration arches
+primary-arch     = "amd64"
+target-component = "universe"
+solver           = true
+
+[limits.mapping]
+wall_clock = 1800              # seconds
+max_edges = 200000
+solver_max_decisions = 500000
+solver_max_packages = 100000   # packages explored per solve
+solver_timeout = 120           # seconds per solve
+
+[limits.archive]
+max_release_bytes = 16777216            # InRelease
+max_index_bytes = 536870912             # compressed index download
+max_index_decompressed_bytes = 2147483648
+max_decompression_ratio = 200
+max_keyring_bytes = 1048576
+connect_timeout = 30                    # seconds
+timeout = 600                           # seconds per request
+
+[[mapping.override]]
+kind          = "generic"
+requirement   = "ZLIB"
+packages      = ["zlib1g-dev"]          # required together; [["a", "b"]] would mean a | b
+# arches      = ["amd64"]               # default: every mapped architecture
+# classification = "satisfied"          # default: derived from the indices
+reason        = "CMake FindZLIB module ships in cmake-data"
+```
+
+`packages` is a list whose entries are a package name or a list of alternative package names; every entry is required.
 
 ## 15. Library API
 
@@ -814,7 +1151,7 @@ impl Store {
 }
 
 pub trait ProjectAnalyzer: Send + Sync { /* id, detect (sync), seed_roots, analyze, analyze_package */ }
-pub trait DependencyProvider: Send + Sync { /* Phase 2 seam */ }
+pub trait DependencyProvider: Send + Sync { /* Phase 1 sketch; removed in Phase 2 (§9, §15.1) */ }
 
 #[async_trait]
 pub trait Sandbox: Send + Sync {
@@ -836,6 +1173,50 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 - Plain `http` registry indexes are accepted only through a library option intended for tests; the CLI and configuration cannot enable them. A registry with any credential source is refused over `http` by `RegistryClient::new`, which re-validates the `RegistrySpec` (its fields are public), unless built with the separate test-only policy that explicitly permits it for local mock servers.
 - A pinned `.crate` checksum that is cached for a different crate or version is an error, not a substitution: the cached `<name>-<version>` directory must match the request under the index-lookup rules (§7.2.1).
 
+### 15.1 Mapping API (Phase 2)
+
+```rust
+pub mod mapping {
+    pub async fn map(db: &Path, options: MappingOptions) -> Result<MappingReport, MappingError>;
+
+    pub struct MappingOptions {
+        pub series: Option<String>,
+        pub pockets: BTreeSet<Pocket>,
+        pub components: BTreeSet<Component>,
+        pub arches: Option<BTreeSet<Architecture>>, // None = analysis arches ∩ signed Release (§12.4)
+        pub primary_arch: Option<Architecture>,
+        pub contents: ContentsMode,                  // Primary | All
+        pub target_component: Component,
+        pub archive: ArchiveSource,                  // Mirrors | Snapshot(SnapshotId), plus keyring
+        pub archive_cache: PathBuf,                  // default rapt::cache::default_cache_dir()
+        pub source_cache: Option<PathBuf>,           // recorded only; excluded from the run key
+        pub jobs: NonZeroUsize,                      // parallel classification
+        pub network: NetworkPolicy,                  // Allowlist | Custom | Offline
+        pub solver: SolverOptions,
+        pub overrides: Vec<MappingOverride>,
+        pub limits: MappingLimits,
+    }
+    pub enum Classification { Satisfied, SatisfiedWithVersionAdjustment, Missing, Unmapped }
+    pub struct RequirementMapping { /* edge ref, arch, residual, classification, selections,
+                                       alternatives, adjustment, annotations, confidence, evidence, reason */ }
+    pub struct EdgeApplicability { /* edge ref, applicable_arches, in_project, needed,
+                                      relationships: Vec<DebRelationship> */ }
+    pub struct MappingReport { pub run_id: i64, pub status: RunStatus, pub summary: ClassSummary,
+                               pub incomplete: Vec<IncompleteReason>, pub diagnostics: Vec<MappingDiagnostic> }
+}
+
+impl Store {
+    pub async fn mapping_runs(&self) -> Result<Vec<MappingRunSummary>, StoreError>;
+    pub async fn load_mapping(&self, run: RunSelector) -> Result<MappingSnapshot, StoreError>;
+    // write-side mapping methods are pub(crate), used by mapping::run
+}
+```
+
+- `MappingError` (`thiserror`) covers `ArchiveUnavailable`, `Verification`, `Store`, `Usage`, and `Limits`; the CLI maps them to the §14.1 exit codes with `miette` diagnostics.
+- `MappingAnnotation` is a closed enum: `implicit_build_essential`, `implicit_essential`, `features_unverified`, `feature_version_skew`, `non_registry_source`, `version_unconstrained`, `cross_arch_inferred`, `include_subdir`, `variant_divergence`, `component_promotion_required`, `version_unverified`, `shlibs_covered`, `unrepresentable_condition`, `not_coinstallable`, `override_unsatisfied`, `archive_stale`, `transitional_selected`, `to_be_packaged`.
+- `rapt` exposes typed APIs (no string parsing of `rapt` output): `ArchiveClient::builder()` (mirrors, snapshot, keyring, fetch limits, injected `reqwest::Client`, URL-check callback), per-index results with `IndexRef` provenance, `ArchiveIndex` structured queries, `ContentsIndex`, and `rapt::cache::default_cache_dir()`. `rapt::RaptError` has typed variants for signature, hash, size, rollback, expiry, redirect, policy, and not-published failures; `RaptError::Other(String)` is not used for anything that can be classified.
+- `dpkg_tool` exposes `DpkgVersion`, `DpkgError`, the relationship model, `parse_relations` (§12.10), and `RelOp::matches`. `parse_relations` returns the relations together with a list of non-fatal diagnostics (for example a legacy `<` or `>` operator), because `dpkg-tool` has no logging dependency: `fn parse_relations(field: &str) -> Result<Parsed, RelationError>` with `Parsed { relations: Vec<Relation>, diagnostics: Vec<RelationDiagnostic> }`.
+
 ## 16. Testing Strategy
 
 - **Unit tests** alongside modules (`#[cfg(test)]`).
@@ -854,6 +1235,17 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 - **HTTP mocking** with `wiremock` for registry and archive interactions, including sparse registries with each `dl` form, authenticated registries, and redirects.
 - **Credential tests:** a canary token MUST NOT appear in debug output, errors (including a server that echoes it), `tracing` output, the store, `tool_invocation`, exports, or any request other than an in-scope HTTPS request; Cargo credential files and `CARGO_REGISTRIES_*` variables are ignored even when present.
 - **Sandbox tests** verifying that analysis cannot reach non-allowlisted hosts or write outside its workspace.
+- **Mapping tests (Phase 2):**
+  - *Archive trust*, against `wiremock` mirrors serving fixture archives signed by `rapt`'s `test-support` builder with generated keys: bad, unknown, expired, and revoked keys; modified content; unsigned text around the signed block; concatenated signed messages; hash mismatch, truncation, oversize, and decompression bombs; rollback; expired `Valid-Until`; codename/suite mismatch; redirect downgrade and non-allowlisted redirects; not-published indices; a test that no unverified byte reaches a parser on failure paths.
+  - *Input validation*: path- and URL-like code names, digests, and `SHA256`-table paths are rejected before any request or file access, and nothing is written outside the cache root.
+  - *Cache*: narrow-then-wide filters, shard reuse, offline tamper detection, derived-index body-hash mismatch → rebuild, symlinks inside the cache not followed, `0700` directories, distinct `<mirror-id>`s for a snapshot's primary and ports archives, concurrent writers, offline cache misses (exit 6), and no fallback to a shared cache directory.
+  - *Parsers*: deb822, relationship, and `Contents` parsers are property-tested and fuzzed (`deb_relations`, `rapt_indices`, `rapt_contents`); relationship parsing is checked against real `Sources` paragraphs; every generated relationship round-trips through `dpkg-tool`.
+  - *Rules*: the §12.6 and §12.7 decision tables are covered row by row by named tests against a signed fixture archive.
+  - *Applicability*: `partial_evaluate` properties (substituting facts equals full evaluation; residuals are canonical), multi-valued `cfg`, and per-node features.
+  - *Store*: v1→v2 migration with v1 data unchanged; every mapping `check` violation; export round-trips; Phase 1 snapshots unchanged.
+  - *Solver*: solvable and unsatisfiable fixtures with snapshot-tested explanations, conflict-only packages stay absent, self-conflicting providers, `limit_exceeded`, determinism.
+  - *Runs and CLI*: resume without duplicates, new runs on digest change, every `tsp-mapper` exit code, and end-to-end `tsp-analyzer analyze` → `tsp-mapper map` runs over the Phase 1 fixtures.
+  - *Live* tests against the real archive run only with `ROB_NETWORK_TESTS=1`; the keyring-rotation check runs on the Ubuntu CI runner.
 - **CI** MUST run `cargo fmt -- --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo doc --locked --no-deps --all-features`, `cargo test --locked --all-targets --all-features`, `cargo audit`, `cargo deny` (licenses and advisories), and an MSRV job pinned to 1.97.1; CI MUST trigger on pushes as well as pull requests.
 
 ## 17. Security
@@ -865,6 +1257,7 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 - Registry credentials follow §7.2.2: tokens are read only from robigus's own configured sources, never stored, sent only to their registry's hosts over HTTPS, kept out of every record and of the sandbox, zeroed (best effort) when dropped, and excluded from core dumps, which are disabled before a token is read (fail closed).
 - LLM sub-agents: run sandboxed; never include host secrets or credentials in prompt context; treat their output as untrusted and require anchor verification (§7.6) before it becomes evidence; record their interactions in `tool_invocation` for audit.
 - Record provenance for every discovered edge so results can be audited.
+- **Archive trust (Phase 2, §12.2):** every archive byte that reaches a parser is covered by a verified `InRelease` signature and a matching SHA-256, and only the verifier's plaintext is parsed. Verification failures and unavailable data fail closed (exit 6). Defended against: forged or modified indices, mixed publications (by-hash), rollback, freeze attacks where `Valid-Until` is published, decompression bombs, oversized responses, and redirects to `http` or non-allowlisted hosts. Not provided: confidentiality of which packages are queried over `http` mirrors; protection against replay of an old but validly signed `InRelease` on a **cold** cache (Ubuntu's archive publishes no `Valid-Until`, and anti-rollback needs a previously cached `Date`), so the first run against a mirror trusts the freshest data that mirror serves; and authentication of locally derived cache indices against same-user tampering (§12.3). Every run records the `Date` it used, so reviewers can spot stale data, and `https` mirrors or snapshot timestamps narrow the replay window. A keyring override and the exemption for explicitly configured mirrors shift trust to the operator and are documented in `robigus/SECURITY.md`.
 - Provide a robigus-specific `SECURITY.md` (`robigus/SECURITY.md`) with its own reporting path and sandbox scope; the workspace `SECURITY.md` covers the repository's other crates.
 - Report vulnerabilities per `SECURITY.md`.
 
@@ -872,8 +1265,8 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 
 - Follow idiomatic Rust as defined in `../rust-instructions.md`.
 - Edition 2024; MSRV 1.97.1.
-- License: GPL-3.0-only (matching `rapt`; `ubucargo` is GPL-3.0-or-later and compatible).
-- Include `description`, `license`, `repository`, `keywords`, `categories`, and `rust-version.workspace = true` (1.97.1) in `robigus/Cargo.toml`.
+- License: GPL-3.0-or-later for every workspace crate (`robigus`, `rapt`, `dpkg-tool`; decision 45), matching `ubuntu-info-rust` and `ubucargo`. LGPL dependencies (for example `sequoia-openpgp`) are compatible and allowed by `cargo deny`; `deny.toml` lists only licences the dependency tree actually uses.
+- Include `description`, `license`, `repository`, `keywords`, `categories`, and `rust-version.workspace = true` (1.97.1) in `robigus/Cargo.toml`, and likewise in new workspace crates.
 - Use `thiserror` for library errors and `miette` for CLI diagnostics; `DpkgVersion::parse` and every parser MUST return typed errors, never `String`.
 - Use `tracing` for structured logging; never use `println!` for diagnostics in library code.
 - Avoid `unwrap` and `expect` in library code; return `Result`.
@@ -883,10 +1276,15 @@ pub async fn establish_sandbox(preference: SandboxPreference)
 
 ## 19. Folder Structure
 
+Workspace crates: `robigus/` (this crate), `rapt/` (archive client and CLI; its own spec is [`../rapt/AGENTS.md`](../rapt/AGENTS.md)), and, from Phase 2, `dpkg-tool/` (shared Debian versions and relationships). The `robigus` crate layout:
+
 ```
 /src
   lib.rs
   main.rs           # `tsp-analyzer` binary ([[bin]] name = "tsp-analyzer")
+  bin/tsp-mapper.rs # `tsp-mapper` binary (Phase 2)
+  cli/common.rs     # global options and configuration loading shared by both binaries (Phase 2)
+  dpkg.rs           # re-export of `dpkg_tool` (Phase 2)
   model.rs          # core types (Node, Edge, Requirement, AnalysisStatus, …)
   predicate.rs      # predicate AST, parser, canonicalization, evaluation
   feature.rs        # FeatureExpr: Cargo feature syntax (dep:foo, foo?/bar)
@@ -899,8 +1297,10 @@ pub async fn establish_sandbox(preference: SandboxPreference)
     cpp.rs          # C/C++/assembly; CMake/Meson/Autotools/Make strategies
   expand.rs         # graph expansion, dedup, SCC, resume, limits
   store.rs          # SQLite persistence, migrations, integrity
-  mapping/          # Phase 2 (stub in v1)
-  plan/             # Phase 3 (stub in v1)
+  mapping/          # Phase 2 (§12): mod, model, run, applicability, classify, relationship,
+                    #   catalog, solver, report; rules/{crate_rules,system,generic,overrides,implicit}.rs
+                    #   and rules/curated.toml
+  plan/             # Phase 3
 /tests
   fixtures/
   integration tests
@@ -919,7 +1319,7 @@ You are a Debian packaging expert with deep knowledge of `debian/control`, build
 1. **M1 — Foundations**: predicate AST and parser (including `cfg` atoms), model extensions (§5.4: kind sets, `Runtime`, `Evidence`, `FeatureExpr`, `DependencyGraph`, `AnalysisStatus`, `SourceKind::Tarball`, dpkg unification with the `Eq`/`Ord` fix), SQLite store with `rusqlite_migration`, sandbox abstraction with fail-closed establishment, CLI skeleton, `check`, `print`, `export`; `robigus/Cargo.toml` metadata and a robigus `SECURITY.md`.
 2. **M2 — Rust analysis**: Cargo analyzer (sandboxed `cargo metadata` with allowlisted network, unfiltered so predicates are recorded for all targets), transitive expansion with per-node status and resume, evidence and confidence merge, fixtures and snapshots.
 3. **M3 — C/C++ and assisted analysis**: `cpp` analyzer (CMake/Meson/Autotools/Make strategies), sandboxed build-observation strategy, LLM sub-agent integration with anchor verification and the L3 confidence cap.
-4. **M4 — Ubuntu mapping** (Phase 2, **not in v1**): `rapt` integration, structured `rapt` query APIs, Contents indices, classification.
+4. **M4 — Ubuntu mapping** (Phase 2, **not in v1**): the shared `dpkg-tool` crate; `rapt` verified acquisition, cache v2, structured query APIs, and Contents indices; schema v2 mapping runs; per-architecture applicability; classification with evidence; Debian relationship derivation; `pubgrub` co-installability; and the `tsp-mapper` CLI, with `tsp-analyzer check`/`export` covering schema v2 (§11.4, §12, §14.1).
 5. **M5 — Packaging plan** (Phase 3, **not in v1**): `ubucargo` integration (subprocess or library target), SCC-condensed plan generation.
 
 ## 22. Recorded Decisions
@@ -960,3 +1360,18 @@ Decisions binding on this specification:
 32. Yanked registry versions are refused unless explicitly allowed, matching Cargo, which never resolves to a yanked version but allows one that is explicitly pinned.
 33. Registry authentication is in v1 and designed in from the start (§7.2.2). robigus stores no tokens and reads them only from its own per-registry source (environment variable, Cargo-protocol credential process, or a `0600` token file), never from Cargo's credentials or configuration. Tokens are scoped to their registry's hosts over HTTPS, never follow cross-host redirects, never enter the sandbox or any record, are zeroed (best effort) when dropped, and are excluded from core dumps, which are disabled before any token is read (fail closed). Authentication for registry dependencies resolved inside the sandbox is deferred: such dependencies are declared-but-unresolved in Phase 1.
 34. Downloads follow at most 5 redirects and never downgrade from `https` to `http` (§7.2).
+
+Phase 2 decisions (from the Phase 2 design review; see [`plans/phase_2_plan.md`](plans/phase_2_plan.md) §2):
+
+35. Mapping results live in the **same analysis database** (schema v2, a new migration after `v0.1.0`), grouped into mapping runs keyed by series, pockets, components, architectures, and archive source. The Phase 1 graph is never modified: no Ubuntu nodes are added and no edge `to` is filled (§11.4, §12.12).
+36. A CDCL solver, `pubgrub` (MPL-2.0), is in Phase 2. It checks co-installability per TSP root, architecture, and scope with human-readable explanations, and never changes classifications. `resolvo` (BSD-3-Clause) is the fallback, adopted only with explicit approval after the solver spike; a switch is recorded as an amendment to this decision (§12.11).
+37. Rust crates are classified against the **declared** `Cargo.toml` requirement; `Cargo.lock` versions are ignored, as in Debian Rust policy. Crates belonging to the project (roots, workspace members, in-tree path crates) are not mapped. `SatisfiedWithVersionAdjustment` means the archive version is in the same SemVer-compatible range but outside the declared requirement; a different compatible range is `Missing` (§12.6).
+38. File-based resolution uses the **primary architecture's** `Contents`; other architectures are checked with `Packages` only, unless `contents = "all"`. `Contents` is cached as a filtered, compressed derived index, not JSON (§12.4).
+39. Archive trust is verified in-process with `sequoia-openpgp`: `InRelease` signatures and per-index SHA-256 hashes, failing closed, and only verified plaintext is parsed (§12.2). `cargo deny` allows LGPL licences, added together with the first dependency that uses them.
+40. dpkg version comparison and the Debian relationship grammar move into a new shared workspace crate, **`dpkg-tool`** (imported as `dpkg_tool`), used by `rapt` and `robigus`; `robigus::dpkg` re-exports it.
+41. `rapt`'s cache becomes content-addressed per-index shards (cache v2); old caches are ignored and rebuilt. `rapt` gains structured APIs, `Contents`, `Build-Depends` parsing, and size limits; its CLI output is unchanged apart from documented bug fixes.
+42. Mapping is a **separate binary, `tsp-mapper`**, sharing global options and configuration with `tsp-analyzer` (§14.1).
+43. The Phase 2/3 boundary: Phase 2 **computes** Debian relationship data (field, `[arch]` and build-profile restrictions, `:native`/`:any` qualifiers, `${shlibs:Depends}` coverage); Phase 3 **renders** templates and orders packaging (§1.1, §12.10, §13).
+44. Archive mirrors and `snapshot.ubuntu.com` timestamps are configurable. Host-side archive downloads follow the `[network]` allowlist and public-unicast DNS policy, with an exemption for explicitly configured mirrors. Every run records each suite's Release `Date` and signer and the SHA-256 of every index used (§12.2, §12.12).
+45. The project licence is **GPL-3.0-or-later** for all workspace crates, superseding the earlier GPL-3.0-only text (§18).
+46. `tsp-mapper` exits **6** when archive data is unavailable or fails verification, including an offline cache miss; it is the archive-trust counterpart of the sandbox's exit 4 (§14.1).

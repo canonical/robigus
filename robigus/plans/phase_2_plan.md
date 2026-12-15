@@ -1,6 +1,6 @@
 # robigus — Phase 2 Implementation Plan (Ubuntu archive mapping)
 
-Status: **draft, not started.** Phase 2 is Milestone **M4** (spec §1.1, §12, §21). It starts after the Phase 1 `v0.1.0` tag (WP-4.0).
+Status: **in progress (WP-4.0).** Phase 2 is Milestone **M4** (spec §1.1, §12, §21). It starts after the Phase 1 `v0.1.0` tag (WP-4.0).
 Scope: map every requirement in a persisted Phase 1 dependency graph onto a chosen Ubuntu series, and record the results.
 - Classify each requirement per architecture as `Satisfied`, `SatisfiedWithVersionAdjustment`, `Missing`, or `Unmapped`.
 - Check that the selected archive packages can be installed together, with explanations when they cannot.
@@ -117,7 +117,7 @@ flowchart TD
   - `solver.rs`;
   - `catalog.rs`;
   - `report.rs`.
-- **`robigus/src/bin/tsp-mapper.rs`**: the second `[[bin]]`. The global options it shares with `tsp-analyzer` (`--db`, `--format`, `--offline`, `--config`, `--cache`, `--verbose`) are moved into `robigus/src/cli/common.rs`.
+- **`robigus/src/bin/tsp-mapper.rs`**: the second `[[bin]]`. The global options it shares with `tsp-analyzer` (`--db`, `--format`, `--offline`, `--config`, `--cache`, `--jobs`, `--verbose`) are moved into `robigus/src/cli/common.rs`.
 
 ---
 
@@ -212,11 +212,12 @@ It does **not** provide confidentiality of which packages are queried over `http
 
 #### 6.1.2 Acquisition flow (per suite, e.g. `noble-updates`)
 
-1. Fetch `dists/<suite>/InRelease`, capped by `max_release_bytes` (default 16 MiB).
+0. **Validate inputs** before they reach a URL or a cache path (spec §12.2): series code names (`rapt::types::is_valid_codename`, already implemented in WP-4.0 for the existing cache), suites, digests (64 lowercase hex), and index paths from the signed `SHA256` table (relative, no empty, `.`, or `..` segment, `[A-Za-z0-9._+-]` only, a known index kind). This applies to code names that `ubuntu-info-rust` does not know, which are accepted only after this check.
+1. Fetch `dists/<suite>/InRelease`, capped by `max_release_bytes` (default 16 MiB). `dists/devel` is never fetched (§6.12).
 2. Verify it with `sequoia-openpgp`:
    - The policy is `StandardPolicy`.
    - At least one valid signature must come from a key in the configured keyring.
-   - The signer fingerprint is recorded.
+   - The primary-key fingerprints of every valid signature are recorded, sorted and comma-joined, so `signer` and `archive_digest` are deterministic for dual-signed releases.
    - Detached `Release` + `Release.gpg` is not supported, because Ubuntu publishes `InRelease` (open decision O3).
    - **Only verified bytes are parsed.** The Release parser consumes the plaintext that `sequoia-openpgp`'s verifier emits, never the raw HTTP body. Text outside the cleartext-signature armor is discarded. A response with more than one signed message, or with a non-whitespace prefix or suffix, is rejected (`RaptError::UnsignedContent`). This stops a mirror from adding unsigned fields before or after the signed block.
    - **Reference time.**
@@ -228,7 +229,7 @@ It does **not** provide confidentiality of which packages are queried over `http
      - `Codename` must equal the requested series and `Suite` must equal the requested suite;
      - `Valid-Until`, if present, must not have passed (snapshot mode skips this check, as apt's `Check-Valid-Until=no` does);
      - `Date` must not be older than the previously cached `InRelease` for the same mirror and suite (anti-rollback).
-   - The signed `Architectures` field is the authoritative list of architectures this series publishes; §6.4.1 uses it to choose which architectures to map.
+   - The signed `Architectures` field is authoritative for the archive that signed it. The primary archive lists only `amd64`, `amd64v3`, and `i386`, and the ports archive only the ports architectures, so §6.4.1 takes the union over the archives that host each architecture.
 4. Look up each needed index (`main/binary-amd64/Packages.xz`, `main/source/Sources.xz`, `Contents-amd64.gz`) in the `SHA256` table. An index the Release does not list is **NotPublished**, which is not an error. Examples: an architecture not built for a pocket, or `i386` in a newer series.
 5. Download via `by-hash/SHA256/<digest>` when `Acquire-By-Hash: yes`, and otherwise by name. Verify the size and SHA-256 **before** decompressing. Decompress with a byte cap (`max_index_decompressed_bytes`, default 2 GiB) and a ratio cap (default 200:1). Preference order: `.xz`, then `.gz`, then uncompressed (`Contents` is `.gz`).
 6. Publish into the cache atomically (§6.2).
@@ -239,6 +240,7 @@ It does **not** provide confidentiality of which packages are queried over `http
 - It is tested against the host's `/usr/share/keyrings/ubuntu-archive-keyring.gpg` on the Ubuntu CI runner, to detect key rotation.
 - `[archive] keyring = "/path"` (and rapt's `--keyring`) replaces it, for test mirrors and private mirrors.
 - The `test-support` feature generates test keys.
+- A configured keyring path must be absolute; the file is opened without blocking, must be a regular file, and is capped at 1 MiB.
 - Expired or revoked keys are rejected by policy.
 
 #### 6.1.4 Mirrors, snapshot, network policy
@@ -247,7 +249,8 @@ It does **not** provide confidentiality of which packages are queried over `http
   - `primary`, `ports`, and `security` base URLs.
     - Defaults come from `ubuntu-info-rust` (`Archive::PRIMARY_URL`, `Archive::PORTS_URL`, `Archive::SECURITY_URL`, `Architecture::archive()`, `Architecture::security_archive()`).
     - `ubuntu-info-rust` builds only the `dists/<suite>/<component>/binary-<arch>/` path. rapt builds `InRelease`, `by-hash`, `source/Sources`, and `Contents` paths itself.
-    - `Archive::Country(code)` (for example `http://fi.archive.ubuntu.com/ubuntu`) is accepted as a `primary` mirror shorthand; `ports` and `security` are unaffected (§6.12).
+    - `Archive::Country(code)` (for example `http://fi.archive.ubuntu.com/ubuntu`) is accepted as a `primary` mirror shorthand; `ports` and `security` are unaffected (§6.12). `Archive::country` does not validate its input, so the code is first checked as two ASCII letters in the ISO 3166-1 table (as `Archive`'s serde implementation does).
+    - Mirror URLs must be `http` or `https` and must not carry userinfo, a query, or a fragment.
   - `security` applies to `-security` on primary architectures; ports architectures use `ports` for every pocket, as `rapt::archive_for` does today.
   - `snapshot: Option<SnapshotId>`, which rewrites the bases to `https://snapshot.ubuntu.com/ubuntu/<YYYYMMDDTHHMMSSZ>/` and `.../ubuntu-ports/<ts>/`. The URL format is confirmed in the WP-4.2 spike.
 - **`FetchLimits`**: connect timeout, request timeout, `max_release_bytes`, `max_index_bytes` (default 512 MiB compressed), decompressed and ratio caps, at most 5 redirects, no `https`→`http` downgrade, and up to 2 bounded retries with backoff on transient network errors only.
@@ -277,12 +280,15 @@ rapt therefore models a variant as an **overlay**:
 ### 6.2 rapt cache v2 (WP-4.3)
 
 ```
-<cache>/v2/<mirror-id>/                      # mirror-id = sha256(normalized base URL or snapshot id)[..16]
+<cache>/v2/<mirror-id>/                      # mirror-id = first 32 hex chars of sha256(normalized effective base URL)
   dists/<suite>/InRelease                    # verified copy + InRelease.meta.json (fetched_at, Date, signer)
   by-hash/sha256/<aa>/<digest>               # raw compressed index exactly as listed in InRelease
   derived/contents/<digest>.idx.zst          # filtered Contents index (§6.4), keyed by source digest
 ```
 
+- **`<mirror-id>`** hashes the effective base URL *after* any snapshot rewrite, so a snapshot's primary (`…/ubuntu/<ts>/`) and ports (`…/ubuntu-ports/<ts>/`) archives never share a directory, which would overwrite each other's `InRelease` and trigger false rollback errors. Normalization lowercases scheme and host and removes a default port and trailing slashes.
+- **Trust boundary.** The verified `InRelease` and raw shards are re-verified on every load. Derived indices are not in any `InRelease`: their header carries the source digest, filter version, triplet, and a SHA-256 of the body, which detects corruption (mismatch → rebuild) but not same-user tampering, which is out of scope (spec §12.3, §17). Directories are created `0700`, symlinks in the cache are never followed, derived indices are not reused from a cache root that is not owned by the user or is group- or world-writable, and derived-index decompression is capped.
+- **No shared fallback.** The cache root never falls back to `/tmp`; empty and relative environment values are ignored (implemented for the existing cache in WP-4.0).
 - **Fixes the series-filter bug.** A query loads exactly the shards its `QueryFilter` needs. The old one-file-per-series JSON cache let a narrow first query hide data from later, wider queries.
 - **Freshness.** `InRelease` is reused for `release_ttl` (default 1 h, which preserves rapt's current behaviour). When it expires it is fetched again, and shards whose digest is unchanged are reused. `rapt update` forces an `InRelease` refresh.
 - **Offline mode** reads only from the cache. It re-verifies the cached `InRelease` signature and every shard's SHA-256 on load (cheap, and it detects cache tampering).
@@ -422,7 +428,7 @@ Why per-architecture data is split across two tables:
 ### 6.4 Contents indices (rapt; WP-4.5)
 
 - **Location.** Ubuntu publishes `dists/<suite>/Contents-<arch>.gz` per suite and architecture. Ports architectures are on `ports.ubuntu.com`. Some archives use per-component `<component>/Contents-<arch>.gz` instead. The WP-4.5 spike confirms the layout for each pocket (including `-security` and `amd64v3`), and the implementation accepts whichever paths the signed Release lists.
-- **Line format.** `<path><whitespace><location>[,<location>…]`, where a location is `[component/]section/package`. Lines without a location (header text in old formats) are skipped. Parsing streams from the verified `.gz` and enforces a line-length cap (64 KiB) and an entry cap.
+- **Line format.** `<path><whitespace><location>[,<location>…]`, where a location is `[component/]section/package`. Each line is split at its **last** whitespace run, because paths may contain spaces; a line whose location list does not parse is skipped. Lines without a location (header text in old formats) are skipped. Parsing streams from the verified `.gz` and enforces a line-length cap (64 KiB) and an entry cap.
 - **Filtering.** Only paths useful for mapping are kept. This shrinks the derived index by roughly two orders of magnitude; the actual ratio is measured in the spike. Paths are kept when they start with:
   - `usr/include/`;
   - `usr/lib/gcc/<triplet>/*/include/`;
@@ -442,7 +448,8 @@ Why per-architecture data is split across two tables:
 #### 6.4.1 Which architectures a run maps
 
 The architectures a run maps depend on whether the user named them:
-- **Defaults:** when no architectures are given, the analysis architectures are **intersected with the architectures the target series' signed Release lists**. Dropped architectures are reported as a diagnostic and recorded in `mapping_run.options`, but they do not make the run incomplete.
+- **Published set:** the union, over the archives that host each architecture (`Architecture::archive()`), of the release-pocket `InRelease` `Architectures` field. `archive.ubuntu.com` lists only primary architectures and `ports.ubuntu.com` only ports architectures, so a single Release is never enough.
+- **Defaults:** when no architectures are given, the analysis architectures are **intersected with the published set**. Dropped architectures are reported as a diagnostic and recorded in `mapping_run.options`, but they do not make the run incomplete.
   - Example: the default analysis set includes `amd64v3`, but `noble` does not publish it. A default `tsp-mapper map --series noble` maps the remaining architectures and exits 0.
 - **Explicit:** an architecture named with `--arch`, or with `[mapping] arches`, that the series does not publish is an error: exit 5, with `IncompleteReason::ArchitectureNotPublished`.
 - **Variants:** `amd64v3` is mapped only when the series publishes it. Otherwise it is dropped like any other unpublished default.
@@ -484,6 +491,7 @@ Crates that belong to the project are **not mapped** (D3). Their edges get an `e
      - When the declared requirement is present, it is used as is.
      - When it is missing (`version_req: None`), it is treated as `*`. This happens for git or path dependencies with no `version` field, and for the unmatched resolve edges that `cargo metadata` records with `version_req: None`.
      - `*` sets no lower bound. It has no compat key of its own: the resolved target's SemVer version supplies one when `to` is set; otherwise the requirement accepts any archive version and the row is annotated `version_unconstrained`.
+     - **With `to` set, `*` is not matched literally.** `semver`'s `*` matches every version, so a git dependency resolved to `syn 2.0.90` would otherwise be `Satisfied` by `librust-syn-1-dev`. A candidate matches only if `SemverCompatKey::of(candidate) == SemverCompatKey::of(v)` for the resolved version `v`; candidates in another compat range make the row `Missing`.
    - **Lower bound and compat key** for a requirement with several comparators (`>= 1.2, < 2.0`):
      - The lower bound is the largest `>=`, `>`, `^`, `~`, or `=` bound.
      - Upper bounds (`<`, `<=`) only make the declared range narrower.
@@ -522,7 +530,7 @@ Notes on the table:
 
 #### 6.5.4 Overrides, curated rules, implicit packages
 
-- **Human overrides.** `[[mapping.override]]` in `--config` (§6.10) lists packages or alternatives, an optional classification, optional architectures, and a reason. They give `HumanOverride` evidence, and the named packages must still exist in the verified indices. If they don't, the row is `Missing`, with annotation `override_unsatisfied`.
+- **Human overrides.** `[[mapping.override]]` in `--config` (§6.10) lists packages or alternatives (`packages = ["a", ["b", "c"]]` means `a, b | c`), an optional classification, optional architectures (`arches`), and a required reason. They give `HumanOverride` evidence, and the named packages must still exist in the verified indices. If they don't, the row is `Missing`, with annotation `override_unsatisfied`.
 - **Curated rules.** Shipped as data in `robigus/src/mapping/rules/curated.toml`. Each entry carries a provenance comment. Entries add `CuratedRule` evidence and are re-validated against the indices.
 - **Implicit packages** (Debian Policy §4.2 and Essential):
   - The implicit set for each architecture is the closure of `build-essential`'s dependencies over the archive's `Depends` and `Pre-Depends`, plus `Essential: yes` packages.
@@ -540,7 +548,7 @@ When several packages qualify, rank them by:
 2. a curated rule;
 3. an exact path in the primary canonical directory: the multiarch triplet directory first, then the generic one;
 4. component: `main` > `restricted` > `universe` > `multiverse`;
-5. not transitional (section `oldlibs`, or a short description containing "transitional", ranks last);
+5. not transitional (section `oldlibs`, or a short description containing "transitional", case-insensitively, ranks last; a selected transitional package is annotated `transitional_selected`);
 6. for `Build-Depends` lookups, a name ending in `-dev`;
 7. the shortest name;
 8. byte-wise lexicographic order.
@@ -568,7 +576,7 @@ It reuses `model::Confidence` and the L0–L4 tiers (spec §5.3). It is delibera
 | Situation | Confidence |
 |---|---|
 | Crate: name + `Source` field + version agree (`PackagesIndex` + `SourcesIndex`) | 90 (L4) |
-| Crate: package name only, no `Source` corroboration | 50 (L2) |
+| Crate: binary `Source` field matches, but no corroborating `Sources` stanza (for example `Sources` unavailable for the pocket) | 50 (L2) |
 | File match in `Contents` + package present in `Packages` for that architecture | 85 (L4) |
 | Header found only by include-subdirectory suffix match (`include_subdir`), unique or confirmed by `PkgConfig` | 70 (L3); 85 when the same node's `PkgConfig` edge selected the same package |
 | File match on the primary architecture, package inferred for another architecture (`cross_arch_inferred`) | 70 (L3) |
@@ -633,7 +641,8 @@ pub struct RelationItem {
     pub profiles: Vec<Vec<ProfileTerm>>,                // <a !b> <c>  (OR of ANDs)
 }
 pub struct Relation { pub alternatives: Vec<RelationItem> }   // a | b
-pub fn parse_relations(field: &str) -> Result<Vec<Relation>, RelationError>;
+pub struct Parsed { pub relations: Vec<Relation>, pub diagnostics: Vec<RelationDiagnostic> } // e.g. legacy `<`/`>`
+pub fn parse_relations(field: &str) -> Result<Parsed, RelationError>; // dpkg-tool has no logging dependency
 ```
 
 `Display` round-trips with `parse_relations`. rapt's `Packages` and `Sources` parsing uses this model, which fixes today's mis-parsing of `<stage1>`, `<!nocheck>`, and `:any`.
@@ -652,6 +661,9 @@ pub fn parse_relations(field: &str) -> Result<Vec<Relation>, RelationError>;
 | Residual build-profile formula | `<…>` restriction groups |
 | Crate version requirement | debcargo style: the compat-named virtual package matches the requirement's **SemVer compatibility range**, not the narrowest name available.<br>- `^1.2.3` (and `1.2.3`) → `librust-foo-1-dev (>= 1.2.3-~~)`, not `librust-foo-1.2-dev`, which would wrongly reject 1.3.0.<br>- `^0.3.1` → `librust-foo-0.3-dev (>= 0.3.1-~~)`.<br>- `^0.0.4` → `librust-foo-0.0.4-dev`.<br>- `~1.2.3` → `librust-foo-1.2-dev (>= 1.2.3-~~)`.<br>- `=1.2.3` → `librust-foo-1.2.3-dev`.<br>- An explicit upper bound tighter than the compat range adds `librust-foo-1-dev (<< 1.5-~~)`.<br>- `*` → the unversioned `librust-foo-dev`.<br>Each required feature is its own comma-separated relation at the same version, for example `librust-foo-1+a-dev (>= 1.2.3-~~), librust-foo-1+b-dev (>= 1.2.3-~~)`.<br>These conventions are checked against reviewed expected strings for three fixture crates. |
 | System requirement with a version | `(>= <upstream>~)`, or as the curated rule specifies |
+| Classification `SatisfiedWithVersionAdjustment` | The **relaxed** requirement from the adjustment is rendered, never the declared one (for example `foo = "^1.5.0"`, archive `1.4.2` → `librust-foo-1-dev (>= 1.4.2-~~)`), so the relationship is satisfiable by the selected package. |
+| Classification `Missing` (crate) | Derived from the declared requirement (it names the package Phase 3 will create) and annotated `to_be_packaged`. |
+| Classification `Missing` (system) or `Unmapped` | No relation; the requirement is listed in `unrepresentable`, so nothing is silently dropped. |
 
 The result is a list of `DebRelationship { field, relations, annotations, unrepresentable: Vec<String> }`, one per Debian field the edge contributes to.
 - It is stored in `edge_applicability.relationships` (§6.3), merged across all applicable architectures.
@@ -661,7 +673,9 @@ The result is a list of `DebRelationship { field, relations, annotations, unrepr
 ### 6.9 Archive solver (`pubgrub`; WP-4.12)
 
 - **Catalog seam.** A synchronous, in-memory `mapping::catalog::ArchiveCatalog`, built per architecture from verified indices. It replaces `solver::DependencyProvider`, the unused async sketch, which is removed. `ConflictPolicy` and `SemverCompatKey` stay and are used by the crate rules.
-- **Problem.** For each TSP root, architecture, and scope (`build`, `build_nocheck`, `runtime`): is the set of selected relationships installable together in the run's pockets? If yes, which concrete versions?
+- **Problem.** For each TSP root, architecture, and scope: is the set of selected relationships installable together in the run's pockets? If yes, which concrete versions?
+  - **Scopes:** `build` = needed `Build-Depends` relationships active with no build profile, plus `build-essential`; `build_nocheck` = the same with the `nocheck` profile active; `runtime` = needed `Depends` relationships.
+  - **Only archive-backed rows are solved:** `Satisfied`, and `SatisfiedWithVersionAdjustment` with its relaxed constraint. `Missing` and `Unmapped` rows and `to_be_packaged` relationships are excluded, otherwise every TSP that needs a new package would be reported uninstallable.
 - **Encoding Debian semantics in `pubgrub`.**
 
   In `pubgrub`, every `(package, range)` that `DependencyProvider::get_dependencies` returns is a **positive requirement**: the package must be installed, at a version in that range. It has no negative "constrains" relation. A naive encoding is therefore wrong:
@@ -678,7 +692,7 @@ The result is a list of `DebRelationship { field, relations, annotations, unrepr
 
   The remaining Debian semantics:
   - `Packages` versions are `DpkgVersion`s ordered by `dpkg-tool`, with `Ranges` over `SolverVersion = Absent | Real(DpkgVersion)`.
-  - **Virtual packages** become synthetic packages whose versions are their providers, with versions taken from versioned `Provides`.
+  - **Virtual packages** become synthetic packages whose versions are their providers, with versions taken from versioned `Provides`. An unversioned `Provides` never satisfies a versioned relation (Debian Policy §7.5).
   - **Self-conflicts through `Provides` are dropped** (Debian Policy §7.6). A package that both `Provides: V` and `Conflicts: V` conflicts only with *other* providers of `V`. Examples are `mail-transport-agent` providers and mutually exclusive `-dev` flavours. The encoding expands `Conflicts: V` into conflicts against every other provider and never against the package itself. The same applies when a package conflicts with its own name, for example after a rename with `Replaces`.
   - **Alternatives** (`a | b`) become synthetic "or" packages, with one version per alternative.
   - **`Depends` and `Pre-Depends`** become positive dependencies.
@@ -699,7 +713,7 @@ The result is a list of `DebRelationship { field, relations, annotations, unrepr
 ### 6.10 `tsp-mapper` CLI and configuration (WP-4.13)
 
 ```
-tsp-mapper [--db <DB>] [--format text|json|dot] [--offline] [--config <PATH>] [--cache <PATH>] [--verbose] <COMMAND>
+tsp-mapper [--db <DB>] [--format text|json|dot] [--offline] [--config <PATH>] [--cache <PATH>] [--jobs N] [--verbose] <COMMAND>
 
   map      [--series S] [--pocket P…|--not-pocket P…] [--component C…|--not-component C…]
            [--arch A…|--not-arch A…] [--primary-arch A] [--contents primary|all]
@@ -725,7 +739,7 @@ tsp-mapper [--db <DB>] [--format text|json|dot] [--offline] [--config <PATH>] [-
   - `0` success;
   - `1` mapping failure;
   - `2` usage error;
-  - `3` database or schema error (a missing analysis, a newer schema, a conflicting run);
+  - `3` database or schema error (a missing analysis, a newer schema, an unknown `--run` ID, or mapping tables that fail integrity checks);
   - `5` incomplete (limits, an **explicitly requested** architecture that the series does not publish, solver limits, an incomplete graph);
   - **`6`** archive data unavailable or failing verification. This is new. It plays the same fail-closed role for archive data that exit 4 plays for the sandbox in `tsp-analyzer`.
 - `tsp-analyzer check` validates the mapping tables (WP-4.6), and `tsp-analyzer export --format json` includes them. `tsp-analyzer print` is unchanged.
@@ -739,7 +753,7 @@ security = "http://security.ubuntu.com/ubuntu"
 # snapshot = "20261201T000000Z"                    # snapshot.ubuntu.com; skips Valid-Until expiry
 # keyring  = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"  # default: embedded Ubuntu archive keys
 # cache    = "/path"                             # archive cache; default $RAPT_CACHE_DIR, then $XDG_CACHE_HOME/rapt (shared with rapt, §6.2)
-release-ttl = "1h"
+release-ttl = 3600                                 # seconds
 contents    = "primary"                            # "primary" | "all"
 
 [mapping]
@@ -751,18 +765,32 @@ primary-arch     = "amd64"
 target-component = "universe"
 solver           = true
 
-[limits.mapping]
-wall-clock = "30m"
-max-edges = 200000
-solver-max-decisions = 500000
-solver-timeout = "120s"
+[limits.mapping]                                   # snake_case and integer seconds, like every Phase 1 [limits.*] table
+wall_clock = 1800
+max_edges = 200000
+solver_max_decisions = 500000
+solver_max_packages = 100000
+solver_timeout = 120
+
+[limits.archive]
+max_release_bytes = 16777216
+max_index_bytes = 536870912
+max_index_decompressed_bytes = 2147483648
+max_decompression_ratio = 200
+max_keyring_bytes = 1048576
+connect_timeout = 30
+timeout = 600
 
 [[mapping.override]]
 kind        = "generic"
 requirement = "ZLIB"
-packages    = ["zlib1g-dev"]
+packages    = ["zlib1g-dev"]                       # required together; [["a", "b"]] means a | b
+# arches    = ["amd64"]
+# classification = "satisfied"
 reason      = "CMake FindZLIB module ships in cmake-data"
 ```
+
+All configuration paths must be absolute, unknown fields are errors, and durations are positive integer seconds (the Phase 1 convention; no duration-string grammar is introduced).
 
 ### 6.11 Library API (WP-4.10)
 
@@ -780,6 +808,8 @@ pub mod mapping {
         pub target_component: Component,
         pub archive: ArchiveSource,              // Mirrors | Snapshot(SnapshotId) (+ keyring)
         pub archive_cache: PathBuf,              // rapt v2 cache root; default rapt::cache::default_cache_dir()
+        pub source_cache: Option<PathBuf>,       // recorded only; excluded from the options digest
+        pub jobs: NonZeroUsize,
         pub network: NetworkPolicy,              // Allowlist | Custom | Offline
         pub solver: SolverOptions,
         pub overrides: Vec<MappingOverride>,
@@ -812,9 +842,9 @@ impl Store {
 - releases are published through crates.io trusted publishing from `canonical/ubuntu-info-rust`;
 - since 0.5.0 its series table is regenerated weekly from `distro-info-data`'s `ubuntu.csv`.
 
-**Version.** The workspace pins `0.3` (locked at 0.3.1). Phase 2 moves to **`0.5`** in WP-4.0, for three reasons:
+**Version.** Before WP-4.0 the workspace pinned `0.3` (locked at 0.3.1). Phase 2 moves to **`0.5`** in WP-4.0 (done; locked at 0.5.0), for three reasons:
 - **Bug fix (security-relevant).**
-  - In 0.3.1, `SeriesInfo::from_version` slices strings at byte offsets and panics on multi-byte UTF-8 input. For example, `rapt -s 'üüüü' stats` panics today with "byte index 7 is not a char boundary". 0.5.0 uses checked slicing.
+  - In 0.3.1, `SeriesInfo::from_version` sliced strings at byte offsets and panicked on multi-byte UTF-8 input, at both the `"Ubuntu "` prefix and the `" LTS"` suffix. For example, `rapt -s 'üüüü' stats` panicked with "byte index 7 is not a char boundary". 0.5.0 uses checked slicing; WP-4.0 regression tests cover both sites.
   - `tsp-mapper` resolves user-supplied `--series` values, and series names recorded in analysis configurations, through these lookups, so it must not panic on hostile input (ground rules, §3).
 - **MSRV.** 0.5.0 declares `rust-version = "1.97.1"`, the workspace MSRV, which 0.3.x did not.
 - **Data accuracy.** 0.5.0 replaces approximate month-end lifecycle dates with exact `distro-info-data` dates. For example, noble's end of standard support moves from 2029-06-30 to 2029-05-31.
@@ -823,12 +853,13 @@ impl Store {
 
 The serde-visible changes are:
 - `SeriesInfo` deserialization checks every lifecycle date against the built-in data. A JSON `SeriesInfo` that a 0.3.x build serialized with the old dates no longer loads under 0.5.x.
-  - Neither crate serializes `SeriesInfo` today: robigus stores `Suite` inside `SourceKind::Apt`, and rapt stores series names as strings.
-  - Phase 2 must keep it that way, so that each `ubuntu-info-rust` data refresh cannot break stored data:
-    - mapping runs, `IndexRef`, and `SourceKind::Apt` persist the codename and pocket as **strings** (`"noble"`, `"noble-updates"`);
-    - they are resolved to `SeriesInfo` or `Suite` only when loaded;
-    - a codename the crate does not know (a newer series) is accepted when it appears in a verified `InRelease` `Codename`.
-- `Archive::Country` deserialization now rejects codes that are not ISO 3166-1 alpha-2, where it previously leaked memory.
+  - **`Suite` serializes `SeriesInfo`.** `Suite` is `{ series: &'static SeriesInfo, pocket }`, so serializing a `Suite`, and therefore robigus's `SourceKind::Apt { suite, .. }`, embeds the full `SeriesInfo` with its lifecycle dates, and deserializing requires those dates to match the built-in data exactly. Such JSON is not stable across `ubuntu-info-rust` data refreshes, and `Suite` cannot represent a series the crate does not know. Today this is harmless: the store refuses apt-sourced packages (`StoreError::Unrepresentable`), and no Phase 1 snapshot contains one. rapt stores series names as strings. Regression tests (`model::tests::apt_source_serializes_series_info_and_is_sensitive_to_its_dates`, `store::snapshot_tests::apt_sourced_packages_are_refused_and_never_stored`) pin both facts.
+  - Phase 2 keeps stored data independent of data refreshes:
+    - mapping runs and `IndexRef` persist the codename and suite as **strings** (`"noble"`, `"noble-updates"`), resolved to `SeriesInfo` only when needed;
+    - Phase 2 never persists a `Suite` or `SourceKind::Apt` (decision 35 adds no Ubuntu nodes). Changing `SourceKind::Apt` to a string representation is a breaking change to the `v0.1.0` public model and is deferred until a later phase needs Ubuntu nodes;
+    - a codename the crate does not know (a newer series) is accepted when it is a valid code name (§6.1.2, step 0) and appears in a verified `InRelease` `Codename`.
+- `Archive::Country` deserialization now rejects codes that are not ISO 3166-1 alpha-2, where it previously leaked memory. The `Archive::country` constructor does **not** validate, so Phase 2 validates country codes itself (§6.1.4).
+- `ubuntu_info_rust::Date::new` asserts its arguments and panics when they are out of range; convert dates with `Date::from_str` (or validate first), never by passing parsed `InRelease` fields to `Date::new`.
 
 **What Phase 2 uses it for.**
 
@@ -841,18 +872,18 @@ The serde-visible changes are:
 | Lifecycle diagnostics (§6.10) | `SeriesInfo::lifecycle_on(Date)`, `Lifecycle` |
 
 **What it does not provide, and Phase 2 builds:**
-- **Which architectures a series publishes.** The crate's `Architecture::ALL` is not per series; for example, it lists `amd64v3` for `noble`. The signed Release `Architectures` field is authoritative (§6.4.1).
+- **Which architectures a series publishes.** The crate's `Architecture::ALL` is not per series; for example, it lists `amd64v3` for `noble`. The signed Release `Architectures` fields of the primary and ports archives are authoritative (§6.4.1).
 - **Variant relationships.** There is no "`amd64v3` is a variant of `amd64`" API; §6.1.5 keeps that mapping in rapt.
 - **Multiarch triplets, Rust target triples, and rustc `cfg` facts.** These stay in robigus (`predicate.rs`) and in the §6.4 triplet table.
 - **Release, `InRelease`, `by-hash`, `Sources`, and `Contents` URL layouts**, and HTTPS or snapshot mirrors. These are rapt's (§6.1).
 - **Keyrings or signing keys.**
 
 **Lifecycle diagnostics.**
-- `tsp-mapper map` reports the target series' `Lifecycle` as of the run's archive `Date`, taken from the verified `InRelease`. It does not use the crate's compile-time `REFERENCE_DATE`.
+- `tsp-mapper map` reports the target series' `Lifecycle` as of the **current date** in normal mode, and as of the **snapshot timestamp** in snapshot mode. It does not use the crate's compile-time `REFERENCE_DATE`, and it does not use an `InRelease` `Date`: public archives stop publishing a series when it leaves standard support, so its `InRelease` dates freeze inside standard support and would never report ESM, legacy support, or end of life. A run fetches several `InRelease` files with different dates anyway.
   - It warns when the series is `EndOfLife`, or `Development` (not yet released).
   - It notes `ExpandedSecurityMaintenance` and `LegacySupport`: ESM and legacy updates live in separate Ubuntu Pro archives that Phase 2 does not read.
 - The `Lifecycle` is recorded in `mapping_run.options`. These are diagnostics only and never change classification.
-- `--series devel` resolves through the crate's `devel` alias only when the verified `InRelease` `Codename` matches. Otherwise the run fails with exit 2, because the alias depends on the crate's built-in data date.
+- `--series devel` resolves through the crate's `devel` alias to a concrete code name **before** anything is fetched; `dists/devel` is never requested (its `Suite` field names the real series, which would fail the suite check with exit 6). Because the alias reflects the crate's built-in data, the run requires that series to be `Development` on the lifecycle date above; if the crate says it has been released, the run fails with exit 2 and asks for an explicit code name.
 
 **Data freshness.**
 - A series released after the pinned crate version (an unknown codename) is still mapped when the user names it explicitly: rapt resolves it from the verified `InRelease` `Codename`.
@@ -871,19 +902,20 @@ Goal (spec §21, as amended): `rapt` integration, structured `rapt` query APIs, 
 
 Tasks:
 
-- [ ] **First,** tag `v0.1.0` on `main` *before* any change in this WP is merged, so the tag matches the Phase 1 spec and schema v1. This closes the last Phase 1 Definition of Done item, and from then on schema v2 must be a new migration (decision 22).
-- [ ] **Licence sweep to GPL-3.0-or-later (D5).** The `Cargo.toml` files already say `GPL-3.0-or-later`. Update the remaining `GPL-3.0-only` text:
+- [x] **First,** tag `v0.1.0` on `main` *before* any change in this WP is merged, so the tag matches the Phase 1 spec and schema v1. This closes the last Phase 1 Definition of Done item, and from then on schema v2 must be a new migration (decision 22). Done: `v0.1.0` is commit `7b242e4` ("Phase 1 Complete"), an ancestor of `main`; nothing since touches the schema.
+- [x] **Licence sweep to GPL-3.0-or-later (D5).** The `Cargo.toml` files already say `GPL-3.0-or-later`. Update the remaining `GPL-3.0-only` text:
   - `README.md` (Licence section);
   - `robigus/AGENTS.md` §13 and §18;
   - the `deny.toml` comment;
   - `robigus/plans/phase_1_plan.md` (historical note only).
   Add SPDX `GPL-3.0-or-later` to the new crate (WP-4.1). Check that the root `LICENSE` file (GPL v3 text) is unchanged.
-- [ ] **Upgrade `ubuntu-info-rust` to `0.5`** (§6.12), in the same PR, after the tag:
+- [x] **Upgrade `ubuntu-info-rust` to `0.5`** (§6.12), in the same PR, after the tag:
   - in the workspace `Cargo.toml`: `ubuntu-info-rust = { version = "0.5", features = ["serde"] }`;
   - `cargo update -p ubuntu-info-rust` for the root `Cargo.lock` and `fuzz/Cargo.lock`;
   - add a `rapt` regression test: a multi-byte UTF-8 `--series` (for example `üüüü`) gives `RaptError::InvalidSeries` (exit 1), not a panic.
-- [ ] **`deny.toml` comment only.** Update the comment to describe the GPL-3.0-or-later project licence and the LGPL policy. **Do not** add LGPL entries to `allow` yet: `cargo deny` warns about allowed licences that no dependency uses (`deny.toml` says so explicitly). The entries are added in WP-4.2, in the same PR as `sequoia-openpgp`. `GPL-3.0-only` stays in `allow` only while some dependency still uses it; today none does, because `ubuntu-info-rust` is `GPL-3.0-or-later`.
-- [ ] **Spec amendments** (`robigus/AGENTS.md`):
+  Done: both lockfiles lock 0.5.0; regression tests are `types::tests::test_multibyte_utf8_series_is_rejected_without_panic` and `test_cli_multibyte_utf8_series_is_invalid_not_a_panic`.
+- [x] **`deny.toml` comment, and drop the unused `GPL-3.0-only` entry.** Update the comment to describe the GPL-3.0-or-later project licence and the LGPL policy. **Do not** add LGPL entries to `allow` yet: `cargo deny` warns about allowed licences that no dependency uses (`deny.toml` says so explicitly). The entries are added in WP-4.2, in the same PR as `sequoia-openpgp`. `GPL-3.0-only` stays in `allow` only while some dependency still uses it; today none does, because `ubuntu-info-rust` is `GPL-3.0-or-later`. Done: `GPL-3.0-only` was removed from `allow`, because `cargo deny` reported it as `license-not-encountered`.
+- [x] **Spec amendments** (`robigus/AGENTS.md`):
   - §1.1: Phase 2 covers mapping, classification, relationship data, and co-installability; Phase 3 covers templates and packaging order (D9).
   - §6.1 and §6.3: add the `mapping/` submodules, `dpkg-tool`, `sequoia-openpgp`, `pubgrub`, and `zstd` for derived indices.
   - §9: `solver::DependencyProvider` is replaced by `mapping::catalog`.
@@ -896,7 +928,13 @@ Tasks:
   - §19 folder structure.
   - §21: M4 scope.
   - §22: decisions 35–46 (D1–D10, plus licence and exit code 6).
-- [ ] **`rapt/AGENTS.md`**: verified acquisition, cache v2, `file` and `cache prune` subcommands, `--keyring`, `--snapshot`, `--mirror`, and structured APIs.
+  Done. Spec layout: §11.4 schema v2; §12.1–§12.13 (ground rules, trust and acquisition, cache, Contents and architectures, classification, crate rules, system rules and ranking, evidence, applicability, relationships, solver, runs, scope); §14.1 `tsp-mapper`; §15.1 mapping API; decisions 35–44 are D1–D10 in order, 45 is the licence, and 46 is exit code 6.
+- [x] **`rapt/AGENTS.md`**: verified acquisition, cache v2, `file` and `cache prune` subcommands, `--keyring`, `--snapshot`, `--mirror`, `--offline`, and structured APIs.
+- [x] **Review fixes** (WP-4.0 code review). Spec, plan, and `rapt/AGENTS.md` now agree on: input validation before URL or cache-path use; the cache trust boundary; `<mirror-id>`; the union of primary and ports `Architectures`; lifecycle date; `--series devel`; `version_req: None` with a resolved target; adjusted, `Missing`, and `Unmapped` rows in relationships and the solver; solver scopes and virtual-name conflicts; overrides; transitional packages; configuration key and unit conventions; signer determinism; cold-cache replay; and the `Suite` serialization fact. Implemented now in `rapt`, because the existing v1 cache already builds file paths from series names:
+  - `rapt::types::is_valid_codename`, enforced by `QueryFilterBuilder::build` and by every `CacheManager` path (`cache_file_path` now returns `Result`);
+  - `rapt::default_cache_dir()` ignores empty and relative values and has no `/tmp` fallback (`RaptError::CacheDirUnavailable`; `CacheManager::try_default`);
+  - cache directories are created `0700`, cache files are written atomically (temporary file plus `rename`, replacing rather than following a planted symlink), and `load_cache` rejects a file recorded for another series.
+  Regression tests: `rapt` `types`/`cache` unit tests, `test_cli_path_like_series_is_rejected`, `test_cli_without_a_cache_dir_fails_instead_of_using_tmp`, and the extended UTF-8 tests (both 0.3.x slicing sites); `robigus` `apt_source_serializes_series_info_and_is_sensitive_to_its_dates` and `apt_sourced_packages_are_refused_and_never_stored`; and `robigus/tests/spec_consistency.rs`, which checks that the spec, plan, and `rapt/AGENTS.md` keep these decisions.
 
 Acceptance:
 - `v0.1.0` is tagged before the PR merges;
@@ -954,7 +992,8 @@ Tasks:
 - [ ] Download indices by hash, verifying size and SHA-256 before decompressing, with decompression and ratio caps. Treat unlisted indices as `NotPublished`.
 - [ ] `ArchiveClient::builder()`: mirrors, snapshot, `FetchLimits`, an injected `reqwest::Client`, the `UrlCheck` callback, and a redirect policy (at most 5 hops, no `https`→`http` downgrade, and the callback checks every hop).
 - [ ] Replace the `eprintln!` calls in `populate_cache` with `tracing` and typed per-index results. `NotPublished` is not an error; other failures are errors, not silent skips.
-- [ ] Add CLI flags `--keyring`, `--snapshot`, `--mirror KIND=URL`, and `--allow-expired-release`. Keep current output for successful queries; signature failures exit nonzero with the index URL and the reason.
+- [ ] Validate every URL and cache-path input (§6.1.2 step 0): code names, suites, digests, and signed `SHA256`-table paths. Mirror URLs: `http`/`https`, no userinfo, query, or fragment; country-code shorthand checked against the ISO table. Keyring: absolute path, regular file, ≤ 1 MiB. Record every valid signer fingerprint, sorted.
+- [ ] Add CLI flags `--keyring`, `--snapshot`, `--mirror KIND=URL`, `--offline`, and `--allow-expired-release` (the last is rejected without `--offline`). Keep current output for successful queries; signature failures exit nonzero with the index URL and the reason.
 - [ ] Add a `test-support` builder that signs fixture archives (InRelease, Packages, Sources, Contents) with a generated key, for `wiremock` mirrors.
 
 Tests (all against `wiremock` with generated keys):
@@ -976,6 +1015,10 @@ Tests (all against `wiremock` with generated keys):
 - by-hash versus by-name download;
 - a redirect downgrade, too many redirects, and a redirect to a non-allowlisted host;
 - `NotPublished` for an unlisted architecture;
+- a signed `Codename: ../x`, a path-like unknown `--series`, a non-hex or short digest, and `SHA256`-table paths with `..`, a leading `/`, or `\` are rejected before any request or file write;
+- a mirror URL with userinfo, and an invalid country code, are usage errors; userinfo never appears in an error or `IndexRef`;
+- a dual-signed `InRelease` records both fingerprints in sorted order;
+- published architectures are the union of the primary and ports `InRelease` `Architectures` (an arm64 default is not dropped);
 - a keyring rotation check against the host keyring on the Ubuntu CI runner;
 - a live smoke test (`ROB_NETWORK_TESTS=1`) of `noble` `InRelease` plus `main/binary-amd64/Packages.xz`.
 
@@ -991,6 +1034,7 @@ Tasks:
 
 - [ ] Lay out the content-addressed cache (§6.2) with atomic, lock-free publication and verification on load.
 - [ ] Load only the shards the `QueryFilter` needs. This fixes the series-filter bug, and a regression test covers it.
+- [ ] Compute `<mirror-id>` from the normalized effective base URL (§6.2); create directories `0700`; never follow symlinks inside the cache; store a body SHA-256 in each derived-index header and rebuild on mismatch; do not reuse derived indices from a cache root that is not owned by the user or is group- or world-writable; cap derived-index decompression.
 - [ ] Implement `release_ttl` freshness, `rapt update` forcing a refresh, and offline behaviour (stale allowed with annotation; cache miss fails closed).
 - [ ] Ignore old v1 JSON caches on write, and add `rapt cache prune`, which removes shards that nothing references and only files that really are v1 caches (§6.2).
 - [ ] Add a public `rapt::cache::default_cache_dir()` with the shared resolution order (§6.2), used by both `rapt` and `tsp-mapper`.
@@ -1005,7 +1049,9 @@ Tests:
 - an offline cache miss gives a typed error;
 - prune keeps shards that are still referenced;
 - old caches are ignored on write and removed only by `prune`;
-- `prune` never removes unrelated files in a user-chosen cache directory;
+- `prune` never removes unrelated files in a user-chosen cache directory, and never follows a symlink out of the cache;
+- a snapshot's primary and ports archives get distinct `<mirror-id>`s, and URL spelling variants (`HTTP://Archive.Ubuntu.com:80/ubuntu/`) share one;
+- a derived index whose body hash does not match is rebuilt, and one in a group-writable cache root is not reused;
 - `rapt update` followed by an offline `tsp-mapper` lookup in a separate process hits the same cache.
 
 Acceptance: `rapt` CLI integration tests pass unchanged apart from the documented bug fix; for a filter, a warm-cache query makes no network requests (checked with a `wiremock` request counter).
@@ -1117,7 +1163,8 @@ Tasks:
   - `not_coinstallable`;
   - `override_unsatisfied`;
   - `archive_stale`;
-  - `transitional_selected`.
+  - `transitional_selected`;
+  - `to_be_packaged`.
 - [ ] Add migration 2 with the §6.3 DDL, set `SUPPORTED_SCHEMA_VERSION = 2`, and migrate v1 databases automatically on `Store::open`. The DDL includes:
   - `archive_role` in `mapping_index` and its unique key;
   - `residual` and `selections` on `requirement_mapping`;
@@ -1271,7 +1318,9 @@ Tests (fixture archive):
 - an unconvertible version gives `Unmapped`;
 - an `_` vs `-` crate name;
 - a renamed dependency (`foo = { package = "bar" }`) maps `bar` on both the online and offline paths;
-- a git dependency with no `version` field (`version_req: None`) maps as `*`, using the resolved target's compat key;
+- a git dependency with no `version` field (`version_req: None`) maps as `*`, using the resolved target's compat key: resolved to `syn 2.0.90`, an archive with only `librust-syn-1-dev 1.0.109` gives `Missing`, not `Satisfied`;
+- an unresolved `version_req: None` crate accepts any version and is annotated `version_unconstrained`;
+- a binary whose `Source` names an unrelated package is rejected, and one with no corroborating `Sources` stanza scores ≤ 59;
 - `>= 1.2, < 1.5` against an archive `1.6.0` gives `SatisfiedWithVersionAdjustment`, and against `2.0.0` gives `Missing`;
 - an indirectly enabled sub-feature that the older archive version lacks gives `feature_version_skew`, not `Missing`;
 - in-project path crates and workspace members produce no rows;
@@ -1355,6 +1404,8 @@ Tests:
 - spec §4.5 examples: `nasm [amd64]`, `gas` vs `clang` on arm64 with `env` gives `unrepresentable_condition`, and `<!nocheck>`;
 - an arm64-only edge in a run whose primary architecture is amd64 still gets its relationship;
 - an edge with `kinds = {Normal, Dev}` gets no `<!nocheck>`;
+- an adjusted crate (`^1.5.0`, archive `1.4.2`) renders `librust-foo-1-dev (>= 1.4.2-~~)`, not `>= 1.5.0`;
+- a `Missing` crate renders a relationship annotated `to_be_packaged`; a `Missing` system requirement lists the requirement in `unrepresentable`;
 - an edge with `kinds = {Normal, Runtime}` and a `SharedLibrary` provider produces both a `Build-Depends` and a `Depends` entry;
 - crate relations: `^1.2.3` → `librust-foo-1-dev (>= 1.2.3-~~)`; `~1.2.3` → `librust-foo-1.2-dev`; `^0.3.1` → `librust-foo-0.3-dev`; two features give two comma-separated relations;
 - `amd64v3` never appears in an `[arch]` restriction;
@@ -1380,7 +1431,7 @@ Tasks:
   - `Multi-Arch` handling;
   - the version-preference order;
   - explanations rendered without `Absent` ("`foo` must not be installed").
-- [ ] Solve each TSP root × architecture × scope (`build`, `build_nocheck`, `runtime`) with limits. Persist the selection or the explanation. Annotate conflicting requirements `not_coinstallable` without changing their classification.
+- [ ] Solve each TSP root × architecture × scope (`build`, `build_nocheck`, `runtime`, defined in §6.9) with limits, over archive-backed rows only (`Satisfied`, and adjusted rows with their relaxed constraint). Expand `Conflicts: V` on a virtual name onto every other real provider of `V`. Persist the selection or the explanation. Annotate conflicting requirements `not_coinstallable` without changing their classification.
 - [ ] Make the solver skippable (`--no-solve`, `solver = false`), which records `skipped`.
 
 Tests:
@@ -1394,6 +1445,10 @@ Tests:
 - versioned `Provides`;
 - `Architecture: all` and `foreign`;
 - `limit_exceeded`;
+- a root with one `Missing` crate and otherwise satisfiable dependencies is `solved`, and the `Missing` edge is not annotated `not_coinstallable`;
+- an adjusted crate is solved with its relaxed constraint;
+- `Conflicts: V` against a virtual name blocks a direct dependency on a real provider of `V`;
+- an unversioned `Provides` does not satisfy a versioned `Depends`;
 - determinism over 20 runs.
 - A live smoke test (`ROB_NETWORK_TESTS=1`) that `build-essential` + `zlib1g-dev` + `libssl-dev` is solvable on noble amd64.
 
@@ -1438,7 +1493,9 @@ Tests (`assert_cmd`):
 - `--series 24.04`, `--series "Noble Numbat"`, and `--series noble` resolve to the same run key;
 - a fixture series whose codename `ubuntu-info-rust` does not know maps successfully, with a lifecycle diagnostic of "unknown series";
 - an end-of-life fixture series warns, but still maps;
-- `--series devel` that does not match the fixture `InRelease` `Codename` exits 2;
+- `--series devel` resolves to a concrete code name and never requests `dists/devel`; when the crate data says that series is released on the lifecycle date, it exits 2;
+- lifecycle diagnostics use the current date (normal mode) or the snapshot time (snapshot mode), never an `InRelease` `Date`: an end-of-life fixture series whose `InRelease` `Date` is inside standard support still warns;
+- `--mirror` with userinfo, and a relative `[archive] keyring`, exit 2;
 - a multi-byte UTF-8 `--series` value exits 2 without panicking;
 - invalid configuration (exit 2);
 - snapshot tests of the text output (`insta`, redacted);
@@ -1552,6 +1609,9 @@ This is a proposed split, not a record of real PRs. Each PR keeps the full CI ga
 | Headers installed under `pkg-config` include subdirectories (`glib-2.0/`, `libxml2/`) | False `Missing` headers | High without mitigation | Include-subdirectory suffix lookup, preferring the node's own `PkgConfig` providers, with no guessing on generic names (§6.5.3) |
 | Multi-valued rustc `cfg` facts (`target_has_atomic`, `target_feature`) evaluated as false | Dependencies silently dropped or wrongly included | High without mitigation | `target_cfg_multi`, filled from the rustc table and checked in CI; unknown keys stay in the residual (§6.7) |
 | Unsigned text outside the `InRelease` signed block | Forged Release fields | Medium | Parse only the verifier's output; reject extra signed messages and non-whitespace framing (§6.1.2) |
+| Path or URL injection through series names, signed `Codename`, digests, or `SHA256`-table paths | Writes outside the cache; requests to unexpected paths | Medium | Validate before use (§6.1.2 step 0); code-name check already enforced by the existing cache (WP-4.0) |
+| Replay of an old, validly signed `InRelease` on a cold cache (Ubuntu publishes no `Valid-Until`) | Stale archive data accepted | Medium | Documented limitation (spec §17); `Date` recorded per run; `https` mirrors and snapshots narrow it |
+| Same-user tampering with derived cache indices | Forged file-to-package mappings | Low | Out of scope (same-user can replace the binary); body hash detects corruption; `0700` directories; no reuse from insecure cache roots (§6.2) |
 | Solver blow-up on large closures | Long runs | Medium | Root-reachable catalog; decision/time limits; `limit_exceeded` → exit 5 |
 | `http` mirrors leak which packages are queried | Privacy | Certain (by design) | Documented in `SECURITY.md`; configurable https mirrors |
 | Stale mapping after the graph changes | Misleading plans | Medium | `graph_digest`; `check` flags stale runs; runs are immutable history |

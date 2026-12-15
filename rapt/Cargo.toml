@@ -17,6 +17,8 @@ regex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Atomic cache writes: unique temporary file in the cache directory + rename.
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 ubuntu-info-rust = { workspace = true }

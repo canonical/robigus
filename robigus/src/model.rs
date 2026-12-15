@@ -1827,6 +1827,31 @@ mod tests {
         assert_eq!(decoded, source);
     }
 
+    /// Pins a fact the Phase 2 plan (§6.12) relies on: `Suite` serializes its
+    /// full `SeriesInfo`, including lifecycle dates, and deserialization
+    /// requires those dates to match `ubuntu-info-rust`'s built-in data
+    /// exactly. Serialized `SourceKind::Apt` JSON is therefore not stable
+    /// across `ubuntu-info-rust` data refreshes, which is why the store
+    /// refuses apt-sourced packages and Phase 2 persists series and suites as
+    /// strings. If this test starts failing because `Suite` serializes as a
+    /// plain string, revisit plan §6.12 and spec §12.12.
+    #[test]
+    fn apt_source_serializes_series_info_and_is_sensitive_to_its_dates() {
+        let suite = Suite::new(
+            SeriesInfo::from_short_name("noble").unwrap(),
+            Pocket::Updates,
+        );
+        let source = apt_source(suite, Architecture::Amd64);
+        let mut json = serde_json::to_value(&source).unwrap();
+        let series = &mut json["Apt"]["suite"]["series"];
+        assert_eq!(series["code_name_short"], "noble");
+        assert!(series.get("end_of_standard_support").is_some(), "{json}");
+
+        // A date that differs from the built-in data no longer loads.
+        series["end_of_standard_support"] = serde_json::json!("2029-06-30");
+        assert!(serde_json::from_value::<SourceKind>(json).is_err());
+    }
+
     #[test]
     fn apt_source_ordering_is_consistent() {
         let noble = Suite::new(

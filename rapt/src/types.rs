@@ -11,6 +11,37 @@ pub use ubuntu_info_rust::{Architecture, Component, Pocket};
 
 use crate::error::{RaptError, Result};
 
+/// Maximum length of a series code name accepted by [`is_valid_codename`].
+pub const MAX_CODENAME_LEN: usize = 32;
+
+/// Returns `true` if `name` is safe to use as an Ubuntu series code name in
+/// archive URLs and cache file names.
+///
+/// A valid code name is 1 to [`MAX_CODENAME_LEN`] bytes: an ASCII lowercase
+/// letter followed by ASCII lowercase letters or digits. This rejects path
+/// separators, `.` and `..`, URL metacharacters (`%`, `?`, `#`), whitespace,
+/// and non-ASCII text, so a code name can never escape a cache directory or
+/// change the shape of a URL. Every Ubuntu code name satisfies it.
+///
+/// # Examples
+///
+/// ```
+/// use rapt::types::is_valid_codename;
+///
+/// assert!(is_valid_codename("noble"));
+/// assert!(!is_valid_codename("../noble"));
+/// assert!(!is_valid_codename("Noble"));
+/// ```
+#[must_use]
+pub fn is_valid_codename(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    matches!(bytes.first(), Some(b'a'..=b'z'))
+        && bytes.len() <= MAX_CODENAME_LEN
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 /// Parsed package specifier consisting of a package name and an optional package version number.
 /// Typically parsed from `PKG` or `PKG=PKG_VERSION_NUMBER`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -222,6 +253,10 @@ impl QueryFilterBuilder {
             .or_else(|| SeriesInfo::from_version(series))
             .ok_or_else(|| RaptError::InvalidSeries(series.to_string()))?;
         let series = series_info.code_name_short.to_string();
+        // Defence in depth: the code name is used in URLs and cache paths.
+        if !is_valid_codename(&series) {
+            return Err(RaptError::InvalidSeries(series));
+        }
 
         // Validate pockets
         let pockets = match (self.pocket, self.not_pocket) {
@@ -435,6 +470,75 @@ mod tests {
     fn test_unknown_series_is_rejected() {
         let err = QueryFilter::builder("not-a-series").build().unwrap_err();
         assert!(matches!(err, RaptError::InvalidSeries(ref s) if s == "not-a-series"));
+    }
+
+    /// Regression: `ubuntu-info-rust` 0.3.x sliced `SeriesInfo::from_version`
+    /// input at byte offsets and panicked on multi-byte UTF-8 (0.5 fixes it).
+    /// Both slicing sites are covered: the `"Ubuntu "` prefix (byte 7 inside a
+    /// character, as in `üüüü` and `Ubuntu 日本`) and the `" LTS"` suffix
+    /// (byte `len - 4` inside a character, as in `26.04ü LTS` and `üLTS`).
+    #[test]
+    fn test_multibyte_utf8_series_is_rejected_without_panic() {
+        for input in [
+            "üüüü",
+            "ü",
+            "26.0ü",
+            "ü6.04",
+            "26.04 LTSü",
+            "日本語",
+            "Ubuntu 日本",
+            "Ubuntü 26.04",
+            "26.04ü LTS",
+            "üLTS",
+            "日 LTS",
+            "üüüüüüüü LTS",
+        ] {
+            let err = QueryFilter::builder(input).build().unwrap_err();
+            assert!(
+                matches!(err, RaptError::InvalidSeries(ref s) if s == input),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_every_known_series_has_a_valid_codename() {
+        for series in SeriesInfo::all() {
+            assert!(
+                is_valid_codename(series.code_name_short),
+                "{}",
+                series.code_name_short
+            );
+        }
+    }
+
+    #[test]
+    fn test_codename_validation_rejects_path_and_url_metacharacters() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../noble",
+            "noble/..",
+            "noble/updates",
+            "noble\\x",
+            "/noble",
+            "noble-updates",
+            "noble.json",
+            "noble%2f",
+            "noble?x",
+            "noble#x",
+            "no ble",
+            "Noble",
+            "9noble",
+            "nöble",
+            "noble\0",
+            &"a".repeat(MAX_CODENAME_LEN + 1),
+        ] {
+            assert!(!is_valid_codename(name), "{name:?}");
+        }
+        assert!(is_valid_codename(&"a".repeat(MAX_CODENAME_LEN)));
+        assert!(is_valid_codename("a1"));
     }
 
     #[test]

@@ -8,7 +8,8 @@ robigus fetches and analyzes untrusted upstream source code. Vulnerabilities in 
 
 | Version | Supported |
 |---|---|
-| `main` (unreleased) | ✅ |
+| `main` | ✅ |
+| `0.1.x` | ✅ |
 
 ## Reporting a Vulnerability
 

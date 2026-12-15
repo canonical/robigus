@@ -14,6 +14,13 @@ pub enum RaptError {
     #[error("invalid series '{0}': expected a known Ubuntu code name or version")]
     InvalidSeries(String),
 
+    /// No usable cache directory could be determined from `RAPT_CACHE_DIR`,
+    /// `XDG_CACHE_HOME`, or `HOME`.
+    #[error(
+        "cannot determine the rapt cache directory: set RAPT_CACHE_DIR, or an absolute XDG_CACHE_HOME or HOME"
+    )]
+    CacheDirUnavailable,
+
     /// Mutually exclusive filter flags were both specified.
     #[error("mutually exclusive flags: cannot specify both --{0} and --not-{0}")]
     MutuallyExclusiveFilter(String),

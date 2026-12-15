@@ -14,16 +14,18 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 [licenses]
 version = 2
 confidence-threshold = 0.93
-# GPL-3.0-only is the project license (spec §18); GPL-3.0-or-later is
-# compatible and covers ubucargo (Phase 3). Only licenses the dependency tree
-# actually uses are listed (`cargo deny` warns about unused entries); add one
-# when a new dependency legitimately needs it.
+# GPL-3.0-or-later is the project license (spec §18); it also covers
+# ubuntu-info-rust and ubucargo (Phase 3). LGPL dependencies (for example
+# sequoia-openpgp, Phase 2) are compatible with it and are allowed, but their
+# entries are added together with the first dependency that uses them.
+# Only licenses the dependency tree actually uses are listed (`cargo deny`
+# warns about unused entries); add one when a new dependency legitimately
+# needs it.
 allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
-    "GPL-3.0-only",
     "GPL-3.0-or-later",
     "ISC",
     "MIT",

@@ -29,7 +29,7 @@ async fn run() -> Result<()> {
     }
 
     let filter = cli.build_filter()?;
-    let cache_manager = CacheManager::default();
+    let cache_manager = CacheManager::try_default()?;
     let archive_client = ArchiveClient::default();
 
     // Determine if we need to load or refresh cache
@@ -123,7 +123,8 @@ async fn run() -> Result<()> {
                 print!("{}", query_runner.madison(pkg));
             }
         }
-        Commands::Version => unreachable!(),
+        // Handled before the filter and cache are built.
+        Commands::Version => {}
     }
 
     Ok(())

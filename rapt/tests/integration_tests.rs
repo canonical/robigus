@@ -266,6 +266,76 @@ fn test_cli_missing_series() {
         .stderr(predicate::str::contains("target series is required"));
 }
 
+/// A `rapt` command with a cleared environment: no inherited `HOME`,
+/// `XDG_CACHE_HOME`, `RAPT_CACHE_DIR`, proxy, or `GIT_*` variables (spec
+/// §16, test isolation).
+fn isolated_rapt() -> Command {
+    let mut cmd = Command::cargo_bin("rapt").unwrap();
+    cmd.env_clear();
+    cmd
+}
+
+/// Regression: a multi-byte UTF-8 series panicked inside `ubuntu-info-rust`
+/// 0.3.x ("byte index 7 is not a char boundary"); it must be a clean error.
+/// The inputs hit both 0.3.x slicing sites (the `"Ubuntu "` prefix and the
+/// `" LTS"` suffix).
+#[test]
+fn test_cli_multibyte_utf8_series_is_invalid_not_a_panic() {
+    let dir = tempdir().unwrap();
+    for series in ["üüüü", "Ubuntu 日本", "26.04ü LTS", "üLTS"] {
+        isolated_rapt()
+            .env("RAPT_CACHE_DIR", dir.path())
+            .args(["--series", series, "stats"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "invalid series '{series}'"
+            )))
+            .stderr(predicate::str::contains("panicked").not());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Path-like series names are rejected before any cache path is built, and
+/// nothing is written inside or outside the cache directory.
+#[test]
+fn test_cli_path_like_series_is_rejected() {
+    let root = tempdir().unwrap();
+    let cache = root.path().join("cache");
+    for series in ["../escape", "noble/../../escape", "/etc/passwd", ".."] {
+        isolated_rapt()
+            .env("RAPT_CACHE_DIR", &cache)
+            .args(["--series", series, "stats"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("invalid series"));
+    }
+    assert!(!cache.exists());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// Regression: with no usable cache directory, rapt used to fall back to the
+/// shared, world-writable `/tmp/rapt-cache`. It must fail instead, before any
+/// network access.
+#[test]
+fn test_cli_without_a_cache_dir_fails_instead_of_using_tmp() {
+    for env in [
+        &[][..],
+        &[("RAPT_CACHE_DIR", ""), ("XDG_CACHE_HOME", ""), ("HOME", "")][..],
+        &[("XDG_CACHE_HOME", "relative"), ("HOME", "relative")][..],
+    ] {
+        isolated_rapt()
+            .envs(env.iter().copied())
+            .args(["--series", "noble", "stats"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "cannot determine the rapt cache directory",
+            ))
+            .stderr(predicate::str::contains("Updating package cache").not());
+    }
+}
+
 #[test]
 fn test_cli_mutually_exclusive_filters() {
     let mut cmd = Command::cargo_bin("rapt").unwrap();

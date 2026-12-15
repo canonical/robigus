@@ -12,7 +12,7 @@ pub mod query;
 pub mod types;
 
 pub use archive::ArchiveClient;
-pub use cache::CacheManager;
+pub use cache::{CacheManager, default_cache_dir};
 pub use cli::{Cli, Commands};
 pub use error::{RaptError, Result};
 pub use models::{
