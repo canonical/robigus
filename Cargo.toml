@@ -48,7 +48,7 @@ miette = { version = "7", features = ["fancy"] }
 sha2 = "0.11"
 tar = "0.4"
 zstd = "0.14"
-walkdir = "2"
+walkdir = "3"
 ignore = "0.4"
 # Git access and manifest/config/ELF parsing
 gix = "0.91"
